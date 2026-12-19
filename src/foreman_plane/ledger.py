@@ -26,6 +26,66 @@ A ledger written by 0.2.x has no ``attempt_id`` / ``epoch`` field at all.
 Such a task is *legacy*: the fold keeps the exact 0.2.x behaviour (a ``done``
 event still wins over a ``cancelled`` one), no attempt is invented, and the
 attempt state is reported as *unknown* rather than as a failure.
+
+Event kind contract (the ``event`` field, append-only)::
+
+    dispatch  running  blocked  done  cancelled  replan
+    heartbeat stale    checkpoint retry attempt   fail_alert
+
+Step 2b adds ``fail_alert``: one event appended right after a ``done`` whose
+verdict is ``fail`` (or whose acceptance went red), with ``task_id``,
+``verdict``, ``acceptance_reason``, ``agent``, ``ts`` and a ``dedup_key``.
+The dedup key is ``task_id + acceptance_reason``; the same key inside a 24h
+window emits only one alert, and the 24h history is read back from this very
+ledger.  **A passing acceptance never emits an alert.**  ``fail_alert`` is a
+record-only kind (nothing is delivered outside the plane), so like every
+other unknown kind it is ignored by the fold — an old reader stays safe on
+a ledger written by a newer plane.
+
+Step 3 — idempotency spec written down (no runtime change)
+---------------------------------------------------------
+
+The plane does **not** introduce the bypass ledger's ``run_seq``.  That
+counter exists only in the bypass ledger's history; the plane's counterpart
+is the ``attempt`` / ``epoch`` pair of v0.3.0 (batch B).  One-step
+comparison: where the bypass ledger increments ``run_seq`` per run to
+attribute a late receipt, the plane increments ``epoch`` per re-dispatch via
+:meth:`Ledger.next_attempt_id` (``attempt_id`` = ``{task_id}-aNN``), writes
+an ``attempt`` event with ``previous_attempt_id`` and lets
+:meth:`Ledger._is_superseded` compare a receipt's epoch with the current
+one.  The semantics stay **at-least-once with the idempotency key
+``(task_id, attempt_id)``**, never exactly-once.
+
+The state-based duplicate rule is spelled out in
+:meth:`Ledger.is_already_dispatched`; ``--force`` bypasses that check but
+never resets or reuses an attempt/epoch.
+
+Step 4 — bypass ledger event contract mapping (doc only, no runtime change)
+--------------------------------------------------------------------------
+
+**The only ledger is ``home/ledger.jsonl``.**  The bypass ledger
+``dsh_task_audit.jsonl`` is an archived, read-only, append-only history: no
+rows are deleted, no plane code writes to it, and its ``phase`` values are
+mapped onto the plane's ``event`` kinds only as a reading convention — no
+new writer and no new event kind is introduced here::
+
+    bypass phase   plane event semantics                          plane event
+    -------------  ---------------------------------------------  ------------------
+    accepted       our-side sign-off with an evidence pointer;    none (closest:
+                   distinct from ``done`` and from a ``green``   ``done`` plus
+                   verdict — an amber verdict can be accepted   acceptance evidence)
+    rejected       a gate refused the card before dispatch,      ``blocked`` with
+                   so no ``dispatch``/``attempt`` is written    ``reason``
+    orphaned       the owner died without a terminal event      ``stale`` /
+                                                                 ``interrupted``
+    snapshot       record-only pre-dispatch rollback point,     none
+                   never a state transition in the fold
+    fail_alert     one record-only alert after a red ``done``,  ``fail_alert``
+                   with ``dedup_key`` and a 24h window
+
+``fail_alert`` is the one kind present on both sides; the other four have no
+plane writer.  Reading a bypass row must never turn it into an authoritative
+``home/ledger.jsonl`` event — the two ledgers' verdict semantics stay separate.
 """
 
 from __future__ import annotations
@@ -523,7 +583,14 @@ class Ledger:
         return max(count, epoch)
 
     def next_attempt_id(self, task_id: str | None) -> tuple[str, int]:
-        """The id and the epoch of the next attempt of a task."""
+        """The id and the epoch of the next attempt of a task.
+
+        ``epoch`` starts at 1 and grows monotonically: only ``attempt``
+        events open an attempt (:meth:`attempt_count`), so ``--force``,
+        ``retry`` and ``reclaim`` never reuse an epoch.  This is the plane's
+        counterpart of the bypass ledger's ``run_seq`` — see the module
+        docstring; no ``run_seq`` field exists here.
+        """
         seq = self.attempt_count(task_id) + 1
         return attempt_id_for(task_id, seq), seq
 
@@ -676,20 +743,51 @@ class Ledger:
         soon as it entered the plane: a worker killed with ``kill -9`` left
         the ledger on ``running`` and every re-dispatch was refused as a
         duplicate — the task could only be unlocked by hand with ``--force``,
-        which re-ran every step from scratch.
+        which re-ran every step from scratch.  Step 3 writes the 0.3.0
+        rule down; the code below is unchanged.
 
-        The rule now is:
+        =================================================  =============  ==================
+        folded state (current, not history)                 returns        reason on refusal
+        =================================================  =============  ==================
+        unknown task (no state)                            ``False``       —
+        ``blocked`` (gate refused, never entered plane)     ``False``       —
+        ``stale`` (lease expired)                          ``False``       —
+        ``unknown`` status                                 ``False``       —
+        ``running`` / ``dispatched``, lease alive          ``True``        ``duplicate_task``
+        ``running`` / ``dispatched``, lease expired        ``False``       —
+        ``running`` / ``dispatched``, no lease (0.2.x)     ``True``        ``duplicate_task``
+        ``done`` / ``cancelled``                           ``True``        ``duplicate_task``
+        =================================================  =============  ==================
 
-        * ``blocked`` — the gate refused the task, it never entered the
-          plane → re-dispatchable (unchanged; a blocked task that could never
-          be re-dispatched would deadlock the graph);
-        * ``stale`` — the lease expired → re-dispatchable;
-        * ``running`` / ``dispatched`` with a **live** lease → not
-          re-dispatchable, the worker is presumed alive;
-        * ``running`` / ``dispatched`` with an **expired** lease →
-          re-dispatchable, the worker is presumed dead;
-        * ``done`` / ``cancelled`` → not re-dispatchable without ``--force``
-          (or after a replan, which allocates a fresh task id).
+        * ``blocked`` must stay re-dispatchable (0.1.0 rule): the gate
+          refused it so it never entered the plane, otherwise the graph
+          would deadlock once the dependency is satisfied.
+        * A lease-expired ``running`` task is presumed dead; the dispatcher
+          first appends a ``stale`` event so the trail says why it ran twice.
+          A 0.2.x ledger has no lease at all: ``lease_expired`` is ``False``,
+          so such a task stays locked until ``--force`` (never silently
+          re-run).
+        * ``done`` / ``cancelled`` are terminal and need ``--force`` (or a
+          ``replan``, which allocates a fresh task id).  A refused dispatch
+          writes **no** ``dispatch`` event.
+
+        ``--force`` (CLI) / ``force=True`` (API) only bypasses this check in
+        :meth:`foreman_plane.runner.Dispatcher.dispatch`; it does **not**
+        reset, reuse or invent an attempt/epoch.  Every allowed dispatch —
+        forced or not — calls :meth:`next_attempt_id` and therefore gets
+        ``epoch + 1``, a new ``attempt_id`` (``{task_id}-aNN``) and an
+        ``attempt`` event with ``previous_attempt_id``.  So forcing a
+        ``done`` task starts attempt 2, forcing a live ``running`` task
+        supersedes the older receipt (``_is_superseded`` compares epochs),
+        and a retry inside one attempt never writes a second ``dispatch``
+        event.  ``--force`` is about *permission to re-dispatch*, while
+        attempt/epoch are about *identity of the new run*.
+
+        **No bypass ``run_seq``**: ``run_seq`` exists only in the bypass
+        ledger's history.  The plane's counterpart is attempt/epoch (see
+        the module docstring); the idempotency key is
+        ``(task_id, attempt_id)`` and the semantics are at-least-once,
+        never exactly-once.
         """
         state = self.state_of(task_id)
         if not state:

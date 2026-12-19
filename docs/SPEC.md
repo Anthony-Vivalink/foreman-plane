@@ -132,6 +132,7 @@ class TaskCard:
 | `checkpoint` | v0.3.0 某一步做完了 | `step`、`artifact`（可选） |
 | `retry` | v0.3.0 一次可重试的失败 | `attempt`、`delay_s`、`exit_code`、`max_attempts` |
 | `attempt` | v0.3.0 开启一次新尝试（幂等键 = `(task_id, attempt_id)`，语义 at-least-once，**不承诺 exactly-once**） | `attempt_id`、`epoch`、`reason`、`previous_attempt_id`、`attempt_dir`、`lease_expires_at`、`lease_s` |
+| `fail_alert` | step 2b：`done` 判红后立刻追加一条**只记不拦**的告警事件（验收通过绝不发） | `verdict`、`acceptance_reason`、`acceptance_ok`、`agent`、`alert_ts`、`dedup_key`、`window_s`(24h)、`attempt_id`、`fail_alert_enforced` |
 
 **顺序铁律**：`blocked` 事件在闸门判定后立即写；**闸门 BLOCK 时绝不能有 `dispatch` 事件**（无幽灵派单）。
 
@@ -325,6 +326,9 @@ class ForemanConfig:
 - v0.3.0 租约：`ForemanConfig.lease_s`（默认 900 秒）。取值顺序：`FOREMAN_LEASE` 环境变量 >
   `agents.json` 顶层的 `"lease_s"` > 默认值。
 - **HOME 未设置时不得抛异常**（容器化的 CI 环境常见这种情况）。
+
+- step 2a/2b/3 灰度开关（默认全 `False`，只记不拦）：`PERMISSION_GATE_ENFORCED`、`CONCURRENCY_GATE_ENFORCED`、`FAIL_ALERT_ENFORCED`、`MODEL_EVIDENCE_ENFORCED`（`runner.py` 模块常量）。禁用时派单 `dispatch` 事件仍会多记 `scope`/`permission`/`permission_admission`、`concurrency_*`、`model_evidence` 等加性字段。
+- `concurrency` 配置：`settings.json` 顶层 `concurrency: {"max_global": N, "max_per_agent": M}`，非法或缺失按 1 处理；锁文件在 `<home>/locks/concurrency/`。
 
 ## 10. 测试（tests/，stdlib unittest）
 

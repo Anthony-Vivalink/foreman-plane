@@ -31,8 +31,19 @@ ENV_ACTOR = "FOREMAN_ACTOR"
 ENV_LEASE = "FOREMAN_LEASE"
 
 AGENTS_FILE = "agents.json"
+#: Step 2b — an optional, additive settings file.  Top-level keys of
+#: ``settings.json`` are merged over the top level of ``agents.json`` (the
+#: ``agents`` key always belongs to ``load_agents``).  A home with no such
+#: file keeps the exact old behaviour.
+SETTINGS_FILE = "settings.json"
 LEDGER_FILE = "ledger.jsonl"
 RUNS_DIR = "runs"
+
+#: Step 2b — concurrency limits.  A missing, malformed or non-positive
+#: ``max_global`` / ``max_per_agent`` falls back to 1, i.e. the single-slot
+#: plane that existed before the concurrency gate was introduced.
+DEFAULT_CONCURRENCY_LIMIT = 1
+CONCURRENCY_KEYS = ("max_global", "max_per_agent")
 
 #: Built-in execution bodies.  Every one of them is a generic CLI agent
 #: entry point — none of them depends on the host harness.
@@ -56,6 +67,10 @@ class ForemanConfig:
     #: v0.3.0 — lease length in seconds (a dispatched task holds the plane
     #: for this long unless a heartbeat refreshes it).
     lease_s: int = DEFAULT_LEASE_S
+    #: step 2b — effective ``max_global`` / ``max_per_agent`` limits.
+    concurrency: dict[str, int] = field(
+        default_factory=lambda: {key: DEFAULT_CONCURRENCY_LIMIT for key in CONCURRENCY_KEYS}
+    )
 
 
 def resolve_home(
@@ -75,16 +90,21 @@ def resolve_home(
     return base / ".foreman"
 
 
-def _read_home_json(home: str | os.PathLike[str]) -> dict:
-    """Raw JSON object of ``${FOREMAN_HOME}/agents.json`` — never raises."""
-    path = Path(home).expanduser() / AGENTS_FILE
+def _read_json_object(path: str | os.PathLike[str]) -> dict:
+    """Raw JSON object of one settings file — never raises."""
     try:
-        if not path.is_file():
+        candidate = Path(path).expanduser()
+        if not candidate.is_file():
             return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(candidate.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _read_home_json(home: str | os.PathLike[str]) -> dict:
+    """Raw JSON object of ``${FOREMAN_HOME}/agents.json`` — never raises."""
+    return _read_json_object(Path(home).expanduser() / AGENTS_FILE)
 
 
 def load_agents(home: str | os.PathLike[str]) -> dict[str, dict]:
@@ -107,12 +127,18 @@ def load_agents(home: str | os.PathLike[str]) -> dict[str, dict]:
 
 
 def load_settings(home: str | os.PathLike[str]) -> dict:
-    """Top level settings of ``${FOREMAN_HOME}/agents.json`` — never raises.
+    """Top level settings of the home — never raises.
 
     The ``agents`` key is handled by :func:`load_agents`; everything else
-    (for example ``lease_s``) is a plain setting of the plane.
+    (for example ``lease_s`` or step 2b's ``concurrency``) is a plain
+    setting of the plane.  ``agents.json`` is the historical home of those
+    settings; an optional ``settings.json`` adds keys on top of it.  Neither
+    file is required and neither can make this function raise.
     """
-    return {key: value for key, value in _read_home_json(home).items() if key != "agents"}
+    settings = {key: value for key, value in _read_home_json(home).items() if key != "agents"}
+    extra = _read_json_object(Path(home).expanduser() / SETTINGS_FILE)
+    settings.update({key: value for key, value in extra.items() if key != "agents"})
+    return settings
 
 
 def _resolve_timeout(env: Mapping[str, str]) -> int:
@@ -143,6 +169,46 @@ def _resolve_lease(env: Mapping[str, str], settings: Mapping[str, Any]) -> int:
     return DEFAULT_LEASE_S
 
 
+def _concurrency_limit(value: Any) -> int:
+    """One concurrency limit: a positive integer, or the default 1.
+
+    ``bool`` is not a number here, a non-integral float is illegal and a
+    string is only accepted when it spells a positive decimal integer.
+    Anything else — including ``None``, a dict or a negative value — is
+    treated exactly as "not configured" (非法→1), never as "unlimited".
+    """
+    if isinstance(value, bool):
+        return DEFAULT_CONCURRENCY_LIMIT
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return DEFAULT_CONCURRENCY_LIMIT
+        number = int(value)
+    elif isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            return DEFAULT_CONCURRENCY_LIMIT
+    else:
+        return DEFAULT_CONCURRENCY_LIMIT
+    return number if number > 0 else DEFAULT_CONCURRENCY_LIMIT
+
+
+def resolve_concurrency(settings: Mapping[str, Any] | None) -> dict[str, int]:
+    """Effective concurrency limits from a settings mapping — never raises.
+
+    ``settings["concurrency"]`` may hold ``max_global`` / ``max_per_agent``.
+    A missing block, a block of the wrong type, or an illegal value each
+    resolve to :data:`DEFAULT_CONCURRENCY_LIMIT` (1), so an old home with no
+    concurrency configuration behaves exactly like the single-slot plane
+    that preceded step 2b.
+    """
+    raw = (settings or {}).get("concurrency")
+    block = raw if isinstance(raw, dict) else {}
+    return {key: _concurrency_limit(block.get(key)) for key in CONCURRENCY_KEYS}
+
+
 def load_config(
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
@@ -150,13 +216,15 @@ def load_config(
     """Build the effective configuration."""
     env = os.environ if env is None else env
     home = resolve_home(env, cwd)
+    settings = load_settings(home)
     return ForemanConfig(
         home=home,
         ledger_path=home / LEDGER_FILE,
         runs_dir=home / RUNS_DIR,
         agents=load_agents(home),
         timeout_s=_resolve_timeout(env),
-        lease_s=_resolve_lease(env, load_settings(home)),
+        lease_s=_resolve_lease(env, settings),
+        concurrency=resolve_concurrency(settings),
     )
 
 
@@ -190,6 +258,7 @@ def describe(config: ForemanConfig, env: Mapping[str, str] | None = None) -> dic
         "runs_dir": str(config.runs_dir),
         "timeout_s": config.timeout_s,
         "lease_s": config.lease_s,
+        "concurrency": dict(config.concurrency),
         "default_agent": resolve_default_agent(env),
         "agents": sorted(config.agents),
     }
@@ -199,6 +268,9 @@ __all__ = [
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_AGENT",
     "DEFAULT_LEASE_S",
+    "DEFAULT_CONCURRENCY_LIMIT",
+    "CONCURRENCY_KEYS",
+    "SETTINGS_FILE",
     "ENV_HOME",
     "ENV_TIMEOUT",
     "ENV_AGENT",
@@ -209,6 +281,7 @@ __all__ = [
     "resolve_home",
     "load_agents",
     "load_settings",
+    "resolve_concurrency",
     "load_config",
     "resolve_default_agent",
     "resolve_actor",

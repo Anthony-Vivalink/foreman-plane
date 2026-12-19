@@ -117,6 +117,15 @@ are also collected inside `detail`, so both access styles work.
 | `retry`    | one attempt failed and will be repeated | `attempt`, `delay_s`, `exit_code`, `max_attempts`     |
 | `attempt`  | a dispatch allocated an attempt      | `attempt_id`, `epoch`, `previous_attempt_id`, `attempt_dir` |
 
+Additional record-only fields (additive, grey mode by default, all
+`*_ENFORCED` switches `False` until the owner turns them on):
+
+| event      | extra fields                                                      |
+| ---------- | ----------------------------------------------------------------- |
+| `dispatch` | `scope`, `permission`, `permission_declared`, `scope_declared`, `scope_unparsed`, `permission_unparsed`, `permission_high_risk`, `permission_undeclared_high_risk`, `permission_admission`, `permission_gate_enforced`, `permission_reason`, `concurrency_active`, `concurrency_active_agent`, `concurrency_limit`, `concurrency_observed`, `concurrency_over_limit`, `concurrency_gate_enforced`, `model_evidence` (object: `requested`/`applied`/`actual`/`verified`/`reason`, absent when the card has no `[model]`), `model_evidence_enforced` |
+| `done`     | `model_evidence` mirrors the dispatch value when present           |
+| `fail_alert` | one record-only event appended right after a red `done` (never after a passing acceptance): `verdict`, `acceptance_reason`, `acceptance_ok`, `acceptance_path`, `agent`, `alert_ts`, `dedup_key`, `window_s` (24h), `attempt_id`, `fail_alert_enforced` |
+
 **Ordering iron rule** — when the gate blocks, only a `blocked` event is
 written.  There is never a `dispatch` event for a task that did not run.
 

@@ -6,6 +6,51 @@ the CLI and the MCP server so that both front-ends behave identically.
 
 Keeping the orchestration here avoids adding a module outside the layout
 mandated by SPEC §1.
+
+Step 2a adds two preflight layers between the gate and ``Runner.run``:
+a permission admission check and a snapshot hook.  Both start in the
+"grey / record-only" mode (只记不拦) — they append fields to the ledger
+events but never refuse a dispatch by default, so a card without the new
+markers behaves exactly as before.  ``PERMISSION_GATE_ENFORCED`` is the
+switch reserved for tightening: ``False`` (default) records an undeclared
+high-risk permission in the ``dispatch`` event and carries on; ``True``
+turns it into a fail-closed ``permission_not_declared`` refusal.  The
+snapshot hook only ever *writes* ``manifest.json`` + ``rollback.sh``; the
+script requires explicit human confirmation and is never executed by the
+dispatcher (不自动回滚).
+
+Step 2b keeps the same additive grey-mode style and adds two more things:
+
+* a concurrency gate right after the gate (and after permission
+  admission), backed by lock files under ``<home>/locks/concurrency/``.
+  ``CONCURRENCY_GATE_ENFORCED=False`` (default) only records
+  ``concurrency_active`` / ``concurrency_limit`` / ``concurrency_observed``
+  in the ``dispatch`` event and adds a note; ``True`` fails closed with
+  ``reason=concurrency_limit``.  Locks are released in ``finally`` so an
+  exception in the middle of a dispatch can never leave a permanent slot.
+* the ``fail_alert`` event contract: one event appended right after a
+  ``done`` whose verdict is ``fail`` (or whose acceptance is red), deduped
+  on ``task_id + acceptance_reason`` over a 24h window read back from the
+  ledger.  A passing acceptance never alerts; nothing is ever delivered
+  outside the ledger (纯记录).
+
+Step 3 keeps the same additive grey-mode style and adds the **model
+override evidence**: when a card declares ``[model]`` (or the agent spec
+declares an applied model, or the accepted artefact carries an
+``actual_model``), the ``dispatch`` / ``done`` events and the receipt get
+an additive ``model_evidence`` object with ``requested`` / ``applied`` /
+``actual`` / ``verified`` / ``reason``.  ``MODEL_EVIDENCE_ENFORCED=False``
+(default) only records the fields plus a note — a mismatch or a missing
+readback **never** fails the dispatch; ``True`` is the reserved fail-closed
+switch.  No model related field at all means no new field, no note and no
+behaviour change whatsoever (旧路径不变).
+
+Step 3 also **writes down the idempotency spec** in the docstrings of
+:meth:`Dispatcher.dispatch` and :meth:`Ledger.is_already_dispatched`: the
+0.3.0 state-based rule, the fact that the plane does **not** introduce the
+bypass ledger's ``run_seq`` (its counterpart is attempt/epoch), and the
+relationship between ``--force`` and attempt/epoch.  No runtime behaviour
+of the idempotency check is changed.
 """
 
 from __future__ import annotations
@@ -41,10 +86,78 @@ from .ledger import (
     iso,
     lease_expired,
     lease_remaining_s,
+    parse_timestamp,
     utcnow,
 )
 
-__all__ = ["RunResult", "RetryPolicy", "Runner", "Dispatcher"]
+__all__ = [
+    "RunResult",
+    "RetryPolicy",
+    "Runner",
+    "Dispatcher",
+    "PERMISSION_GATE_ENFORCED",
+    "SNAPSHOT_BACKUP_MAX_BYTES",
+    "CONCURRENCY_GATE_ENFORCED",
+    "CONCURRENCY_LOCK_STALE_S",
+    "FAIL_ALERT_ENFORCED",
+    "FAIL_ALERT_WINDOW_S",
+    "FAIL_ALERT_QUEUE_FILE",
+    "MODEL_EVIDENCE_ENFORCED",
+    "MODEL_EVIDENCE_ACTUAL_KEYS",
+    "MODEL_EVIDENCE_MAX_BYTES",
+]
+
+#: Step 2a — permission admission switch.  ``False`` = grey mode: the
+#: parsed scope/permission are recorded truthfully in the ``dispatch``
+#: event, but nothing is refused.  ``True`` = fail closed: a card whose
+#: effective scope is ``system`` (or whose permission is
+#: ``danger-full-access``) without an explicit ``[permission]`` marker is
+#: blocked with ``reason=permission_not_declared``.  Keep ``False`` until
+#: the six cron cards and the legacy ledger have been shadow-compared.
+PERMISSION_GATE_ENFORCED = False
+
+#: Upper bound of one regular file copied into a snapshot backup directory.
+SNAPSHOT_BACKUP_MAX_BYTES = 8 * 1024 * 1024
+
+#: Step 2b — concurrency admission switch.  ``False`` = grey mode: the
+#: observed active locks, the effective limits and any stale locks are
+#: recorded as additive fields of the ``dispatch`` event, but nothing is
+#: refused.  ``True`` = fail closed with ``reason=concurrency_limit``.
+CONCURRENCY_GATE_ENFORCED = False
+
+#: A lock whose pid is gone, or whose timestamp is older than this, counts
+#: as stale and is cleaned up (and reported in the event).
+CONCURRENCY_LOCK_STALE_S = 3600
+
+#: Step 2b — fail_alert switch.  ``False`` = pure record-only (the event
+#: plus an append-only local queue line); no message is sent anywhere.
+#: Reserved for a future delivery layer, never used to skip the event or
+#: its 24h dedup.
+FAIL_ALERT_ENFORCED = False
+
+#: Dedup window of a fail_alert on ``task_id + acceptance_reason``.
+FAIL_ALERT_WINDOW_S = 24 * 3600
+
+#: Append-only, machine readable copy of emitted alerts under ``<home>``.
+FAIL_ALERT_QUEUE_FILE = "fail_alert_queue.jsonl"
+
+#: Step 3 — model override evidence switch.  ``False`` = grey mode: the
+#: evidence is recorded truthfully as an additive ``model_evidence`` field
+#: of the dispatch / done events and the receipt, and an unverified or
+#: mismatching readback only adds a note — it never fails the dispatch.
+#: ``True`` = reserved fail-closed tightening: an evidence whose
+#: ``verified`` is not ``True`` turns the verdict into ``fail``.  Keep
+#: ``False`` until the harness readback (``actual_model``) is proven on the
+#: cron cards; the same style as step 2a's ``PERMISSION_GATE_ENFORCED``.
+MODEL_EVIDENCE_ENFORCED = False
+
+#: Step 3 — keys read from the accepted artefact JSON for ``actual``.  A
+#: missing/unreadable/non-JSON artefact simply yields ``None`` (拿不到 →
+#: null), it never breaks the dispatch.
+MODEL_EVIDENCE_ACTUAL_KEYS = ("actual_model", "applied_model", "model_id")
+
+#: Upper bound of an artefact JSON inspected for the model readback.
+MODEL_EVIDENCE_MAX_BYTES = 1024 * 1024
 
 
 @dataclass
@@ -136,6 +249,53 @@ def _tail(text: str, limit: int = 2000) -> str:
     if len(stripped) <= limit:
         return stripped
     return "..." + stripped[-limit:]
+
+
+def _has_model_slot(template: str) -> bool:
+    """Whether an agent command template has a model injection slot.
+
+    Same structural test as the harness launcher's ``_has_argv_slot``:
+    ``--model <val>``, ``--model=<val>`` or a ``{model}`` placeholder.  The
+    plane never *invents* an applied model — it only recognises that the
+    launcher can inject one.
+    """
+    try:
+        tokens = shlex.split(template)
+    except ValueError:
+        tokens = template.split()
+    return any(token == "--model" or token.startswith("--model=") or "{model}" in token for token in tokens)
+
+
+def _read_actual_model(path: str | os.PathLike[str] | None) -> str | None:
+    """Read the ``actual`` model back from the accepted artefact JSON.
+
+    Only the explicit keys of :data:`MODEL_EVIDENCE_ACTUAL_KEYS` (top level,
+    or nested under ``evidence`` / ``model_evidence``) are trusted.  A
+    missing artefact, an oversized file, non-JSON content or any OSError
+    yields ``None`` — 拿不到就 null, never an exception, never a guess.
+    """
+    if not path:
+        return None
+    try:
+        target = Path(path).expanduser()
+        if not target.is_file() or target.stat().st_size > MODEL_EVIDENCE_MAX_BYTES:
+            return None
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    blocks = [data]
+    for name in ("evidence", "model_evidence"):
+        nested = data.get(name)
+        if isinstance(nested, dict):
+            blocks.append(nested)
+    for block in blocks:
+        for key in MODEL_EVIDENCE_ACTUAL_KEYS + ("actual",):
+            value = block.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
 
 
 class Runner:
@@ -363,6 +523,523 @@ class Dispatcher:
     def gate(self, card: TaskCard, workdir: str | os.PathLike[str] | None = None) -> GateDecision:
         return evaluate_gate(card, self.ledger, base_dir=workdir)
 
+    # ------------------------------------------------------------------
+    # step 2a preflight layers (gate -> here -> Runner.run)
+    # ------------------------------------------------------------------
+    def _permission_admission(self, card: TaskCard) -> tuple[dict[str, Any], list[str], bool]:
+        """Layer 1 — permission admission, grey mode by default.
+
+        The parsed ``scope`` / ``permission`` and the honest
+        ``permission_declared`` flag are returned as **additive** fields of
+        the ``dispatch`` event.  When ``scope=system`` (or the permission is
+        ``danger-full-access``) yet the card did not explicitly declare a
+        permission, ``permission_declared=false`` plus an explicit
+        ``permission_reason`` are recorded and a note is added — the
+        dispatch still proceeds.  ``PERMISSION_GATE_ENFORCED`` is the switch
+        reserved for later tightening: with ``False`` (default) this layer
+        is "只记不拦"; with ``True`` the third return value flips to
+        ``True`` and the caller fails closed with
+        ``reason=permission_not_declared``.  A card with none of the new
+        markers returns ``({}, [], False)`` — no event field, no note, no
+        behaviour change at all.
+        """
+        declared = bool(card.scope_declared or card.permission_declared)
+        if not declared:
+            return {}, [], False
+        high_risk = card.scope == "system" or card.permission == "danger-full-access"
+        undeclared_high_risk = high_risk and not card.permission_declared
+        reason = "high_risk_without_explicit_permission" if undeclared_high_risk else None
+        fields: dict[str, Any] = {
+            "scope": card.scope,
+            "permission": card.permission,
+            "permission_declared": card.permission_declared,
+            "scope_declared": card.scope_declared,
+            "scope_unparsed": card.scope_unparsed,
+            "permission_unparsed": card.permission_unparsed,
+            "permission_high_risk": high_risk,
+            "permission_undeclared_high_risk": undeclared_high_risk,
+            "permission_admission": "enforced" if PERMISSION_GATE_ENFORCED else "record_only",
+            "permission_gate_enforced": PERMISSION_GATE_ENFORCED,
+            "permission_reason": reason,
+        }
+        notes: list[str] = []
+        if undeclared_high_risk:
+            notes.append(
+                "high-risk scope without an explicit [permission] marker — "
+                "recorded, not blocked (grey mode)"
+            )
+        return fields, notes, bool(PERMISSION_GATE_ENFORCED and undeclared_high_risk)
+
+    def _snapshot_hook(
+        self, card: TaskCard, attempt_id: str, moment: datetime
+    ) -> dict[str, Any]:
+        """Layer 2 — snapshot hook, record-only, never auto-rollback.
+
+        A ``[snapshot]`` / ``【快照】`` declaration produces
+        ``<runs_dir>/snapshots/<attempt_id>/manifest.json`` and a
+        ``rollback.sh`` with mode 0755.  The script is meant for a human to
+        review and run *after* explicit confirmation; the dispatcher never
+        executes it.  Non-absolute paths are not blocked: they are listed
+        in ``snapshot_invalid_paths`` and explained by ``snapshot_reason``
+        (只记不拦).  Returns additive event fields, or ``{}`` when the card
+        declares no snapshot at all so legacy events stay byte-identical.
+        """
+        if not card.snapshot_declared:
+            return {}
+        invalid = list(card.snapshot_invalid)
+        reason: str | None = None
+        if invalid:
+            reason = "snapshot_path_not_absolute"
+        elif card.snapshot_unparsed:
+            reason = "snapshot_unparsed"
+        fields: dict[str, Any] = {
+            "snapshot_dir": None,
+            "rollback_script": None,
+            "snapshot_paths": list(card.snapshot),
+            "snapshot_invalid_paths": invalid,
+            "snapshot_unparsed": card.snapshot_unparsed,
+            "snapshot_reason": reason,
+            "snapshot_auto_rollback": False,
+        }
+        if not card.snapshot:
+            return fields
+        directory = self.config.runs_dir / "snapshots" / attempt_id
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            files: list[dict[str, Any]] = []
+            for index, raw_path in enumerate(card.snapshot):
+                source = Path(raw_path)
+                entry: dict[str, Any] = {
+                    "path": raw_path,
+                    "exists": source.exists(),
+                    "backup": None,
+                }
+                if source.is_file() and source.stat().st_size <= SNAPSHOT_BACKUP_MAX_BYTES:
+                    backup_dir = directory / "backup" / f"{index:03d}"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    target = backup_dir / source.name
+                    shutil.copy2(source, target)
+                    entry["backup"] = str(target)
+                files.append(entry)
+            manifest = {
+                "task_id": card.task_id,
+                "attempt_id": attempt_id,
+                "created_at": iso(moment),
+                "paths": list(card.snapshot),
+                "invalid_paths": invalid,
+                "files": files,
+                "rollback_script": "rollback.sh",
+                "requires_manual_confirmation": True,
+                "auto_rollback": False,
+            }
+            (directory / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            script = directory / "rollback.sh"
+            script.write_text(self._rollback_script(card.snapshot), encoding="utf-8")
+            script.chmod(0o755)
+            fields["snapshot_dir"] = str(directory)
+            fields["rollback_script"] = str(script)
+        except OSError as exc:  # a read-only runs dir must not break dispatch
+            fields["snapshot_reason"] = f"snapshot_dir_unwritable: {exc}"
+        return fields
+
+    @staticmethod
+    def _rollback_script(paths: list[str]) -> str:
+        """Body of rollback.sh: manual confirmation guard + best-effort copy.
+
+        The generated script is never called by the plane.  Paths are
+        single-quote escaped, so a declared path can never inject shell
+        commands into the script.
+        """
+        lines = [
+            "#!/bin/sh",
+            "# foreman-plane snapshot rollback — MANUAL CONFIRMATION ONLY.",
+            "# The dispatcher never executes this script. Review manifest.json,",
+            "# then set FOREMAN_SNAPSHOT_CONFIRM=YES and run it by hand.",
+            "set -eu",
+            'if [ "${FOREMAN_SNAPSHOT_CONFIRM:-}" != "YES" ]; then',
+            '  echo "refusing rollback: review manifest.json, then set FOREMAN_SNAPSHOT_CONFIRM=YES" >&2',
+            "  exit 2",
+            "fi",
+            'snapshot_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
+            'echo "manual rollback confirmed for $snapshot_dir"',
+        ]
+        for index, path in enumerate(paths):
+            quoted = "'" + path.replace("'", "'\\''") + "'"
+            lines.extend(
+                [
+                    f"target={quoted}",
+                    f'backup="$snapshot_dir/backup/{index:03d}/$(basename -- "$target")"',
+                    'if [ -f "$backup" ]; then',
+                    '  echo "restoring $target"',
+                    '  cp -p "$backup" "$target"',
+                    "else",
+                    '  echo "no backup for $target — restore by hand" >&2',
+                    "fi",
+                ]
+            )
+        lines.append('echo "review the restored paths before continuing"')
+        return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------
+    # step 2b: concurrency gate (grey: 只记不拦)
+    # ------------------------------------------------------------------
+    @property
+    def _concurrency_lock_dir(self) -> Path:
+        """Directory of the one-file-per-dispatch concurrency locks."""
+        return self.config.home / "locks" / "concurrency"
+
+    @staticmethod
+    def _pid_alive(pid: Any) -> bool:
+        """Whether ``pid`` still exists — never raises, never signals."""
+        try:
+            value = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if value <= 0:
+            return False
+        try:
+            os.kill(value, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True  # alive, just owned by somebody else
+        except OSError:
+            return False
+        return True
+
+    def _lock_stale_reason(self, payload: dict, moment: datetime) -> str | None:
+        """``pid_gone`` / ``lock_timeout`` / ``lock_unreadable``, or ``None``."""
+        if not payload:
+            return "lock_unreadable"
+        if not self._pid_alive(payload.get("pid")):
+            return "pid_gone"
+        ts = parse_timestamp(payload.get("ts"))
+        if ts is None:
+            return "lock_timeout"  # a lock of unknown age cannot be trusted
+        if (moment - ts).total_seconds() > CONCURRENCY_LOCK_STALE_S:
+            return "lock_timeout"
+        return None
+
+    def _observe_concurrency_locks(
+        self, directory: Path, agent_name: str, moment: datetime
+    ) -> tuple[dict[str, Any], list[dict]]:
+        """Count live locks, clean stale ones, and describe both.
+
+        Stale locks are unlinked so a dead worker can never hold a slot
+        forever; the removal is reported in the event, never hidden.
+        """
+        observed: dict[str, Any] = {
+            "active_global": 0,
+            "active_agent": 0,
+            "stale_locks": 0,
+            "active_lock_files": [],
+        }
+        stale: list[dict] = []
+        for path in sorted(directory.glob("*.lock")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            reason = self._lock_stale_reason(payload, moment)
+            if reason is not None:
+                stale.append(
+                    {
+                        "lock": path.name,
+                        "reason": reason,
+                        "task_id": payload.get("task_id"),
+                        "pid": payload.get("pid"),
+                    }
+                )
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+            observed["active_global"] += 1
+            observed["active_lock_files"].append(path.name)
+            if payload.get("agent") == agent_name:
+                observed["active_agent"] += 1
+        observed["stale_locks"] = len(stale)
+        return observed, stale
+
+    def _acquire_concurrency_lock(
+        self, card: TaskCard, agent_name: str, moment: datetime, directory: Path
+    ) -> Path | None:
+        """Write one lock file whose content carries pid/task_id/agent/ts."""
+        label = str(card.task_id or "task").replace("/", "_")
+        path = directory / f"{label}-{os.getpid()}-{time.time_ns()}.lock"
+        payload = {
+            "pid": os.getpid(),
+            "task_id": card.task_id,
+            "agent": agent_name,
+            "ts": iso(moment),
+        }
+        try:
+            with open(path, "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            return None
+        return path
+
+    @staticmethod
+    def _release_concurrency_lock(path: Path | None) -> None:
+        """Best effort release — a missing lock is already released."""
+        if path is None:
+            return
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    def _concurrency_check(
+        self, card: TaskCard, agent_name: str, moment: datetime
+    ) -> tuple[dict[str, Any], list[str], bool, Path | None]:
+        """Step 2b — concurrency gate, grey mode by default.
+
+        Reads ``config.concurrency`` (``max_global`` / ``max_per_agent``,
+        default 1), counts live lock files, cleans and reports stale ones,
+        then records ``concurrency_active`` / ``concurrency_limit`` /
+        ``concurrency_observed`` as **additive** fields of the ``dispatch``
+        event.  With ``CONCURRENCY_GATE_ENFORCED=False`` nothing is refused;
+        with ``True`` an oversubscribed dispatch fails closed with
+        ``reason=concurrency_limit`` (and its ``blocked`` event carries the
+        very same fields).
+        """
+        directory = self._concurrency_lock_dir
+        limits = self.config.concurrency
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        observed, stale = self._observe_concurrency_locks(directory, agent_name, moment)
+        over_global = observed["active_global"] >= limits["max_global"]
+        over_agent = observed["active_agent"] >= limits["max_per_agent"]
+        reasons = [name for name, over in (("max_global", over_global), ("max_per_agent", over_agent)) if over]
+        limit_reason = "+".join(reasons) or None
+        notes: list[str] = []
+        if stale:
+            notes.append(f"{len(stale)} stale concurrency lock(s) cleaned up — recorded, not blocked")
+        if limit_reason:
+            if CONCURRENCY_GATE_ENFORCED:
+                notes.append(f"concurrency limit reached ({limit_reason}) — dispatch blocked")
+            else:
+                notes.append(
+                    f"concurrency limit reached ({limit_reason}) — recorded, not blocked (grey mode)"
+                )
+        blocked = bool(CONCURRENCY_GATE_ENFORCED and limit_reason)
+        lock_path = None
+        if not blocked:
+            lock_path = self._acquire_concurrency_lock(card, agent_name, moment, directory)
+        fields: dict[str, Any] = {
+            "concurrency_active": observed["active_global"],
+            "concurrency_active_agent": observed["active_agent"],
+            "concurrency_limit": dict(limits),
+            "concurrency_limit_global": limits["max_global"],
+            "concurrency_limit_agent": limits["max_per_agent"],
+            "concurrency_observed": observed,
+            "concurrency_over_limit": bool(limit_reason),
+            "concurrency_limit_reason": limit_reason,
+            "concurrency_stale_locks": stale,
+            "concurrency_admission": "enforced" if CONCURRENCY_GATE_ENFORCED else "record_only",
+            "concurrency_gate_enforced": CONCURRENCY_GATE_ENFORCED,
+            "concurrency_lock_acquired": lock_path is not None,
+            "concurrency_notes": notes,
+        }
+        return fields, notes, blocked, lock_path
+
+    # ------------------------------------------------------------------
+    # step 3: model override evidence (grey: 只记不拦)
+    # ------------------------------------------------------------------
+    def _model_applied(self, agent_name: str, requested: str | None) -> str | None:
+        """The model actually passed to the harness, or ``None`` (不猜).
+
+        Ordered, honest sources — nothing is derived from prose:
+
+        1. an explicit ``cli_model`` / ``applied_model`` / ``model`` value
+           of the agent spec in ``agents.json`` (a concrete injected value);
+        2. when the agent's command template (``cli_command`` or
+           ``command``) has a ``--model`` / ``{model}`` slot, the launcher
+           injects the card's ``[model]`` value into it, so ``applied`` is
+           ``requested``;
+        3. no observable injection channel → ``None`` (拿不到就 null).
+
+        The plane cannot see the launcher's role-based selection or its
+        ``--dump-config`` readback; those live outside the plane and are
+        deliberately not guessed here.
+        """
+        spec = self.config.agents.get(agent_name)
+        if not isinstance(spec, dict):
+            return None
+        for key in ("cli_model", "applied_model", "model"):
+            value = spec.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        template = str(spec.get("cli_command") or spec.get("command") or "")
+        if _has_model_slot(template) and requested:
+            return requested
+        return None
+
+    def _model_evidence(
+        self,
+        card: TaskCard,
+        agent_name: str,
+        acceptance: AcceptanceResult | None = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Step 3 — additive model override evidence, grey mode by default.
+
+        ``requested`` is the card's ``[model]``, ``applied`` is what the
+        plane can observe was injected into the harness, ``actual`` is the
+        readback from the accepted artefact JSON (``actual_model`` & friends).
+        ``verified`` / ``reason`` follow a fixed rule:
+
+        ==============================================  ==========  ==========================
+        condition                                       verified    reason
+        ==============================================  ==========  ==========================
+        requested and applied disagree                  False       model_override_mismatch
+        applied unobservable, or no actual readback      None        model_override_unverified
+        actual disagrees with the expected model         False       model_override_mismatch
+        everything agrees                               True        None
+        ==============================================  ==========  ==========================
+
+        Call with ``acceptance=None`` before the run (dispatch event: the
+        readback is not available yet) and with the acceptance result after
+        the run (done event + receipt).  When **none** of the three model
+        fields is available, ``({}, [])`` is returned — no event field, no
+        note, no receipt key, i.e. the legacy path is byte-identical.
+        A problem only adds a note with ``MODEL_EVIDENCE_ENFORCED=False``;
+        ``True`` is the reserved fail-closed switch exercised in
+        :meth:`dispatch`.
+        """
+        requested = card.model
+        applied = self._model_applied(agent_name, requested)
+        actual = _read_actual_model(acceptance.path) if acceptance is not None else None
+        if requested is None and applied is None and actual is None:
+            return {}, []
+        expected = applied if applied is not None else requested
+        reason: str | None = None
+        if requested and applied and requested != applied:
+            reason = "model_override_mismatch"
+        elif applied is None or actual is None:
+            reason = "model_override_unverified"
+        elif actual != expected:
+            reason = "model_override_mismatch"
+        verified = (
+            True
+            if reason is None
+            else (False if reason == "model_override_mismatch" else None)
+        )
+        evidence = {
+            "requested": requested,
+            "applied": applied,
+            "actual": actual,
+            "verified": verified,
+            "reason": reason,
+            "admission": "enforced" if MODEL_EVIDENCE_ENFORCED else "record_only",
+            "model_evidence_enforced": MODEL_EVIDENCE_ENFORCED,
+        }
+        notes: list[str] = []
+        if reason and acceptance is not None:
+            if MODEL_EVIDENCE_ENFORCED:
+                notes.append(f"model override {reason} — failed closed (enforced)")
+            else:
+                notes.append(f"model override {reason} — recorded, not failed (grey mode)")
+        return {"model_evidence": evidence}, notes
+
+    # ------------------------------------------------------------------
+    # step 2b: fail_alert event contract + 24h dedup
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _fail_alert_dedup_key(task_id: str | None, acceptance_reason: str | None) -> str:
+        """The 24h dedup key: ``task_id + acceptance_reason``."""
+        return f"{task_id or ''}|{acceptance_reason or ''}"
+
+    def _recent_fail_alert(self, key: str, now: datetime) -> dict | None:
+        """A fail_alert with the same key inside the 24h window, or ``None``.
+
+        The history lives in the ledger itself — no new dependency and no
+        side file is needed to decide the dedup.
+        """
+        cutoff = now - timedelta(seconds=FAIL_ALERT_WINDOW_S)
+        for record in self.ledger.events():
+            if record.get("event") != "fail_alert":
+                continue
+            detail = record.get("detail") or {}
+            candidate = record.get("dedup_key") or detail.get("dedup_key")
+            if candidate is None:
+                # a pre-2b alert had no explicit key — derive it honestly
+                candidate = self._fail_alert_dedup_key(
+                    record.get("task_id"),
+                    record.get("acceptance_reason") or detail.get("acceptance_reason"),
+                )
+            if candidate != key:
+                continue
+            ts = parse_timestamp(record.get("ts"))
+            if ts is not None and cutoff <= ts <= now:
+                return record
+        return None
+
+    def _append_fail_alert_queue(self, record: dict) -> None:
+        """Append-only machine readable copy of one emitted alert."""
+        payload = {
+            "task_id": record.get("task_id"),
+            "verdict": record.get("verdict"),
+            "acceptance_reason": record.get("acceptance_reason"),
+            "agent": record.get("agent"),
+            "ts": record.get("ts"),
+            "dedup_key": record.get("dedup_key"),
+        }
+        try:
+            with open(self.config.home / FAIL_ALERT_QUEUE_FILE, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _fail_alert(
+        self,
+        card: TaskCard,
+        agent_name: str,
+        verdict: str,
+        acceptance: AcceptanceResult,
+        moment: datetime,
+        who: str,
+        attempt_id: str,
+    ) -> dict | None:
+        """Append one ``fail_alert`` after a red ``done``, deduped 24h.
+
+        Only ``verdict=fail`` (or an acceptance that explicitly went red)
+        alerts; **验收合格绝不告警**.  The dedup key is
+        ``task_id + acceptance_reason`` and the 24h history is read back
+        from the ledger.  Nothing is sent to any external system: the
+        ledger event and an append-only queue line are the whole contract.
+        """
+        if verdict != "fail" and acceptance.ok is not False:
+            return None
+        key = self._fail_alert_dedup_key(card.task_id, acceptance.reason)
+        now = utcnow()
+        if self._recent_fail_alert(key, now) is not None:
+            return None
+        record = self.ledger.append(
+            "fail_alert",
+            card.task_id,
+            verdict=verdict,
+            acceptance_reason=acceptance.reason,
+            acceptance_ok=acceptance.ok,
+            acceptance_path=acceptance.path,
+            agent=agent_name,
+            alert_ts=iso(moment),
+            dedup_key=key,
+            window_s=FAIL_ALERT_WINDOW_S,
+            attempt_id=attempt_id,
+            fail_alert_enforced=FAIL_ALERT_ENFORCED,
+            actor=who,
+        )
+        self._append_fail_alert_queue(record)
+        return record
+
     def dispatch(
         self,
         task_text: str,
@@ -380,11 +1057,42 @@ class Dispatcher:
         execution body can write into.  A re-dispatch of the same task id
         allocates a *new* attempt, so the artefacts of two attempts never
         mix and a receipt can always be traced back to one attempt.
+
+        Idempotency spec (0.3.0, step 3 written down; unchanged runtime):
+        the duplicate check is :meth:`Ledger.is_already_dispatched` and is
+        **state based**, not history based — ``blocked`` / ``stale`` (and a
+        ``running`` task with an expired lease) may be dispatched again,
+        ``running`` / ``dispatched`` with a live lease may not, and
+        ``done`` / ``cancelled`` need ``--force``.  A refused dispatch writes
+        no ``dispatch`` event.  ``--force`` (CLI) / ``force=True`` (API)
+        only *bypasses that check*: it never resets, reuses or invents an
+        attempt/epoch.  The very next step is always
+        :meth:`Ledger.next_attempt_id`, which allocates ``epoch + 1`` and a
+        fresh ``attempt_id`` from the ``attempt`` events, and writes an
+        ``attempt`` event with ``previous_attempt_id``.  Consequences:
+        ``--force`` on a ``done`` task starts attempt 2 (not a replay of
+        attempt 1); ``--force`` on a live ``running`` task makes the old
+        receipt superseded (:meth:`_superseded` sees the epoch moved on);
+        ``replan`` instead allocates a fresh task id.  A retry inside one
+        attempt never writes a second ``dispatch`` event.
+
+        **No bypass ``run_seq`` is introduced.**  ``run_seq`` only exists in
+        the bypass ledger's history; the plane's counterpart is the
+        ``attempt`` / ``epoch`` pair.  One-step comparison: where the bypass
+        ledger increments ``run_seq`` per run to attribute a late receipt,
+        the plane increments ``epoch`` per re-dispatch via
+        ``next_attempt_id()``, writes an ``attempt`` event and lets
+        ``_is_superseded`` compare the epoch of a receipt with the current
+        one.  Semantics stay **at-least-once with the idempotency key
+        ``(task_id, attempt_id)``**, never exactly-once.
         """
         who = actor or resolve_actor()
         card = parse_task_card(task_text)
         agent_name = agent or self.runner.agent
         moment = now or utcnow()
+
+        # --- step 3: evidence known before the run (grey: 只记不拦) ---
+        model_fields, _ = self._model_evidence(card, agent_name)
 
         # --- idempotency / duplicate check (before anything is written)
         if card.task_id and not force and self.ledger.is_already_dispatched(card.task_id, moment):
@@ -443,176 +1151,268 @@ class Dispatcher:
                 "notes": list(decision.notes),
             }
 
-        # --- allowed: dispatch, run, accept
-        completed = self.ledger.completed_steps(card.task_id) if card.task_id else []
-
-        # A previous worker died with an expired lease: record the recovery
-        # before the new attempt so the trail shows why we run again.
-        previous = self.ledger.state_of(card.task_id) if card.task_id else None
-        recovered = False
-        if (
-            previous
-            and previous.get("status") in ("running", "dispatched")
-            and lease_expired(previous, moment)
-        ):
+        # --- step 2a, layer 1: permission admission (grey: 只记不拦)
+        permission_fields, permission_notes, permission_block = self._permission_admission(card)
+        if permission_block:
             self.ledger.append(
-                "stale",
+                "blocked",
                 card.task_id,
-                reason="lease_expired",
-                lease_expires_at=previous.get("lease_expires_at"),
-                previous_status=previous.get("status"),
-                evaluated_at=iso(moment),
+                reason="permission_not_declared",
+                notes=permission_notes,
+                actor=who,
+                **permission_fields,
+            )
+            return {
+                "ok": False,
+                "blocked": True,
+                "dispatched": False,
+                "reason": "permission_not_declared",
+                "task_id": card.task_id,
+                "missing": [],
+                "needs_api_pending": False,
+                "notes": permission_notes,
+            }
+
+        # --- step 2b: concurrency gate (grey: 只记不拦)
+        concurrency_fields, concurrency_notes, concurrency_block, lock_path = (
+            self._concurrency_check(card, agent_name, moment)
+        )
+        if concurrency_block:
+            self.ledger.append(
+                "blocked",
+                card.task_id,
+                reason="concurrency_limit",
+                notes=concurrency_notes,
+                actor=who,
+                **concurrency_fields,
+            )
+            return {
+                "ok": False,
+                "blocked": True,
+                "dispatched": False,
+                "reason": "concurrency_limit",
+                "task_id": card.task_id,
+                "missing": [],
+                "needs_api_pending": False,
+                "notes": concurrency_notes,
+            }
+
+        # --- allowed: dispatch, run, accept
+        # Every exit from here (normal return or exception) releases the
+        # concurrency lock, so a failed dispatch cannot occupy a slot.
+        try:
+            completed = self.ledger.completed_steps(card.task_id) if card.task_id else []
+
+            # A previous worker died with an expired lease: record the recovery
+            # before the new attempt so the trail shows why we run again.
+            previous = self.ledger.state_of(card.task_id) if card.task_id else None
+            recovered = False
+            if (
+                previous
+                and previous.get("status") in ("running", "dispatched")
+                and lease_expired(previous, moment)
+            ):
+                self.ledger.append(
+                    "stale",
+                    card.task_id,
+                    reason="lease_expired",
+                    lease_expires_at=previous.get("lease_expires_at"),
+                    previous_status=previous.get("status"),
+                    evaluated_at=iso(moment),
+                    actor=who,
+                )
+                recovered = True
+
+            lease_expires_at = iso(moment + timedelta(seconds=self.config.lease_s))
+
+            # --- v0.3.0 (batch B): the attempt dimension -------------------
+            attempt_id, epoch = self.ledger.next_attempt_id(card.task_id)
+            attempt_dir = self._attempt_dir(workdir, attempt_id)
+            previous_attempt_id = (previous or {}).get("attempt_id")
+
+            # --- step 2a, layer 2: snapshot hook (still before Runner.run)
+            snapshot_fields = self._snapshot_hook(card, attempt_id, moment)
+
+            self.ledger.append(
+                "attempt",
+                card.task_id,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                reason="recovered" if recovered else "dispatch",
+                previous_attempt_id=previous_attempt_id,
+                attempt_dir=str(attempt_dir),
+                lease_expires_at=lease_expires_at,
+                lease_s=self.config.lease_s,
                 actor=who,
             )
-            recovered = True
-
-        lease_expires_at = iso(moment + timedelta(seconds=self.config.lease_s))
-
-        # --- v0.3.0 (batch B): the attempt dimension -------------------
-        attempt_id, epoch = self.ledger.next_attempt_id(card.task_id)
-        attempt_dir = self._attempt_dir(workdir, attempt_id)
-        previous_attempt_id = (previous or {}).get("attempt_id")
-        self.ledger.append(
-            "attempt",
-            card.task_id,
-            attempt_id=attempt_id,
-            epoch=epoch,
-            reason="recovered" if recovered else "dispatch",
-            previous_attempt_id=previous_attempt_id,
-            attempt_dir=str(attempt_dir),
-            lease_expires_at=lease_expires_at,
-            lease_s=self.config.lease_s,
-            actor=who,
-        )
-        self.ledger.append(
-            "dispatch",
-            card.task_id,
-            depends_on=list(card.depends_on),
-            needs_api=list(card.needs_api),
-            acceptance=card.acceptance,
-            needs_api_pending=decision.needs_api_pending,
-            agent=agent_name,
-            workdir=str(workdir) if workdir else None,
-            force=bool(force),
-            lease_expires_at=lease_expires_at,
-            lease_s=self.config.lease_s,
-            completed_steps=list(completed),
-            recovered=recovered,
-            attempt_id=attempt_id,
-            epoch=epoch,
-            attempt_dir=str(attempt_dir),
-            card_path=str(card_path) if card_path else None,
-            card_sha256=_sha256_text(task_text),
-            actor=who,
-        )
-        self.ledger.append(
-            "running",
-            card.task_id,
-            agent=agent_name,
-            lease_expires_at=lease_expires_at,
-            lease_s=self.config.lease_s,
-            attempt_id=attempt_id,
-            epoch=epoch,
-            actor=who,
-        )
-        result, attempts = self._run_with_retries(
-            card.task_id,
-            agent_name,
-            task_text,
-            workdir,
-            completed,
-            attempt_id=attempt_id,
-            attempt_dir=attempt_dir,
-        )
-
-        # The acceptance reads the artefact of **this** attempt: a relative
-        # path is looked up in the attempt directory first, the base
-        # directory is only the fallback for bodies that predate it.
-        acceptance: AcceptanceResult = verify(
-            card.acceptance,
-            exit_code=result.exit_code,
-            base_dir=workdir,
-            attempt_dir=attempt_dir,
-        )
-        acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
-        verdict = self._verdict(card, result, acceptance_ok)
-
-        # The race: the task was cancelled (or a newer attempt took over)
-        # while the worker was still running.  The receipt must not be
-        # taken for the success of the current attempt.
-        superseded, superseded_reason = self._superseded(card.task_id, epoch)
-
-        self.ledger.append(
-            "done",
-            card.task_id,
-            verdict=verdict,
-            acceptance_ok=acceptance_ok,
-            exit_code=result.exit_code,
-            duration_s=round(result.duration_s, 3),
-            timed_out=result.timed_out,
-            agent=agent_name,
-            acceptance_reason=acceptance.reason,
-            acceptance_path=acceptance.path,
-            acceptance_sha256=acceptance.sha256,
-            acceptance_size=acceptance.size_bytes,
-            acceptance_checks=acceptance.checks,
-            stderr_tail=_tail(result.stderr, 500),
-            attempts=attempts,
-            completed_steps=list(completed),
-            attempt_id=attempt_id,
-            epoch=epoch,
-            attempt_dir=str(attempt_dir),
-            superseded=superseded,
-            superseded_reason=superseded_reason,
-            actor=who,
-        )
-        notes = list(decision.notes)
-        if completed:
-            notes.append(
-                "re-dispatch: "
-                + ", ".join(completed)
-                + " already done — handed to the execution body as {completed_steps}"
+            self.ledger.append(
+                "dispatch",
+                card.task_id,
+                depends_on=list(card.depends_on),
+                needs_api=list(card.needs_api),
+                acceptance=card.acceptance,
+                needs_api_pending=decision.needs_api_pending,
+                agent=agent_name,
+                workdir=str(workdir) if workdir else None,
+                force=bool(force),
+                lease_expires_at=lease_expires_at,
+                lease_s=self.config.lease_s,
+                completed_steps=list(completed),
+                recovered=recovered,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                attempt_dir=str(attempt_dir),
+                card_path=str(card_path) if card_path else None,
+                card_sha256=_sha256_text(task_text),
+                actor=who,
+                **permission_fields,
+                **snapshot_fields,
+                **concurrency_fields,
+                **model_fields,
             )
-        if superseded:
-            notes.append(
-                f"the receipt was discarded ({superseded_reason}) — it does not "
-                "close the task"
+            self.ledger.append(
+                "running",
+                card.task_id,
+                agent=agent_name,
+                lease_expires_at=lease_expires_at,
+                lease_s=self.config.lease_s,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                actor=who,
             )
-        return {
-            "ok": verdict == "pass" and not superseded,
-            "blocked": False,
-            "dispatched": True,
-            "task_id": card.task_id,
-            "verdict": None if superseded else verdict,
-            "raw_verdict": verdict,
-            "acceptance_ok": acceptance_ok,
-            "acceptance_reason": acceptance.reason,
-            "acceptance_path": acceptance.path,
-            "acceptance_sha256": acceptance.sha256,
-            "acceptance_size": acceptance.size_bytes,
-            "needs_api_pending": decision.needs_api_pending,
-            "exit_code": result.exit_code,
-            "duration_s": round(result.duration_s, 3),
-            "timed_out": result.timed_out,
-            "stderr": _tail(result.stderr),
-            "notes": notes,
-            # --- v0.3.0 ---
-            "completed_steps": list(completed),
-            "skipped_steps": list(completed),
-            "resumed": bool(completed),
-            "attempts": attempts,
-            "retries": max(0, attempts - 1),
-            "recovered": recovered,
-            "lease_expires_at": lease_expires_at,
-            "lease_remaining_s": float(self.config.lease_s),
-            # --- v0.3.0 (batch B): attempt dimension ---
-            "attempt_id": attempt_id,
-            "epoch": epoch,
-            "attempt_dir": str(attempt_dir),
-            "previous_attempt_id": previous_attempt_id,
-            "superseded": superseded,
-            "superseded_reason": superseded_reason,
-        }
+            result, attempts = self._run_with_retries(
+                card.task_id,
+                agent_name,
+                task_text,
+                workdir,
+                completed,
+                attempt_id=attempt_id,
+                attempt_dir=attempt_dir,
+            )
+
+            # The acceptance reads the artefact of **this** attempt: a relative
+            # path is looked up in the attempt directory first, the base
+            # directory is only the fallback for bodies that predate it.
+            acceptance: AcceptanceResult = verify(
+                card.acceptance,
+                exit_code=result.exit_code,
+                base_dir=workdir,
+                attempt_dir=attempt_dir,
+            )
+            acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
+            verdict = self._verdict(card, result, acceptance_ok)
+
+            # --- step 3: final evidence (with the artefact readback) ---
+            model_fields_done, model_notes = self._model_evidence(
+                card, agent_name, acceptance
+            )
+            if MODEL_EVIDENCE_ENFORCED and (
+                model_fields_done.get("model_evidence", {}).get("verified") is not True
+            ):
+                # reserved fail-closed switch: with the default False this
+                # branch is dead and no verdict is ever changed
+                verdict = "fail"
+
+            # The race: the task was cancelled (or a newer attempt took over)
+            # while the worker was still running.  The receipt must not be
+            # taken for the success of the current attempt.
+            superseded, superseded_reason = self._superseded(card.task_id, epoch)
+
+            self.ledger.append(
+                "done",
+                card.task_id,
+                verdict=verdict,
+                acceptance_ok=acceptance_ok,
+                exit_code=result.exit_code,
+                duration_s=round(result.duration_s, 3),
+                timed_out=result.timed_out,
+                agent=agent_name,
+                acceptance_reason=acceptance.reason,
+                acceptance_path=acceptance.path,
+                acceptance_sha256=acceptance.sha256,
+                acceptance_size=acceptance.size_bytes,
+                acceptance_checks=acceptance.checks,
+                stderr_tail=_tail(result.stderr, 500),
+                attempts=attempts,
+                completed_steps=list(completed),
+                attempt_id=attempt_id,
+                epoch=epoch,
+                attempt_dir=str(attempt_dir),
+                superseded=superseded,
+                superseded_reason=superseded_reason,
+                actor=who,
+                **snapshot_fields,
+                **model_fields_done,
+            )
+            # --- step 2b: fail_alert right after a red done (24h dedup) ---
+            self._fail_alert(
+                card, agent_name, verdict, acceptance, moment, who, attempt_id
+            )
+            notes = list(decision.notes)
+            notes.extend(permission_notes)
+            notes.extend(concurrency_notes)
+            notes.extend(model_notes)
+            if snapshot_fields.get("snapshot_reason"):
+                notes.append(f"snapshot: {snapshot_fields['snapshot_reason']} — recorded, not blocked")
+            if completed:
+                notes.append(
+                    "re-dispatch: "
+                    + ", ".join(completed)
+                    + " already done — handed to the execution body as {completed_steps}"
+                )
+            if superseded:
+                notes.append(
+                    f"the receipt was discarded ({superseded_reason}) — it does not "
+                    "close the task"
+                )
+            return {
+                "ok": verdict == "pass" and not superseded,
+                "blocked": False,
+                "dispatched": True,
+                "task_id": card.task_id,
+                "verdict": None if superseded else verdict,
+                "raw_verdict": verdict,
+                "acceptance_ok": acceptance_ok,
+                "acceptance_reason": acceptance.reason,
+                "acceptance_path": acceptance.path,
+                "acceptance_sha256": acceptance.sha256,
+                "acceptance_size": acceptance.size_bytes,
+                "needs_api_pending": decision.needs_api_pending,
+                "exit_code": result.exit_code,
+                "duration_s": round(result.duration_s, 3),
+                "timed_out": result.timed_out,
+                "stderr": _tail(result.stderr),
+                "notes": notes,
+                # --- v0.3.0 ---
+                "completed_steps": list(completed),
+                "skipped_steps": list(completed),
+                "resumed": bool(completed),
+                "attempts": attempts,
+                "retries": max(0, attempts - 1),
+                "recovered": recovered,
+                "lease_expires_at": lease_expires_at,
+                "lease_remaining_s": float(self.config.lease_s),
+                # --- v0.3.0 (batch B): attempt dimension ---
+                "attempt_id": attempt_id,
+                "epoch": epoch,
+                "attempt_dir": str(attempt_dir),
+                "previous_attempt_id": previous_attempt_id,
+                "superseded": superseded,
+                "superseded_reason": superseded_reason,
+                # --- step 2a (only present when the card declares a snapshot) ---
+                **(
+                    {
+                        "snapshot_dir": snapshot_fields.get("snapshot_dir"),
+                        "rollback_script": snapshot_fields.get("rollback_script"),
+                    }
+                    if snapshot_fields
+                    else {}
+                ),
+                # --- step 3 (only present with model related evidence) ---
+                **model_fields_done,
+            }
+        finally:
+            self._release_concurrency_lock(lock_path)
 
     # ------------------------------------------------------------------
     def retry_policy(self, agent: str) -> RetryPolicy | None:

@@ -1,6 +1,6 @@
 """Task card contract (SPEC §2).
 
-Four markers may appear anywhere in the task text:
+Eight markers may appear anywhere in the task text:
 
 ============  ==================================  =====================
 marker        meaning                              field
@@ -9,16 +9,35 @@ marker        meaning                              field
 ``[depends_on]``  hard dependency (must be done+pass)  ``depends_on``
 ``[needs_api]``   soft dependency (artefact ready)      ``needs_api``
 ``[acceptance]``  acceptance artefact (+ criteria)    ``acceptance``
+``[scope]``       workspace | system                  ``scope``
+``[permission]``  workspace-write | danger-full-access ``permission``
+``[snapshot]``    comma separated absolute paths      ``snapshot``
+``[model]``       model id passed to the harness    ``model``
 ==============  ==================================  =====================
 
 The half-width bracketed form above is canonical.  The full-width variants
-``【id】`` / ``【depends_on】`` / ``【needs_api】`` / ``【验收】`` and the
-colon forms ``id:`` / ``depends_on:`` / ``needs_api:`` / ``验收:`` stay
-accepted, so cards written for older systems keep working.
+``【id】`` / ``【depends_on】`` / ``【needs_api】`` / ``【验收】`` /
+``【scope】`` / ``【permission】`` / ``【快照】`` / ``【model】`` and the
+colon forms ``id:`` / ``depends_on:`` / ``needs_api:`` / ``验收:`` /
+``scope:`` / ``permission:`` / ``snapshot:`` stay accepted, so cards
+written for older systems keep working.  The last four markers (step 2a's
+scope / permission / snapshot and step 3's model) are **additive**: a card
+without them parses exactly as it did before.  ``[model]`` is deliberately
+accepted only in the bracketed form — ``model:`` in English prose must not
+become a marker, so it cannot truncate the value of a preceding marker.
 
 Parsing never raises.  A marker that is present but yields no legal token
 is reported through an explicit ``*_unparsed`` flag — never as "no
-dependency", which would silently disable a hard gate.
+dependency", which would silently disable a hard gate.  The same style
+applies to the new markers: ``scope_unparsed``, ``permission_unparsed``,
+``snapshot_unparsed`` and ``model_unparsed``, plus ``scope_declared`` /
+``permission_declared`` / ``snapshot_declared`` / ``model_declared`` so a
+caller can tell "not declared" from "declared but unparseable".
+Non-absolute snapshot paths are kept in ``snapshot_invalid`` — they are
+recorded, never silently dropped.  ``model`` is the *requested* model id of
+the card; whether the harness really used it is decided by the additive
+``model_evidence`` of the dispatch (see ``foreman_plane.runner``), never by
+the parser.
 """
 
 from __future__ import annotations
@@ -34,6 +53,11 @@ __all__ = [
     "split_acceptance",
     "TASK_ID_RE",
     "PATH_TOKEN_RE",
+    "SNAPSHOT_PATH_RE",
+    "MODEL_TOKEN_RE",
+    "SCOPES",
+    "PERMISSIONS",
+    "SNAPSHOT_NAMES",
 ]
 
 #: Task id shape: ``T-`` + 8 digits (a real calendar date) + ``-`` + 2+ digits.
@@ -45,13 +69,32 @@ PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-./~]{1,200}(?:#[A-Za-z0-9_\-./~]{1,20
 #: Acceptance path: same character class, without the ``id#path`` prefix form.
 ACCEPT_PATH_RE = re.compile(r"^[A-Za-z0-9_\-./~]{1,200}$")
 
-#: Marker names accepted in the bracketed form.  ``acceptance`` is the
-#: ASCII spelling of ``验收`` and exists *only* in this form, so English
-#: prose such as "acceptance criteria: ..." can never be read as a marker.
-_BRACKETED_NAME = r"(?P<name>id|depends_on|needs_api|验收|acceptance)"
+#: Step 2a — a snapshot path must be absolute (``/...``), with no
+#: whitespace and no comma/CJK comma.  Anything else is *invalid*, not
+#: ignored: it lands in ``TaskCard.snapshot_invalid``.
+SNAPSHOT_PATH_RE = re.compile(r"^/[^\s,，]{1,400}$")
+
+#: Step 3 — the shape of one ``[model]`` id (``hy4std``, ``glm-5.3-flash``,
+#: ...).  Not a whitelist: the plane records the token, it never decides
+#: whether a model exists.
+MODEL_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
+
+#: Legal values of the ``[scope]`` / ``[permission]`` markers (step 2a).
+SCOPES = ("workspace", "system")
+PERMISSIONS = ("workspace-write", "danger-full-access")
+
+#: Marker names that carry the snapshot list.  ``snapshot`` is the ASCII
+#: spelling of ``快照``; unlike ``acceptance`` it is also accepted in the
+#: colon form so an English card can write ``snapshot: /a,/b``.
+SNAPSHOT_NAMES = ("快照", "snapshot")
+
+#: Marker names accepted in the bracketed form.  ``acceptance`` and ``model``
+#: (step 3) exist *only* in this form, so English prose such as
+#: "acceptance criteria: ..." or "model: ..." can never be read as a marker.
+_BRACKETED_NAME = r"(?P<name>id|depends_on|needs_api|验收|acceptance|scope|permission|快照|snapshot|model)"
 
 #: Marker names accepted in the colon form.
-_COLON_NAME = r"(?P<name>id|depends_on|needs_api|验收)"
+_COLON_NAME = r"(?P<name>id|depends_on|needs_api|验收|scope|permission|快照|snapshot)"
 
 #: ``[id]`` / ``【id】`` / ``[id]:`` / ``【id:】`` — bracketed form.
 _BRACKETED_RE = re.compile(
@@ -83,6 +126,21 @@ class TaskCard:
     depends_on_unparsed: bool = False
     needs_api_unparsed: bool = False
     acceptance_unparsed: bool = False
+    # --- step 2a: scope / permission / snapshot (additive) ---
+    scope: str | None = None
+    permission: str | None = None
+    snapshot: list[str] = field(default_factory=list)
+    snapshot_invalid: list[str] = field(default_factory=list)
+    scope_declared: bool = False
+    permission_declared: bool = False
+    snapshot_declared: bool = False
+    scope_unparsed: bool = False
+    permission_unparsed: bool = False
+    snapshot_unparsed: bool = False
+    # --- step 3: [model] (additive, evidence only) ---
+    model: str | None = None
+    model_declared: bool = False
+    model_unparsed: bool = False
 
 
 def _valid_ymd(digits: str) -> bool:
@@ -166,8 +224,50 @@ def _looks_like_value(kind: str, chunk: str) -> bool:
     if kind == "needs_api":
         parts = [p for p in re.split(r"[\s,，]+", chunk) if p]
         return bool(parts) and all(PATH_TOKEN_RE.match(p) for p in parts)
+    if kind == "scope":
+        return _choice_value([chunk], SCOPES) is not None
+    if kind == "permission":
+        return _choice_value([chunk], PERMISSIONS) is not None
+    if kind == "snapshot":
+        parts = _snapshot_tokens(chunk)
+        return bool(parts) and all(SNAPSHOT_PATH_RE.match(p) for p in parts)
+    if kind == "model":
+        return bool(MODEL_TOKEN_RE.fullmatch(chunk))
     # 验收: a path token optionally followed by ::criteria
     return bool(re.match(r"^[A-Za-z0-9_\-./~]{1,200}(::|$)", chunk))
+
+
+def _choice_value(values: list[str], legal: tuple[str, ...]) -> str | None:
+    """First legal choice found in the candidate values, case-insensitive.
+
+    Annotations and CJK punctuation around the token are tolerated, the
+    same way ``depends_on`` tolerates them around a task id.
+    """
+    for value in values:
+        for token in re.findall(r"[A-Za-z0-9_-]+", value or ""):
+            for option in legal:
+                if token.lower() == option:
+                    return option
+    return None
+
+
+def _snapshot_tokens(value: str) -> list[str]:
+    """Split one candidate value on English commas / whitespace."""
+    return [part.strip() for part in re.split(r"[,\s]+", value or "") if part.strip()]
+
+
+def _model_value(values: list[str]) -> str | None:
+    """First legal ``[model]`` token in the candidate values.
+
+    The same tolerant style as :func:`_choice_value`: annotations around
+    the token are ignored, so ``[model] hy4std (override)`` still yields
+    ``hy4std``.  It is *not* a whitelist — legality is the shape only.
+    """
+    for value in values:
+        for token in re.findall(r"[A-Za-z0-9._-]+", value or ""):
+            if MODEL_TOKEN_RE.fullmatch(token):
+                return token
+    return None
 
 
 def _candidate_values(text: str, markers: list[tuple[int, int, str]], index: int, kind: str) -> list[str]:
@@ -242,6 +342,59 @@ def parse_task_card(text: str) -> TaskCard:
                         usable = True
             card.acceptance = candidates[0] if candidates else None
             card.acceptance_unparsed = not usable
+
+        # --- step 2a: scope / permission / snapshot (additive) ---
+        if "scope" in by_name:
+            card.scope_declared = True
+            values = [
+                value
+                for index in by_name["scope"]
+                for value in _candidate_values(raw, markers, index, "scope")
+            ]
+            card.scope = _choice_value(values, SCOPES)
+            card.scope_unparsed = card.scope is None
+
+        if "permission" in by_name:
+            card.permission_declared = True
+            values = [
+                value
+                for index in by_name["permission"]
+                for value in _candidate_values(raw, markers, index, "permission")
+            ]
+            card.permission = _choice_value(values, PERMISSIONS)
+            card.permission_unparsed = card.permission is None
+
+        snapshot_indices = [
+            index
+            for name in SNAPSHOT_NAMES
+            for index in by_name.get(name, [])
+        ]
+        if snapshot_indices:
+            card.snapshot_declared = True
+            paths: list[str] = []
+            invalid: list[str] = []
+            for index in snapshot_indices:
+                for value in _candidate_values(raw, markers, index, "snapshot"):
+                    for token in _snapshot_tokens(value):
+                        if SNAPSHOT_PATH_RE.match(token):
+                            if token not in paths:
+                                paths.append(token)
+                        elif token not in invalid:
+                            invalid.append(token)
+            card.snapshot = paths
+            card.snapshot_invalid = invalid
+            card.snapshot_unparsed = not paths
+
+        # --- step 3: [model] (additive) ---
+        if "model" in by_name:
+            card.model_declared = True
+            values = [
+                value
+                for index in by_name["model"]
+                for value in _candidate_values(raw, markers, index, "model")
+            ]
+            card.model = _model_value(values)
+            card.model_unparsed = card.model is None
     except Exception:  # pragma: no cover - defensive, parsing must not raise
         card.task_id = None
         card.depends_on = []
@@ -250,4 +403,21 @@ def parse_task_card(text: str) -> TaskCard:
         card.depends_on_unparsed = "depends_on" in raw.lower()
         card.needs_api_unparsed = "needs_api" in raw.lower()
         card.acceptance_unparsed = any(name in raw.lower() for name in ACCEPTANCE_NAMES)
+        # a defensive fallback must not invent a permission decision: the
+        # declaration flags stay honest, the values stay empty/unparsed
+        lowered = raw.lower()
+        card.scope = None
+        card.permission = None
+        card.snapshot = []
+        card.snapshot_invalid = []
+        card.scope_declared = "scope" in lowered
+        card.permission_declared = "permission" in lowered
+        card.snapshot_declared = any(name in lowered for name in SNAPSHOT_NAMES)
+        card.scope_unparsed = card.scope_declared
+        card.permission_unparsed = card.permission_declared
+        card.snapshot_unparsed = card.snapshot_declared
+        # a defensive fallback must not invent a model decision either
+        card.model = None
+        card.model_declared = "model" in lowered
+        card.model_unparsed = card.model_declared
     return card
