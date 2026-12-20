@@ -430,7 +430,10 @@ class Step2bFailAlertTests(Step2bTestCase):
         alert = self.alerts(dispatcher)[0]
         self.assertEqual(alert["task_id"], TASK)
         self.assertEqual(alert["verdict"], "fail")
-        self.assertIsNone(alert["acceptance_reason"])
+        # M4（ROI-2）：告警必须带失败原因 —— 验收没给分类时用 verdict 回落，
+        # 且旧的分类仍单独留在 acceptance_reason_category（dedup_key 不变）。
+        self.assertEqual(alert["acceptance_reason"], "verdict_fail")
+        self.assertIsNone(alert["acceptance_reason_category"])
         self.assertEqual(alert["agent"], "stub")
         self.assertIn("ts", alert)
         self.assertIn("alert_ts", alert)

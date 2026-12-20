@@ -45,6 +45,16 @@ RUNS_DIR = "runs"
 DEFAULT_CONCURRENCY_LIMIT = 1
 CONCURRENCY_KEYS = ("max_global", "max_per_agent")
 
+#: The four grey switches of the plane (step 2a / 2b / 3).  They used to be
+#: module constants of ``runner.py`` — switching one meant editing the
+#: source and restarting the caller.  They are read from the home settings
+#: instead:  ``{"enforced": {"permission": false, "concurrency": false,
+#: "fail_alert": false, "model_evidence": false}}``.  A key that is absent
+#: (or holds an illegal value) stays **not configured** (``None``) and the
+#: plane falls back to its module default — which is ``False`` for every
+#: one of them, i.e. the behaviour of a home without any configuration.
+ENFORCED_KEYS = ("permission", "concurrency", "fail_alert", "model_evidence")
+
 #: Built-in execution bodies.  Every one of them is a generic CLI agent
 #: entry point — none of them depends on the host harness.
 BUILTIN_AGENTS: dict[str, dict] = {
@@ -70,6 +80,11 @@ class ForemanConfig:
     #: step 2b — effective ``max_global`` / ``max_per_agent`` limits.
     concurrency: dict[str, int] = field(
         default_factory=lambda: {key: DEFAULT_CONCURRENCY_LIMIT for key in CONCURRENCY_KEYS}
+    )
+    #: step 2a/2b/3 — the four grey switches.  ``None`` means "not
+    #: configured" (the plane falls back to its module default, ``False``).
+    enforced: dict[str, bool | None] = field(
+        default_factory=lambda: {key: None for key in ENFORCED_KEYS}
     )
 
 
@@ -209,6 +224,40 @@ def resolve_concurrency(settings: Mapping[str, Any] | None) -> dict[str, int]:
     return {key: _concurrency_limit(block.get(key)) for key in CONCURRENCY_KEYS}
 
 
+def _enforced_flag(value: Any) -> bool | None:
+    """One grey switch: ``True`` / ``False``, or ``None`` (not configured).
+
+    Only a real boolean is trusted.  The strings ``"true"`` / ``"false"``
+    (and ``"1"`` / ``"0"``) are accepted because a settings file is written
+    by hand; everything else — a number, a dict, a list, a random word — is
+    treated as *not configured* and never as ``True``.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "yes", "on", "1"):
+            return True
+        if text in ("false", "no", "off", "0"):
+            return False
+        return None
+    return None
+
+
+def resolve_enforced(settings: Mapping[str, Any] | None) -> dict[str, bool | None]:
+    """Effective grey switches from a settings mapping — never raises.
+
+    ``settings["enforced"]`` may hold ``permission`` / ``concurrency`` /
+    ``fail_alert`` / ``model_evidence``.  A missing block, a block of the
+    wrong type, or an illegal value each resolve to ``None`` ("not
+    configured"), so a home without an ``enforced`` block behaves exactly
+    like the plane that only had module constants.
+    """
+    raw = (settings or {}).get("enforced")
+    block = raw if isinstance(raw, dict) else {}
+    return {key: _enforced_flag(block.get(key)) for key in ENFORCED_KEYS}
+
+
 def load_config(
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
@@ -225,6 +274,7 @@ def load_config(
         timeout_s=_resolve_timeout(env),
         lease_s=_resolve_lease(env, settings),
         concurrency=resolve_concurrency(settings),
+        enforced=resolve_enforced(settings),
     )
 
 
@@ -259,6 +309,7 @@ def describe(config: ForemanConfig, env: Mapping[str, str] | None = None) -> dic
         "timeout_s": config.timeout_s,
         "lease_s": config.lease_s,
         "concurrency": dict(config.concurrency),
+        "enforced": dict(config.enforced),
         "default_agent": resolve_default_agent(env),
         "agents": sorted(config.agents),
     }
@@ -270,6 +321,7 @@ __all__ = [
     "DEFAULT_LEASE_S",
     "DEFAULT_CONCURRENCY_LIMIT",
     "CONCURRENCY_KEYS",
+    "ENFORCED_KEYS",
     "SETTINGS_FILE",
     "ENV_HOME",
     "ENV_TIMEOUT",
@@ -282,6 +334,7 @@ __all__ = [
     "load_agents",
     "load_settings",
     "resolve_concurrency",
+    "resolve_enforced",
     "load_config",
     "resolve_default_agent",
     "resolve_actor",

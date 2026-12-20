@@ -51,6 +51,26 @@ Step 3 also **writes down the idempotency spec** in the docstrings of
 bypass ledger's ``run_seq`` (its counterpart is attempt/epoch), and the
 relationship between ``--force`` and attempt/epoch.  No runtime behaviour
 of the idempotency check is changed.
+
+M4 (2026-12-20) makes the four grey switches **configurable** instead of
+module constants:  ``PERMISSION_GATE_ENFORCED`` /
+``CONCURRENCY_GATE_ENFORCED`` / ``FAIL_ALERT_ENFORCED`` /
+``MODEL_EVIDENCE_ENFORCED`` keep their meaning and their ``False`` default,
+but the effective value is read from the home settings
+(``{"enforced": {"permission": false, "concurrency": false,
+"fail_alert": false, "model_evidence": false}}``) — a switch that is not
+configured falls back to the module constant, so a home without any
+``enforced`` block behaves **exactly** as before.  Every dispatch records
+the effective snapshot in the ``dispatch`` event, and a flip between two
+snapshots appends a ``gate_switch_changed`` audit event, so "who switched
+what and when" is answerable from the ledger alone.
+
+M4 also (a) puts the **failure reason** into the ``fail_alert`` event
+(``stderr_tail`` — at most 800 characters — plus ``failure_reason`` and a
+non-empty ``acceptance_reason``), and (b) puts the attempt directory at
+one single place:  ``<home>/attempts/<attempt_id>`` (before: it followed
+the workdir, which scattered empty ``attempts/`` folders over the
+workspace).
 """
 
 from __future__ import annotations
@@ -159,6 +179,14 @@ MODEL_EVIDENCE_ACTUAL_KEYS = ("actual_model", "applied_model", "model_id")
 #: Upper bound of an artefact JSON inspected for the model readback.
 MODEL_EVIDENCE_MAX_BYTES = 1024 * 1024
 
+#: M4 — the names of the four grey switches and the event that records a
+#: flip between two snapshots of them.
+ENFORCED_SWITCH_NAMES = ("permission", "concurrency", "fail_alert", "model_evidence")
+GATE_SWITCH_EVENT = "gate_switch_changed"
+
+#: M4 — upper bound of the stderr tail carried by a ``fail_alert``.
+FAIL_ALERT_STDERR_MAX_CHARS = 800
+
 
 @dataclass
 class RunResult:
@@ -249,6 +277,62 @@ def _tail(text: str, limit: int = 2000) -> str:
     if len(stripped) <= limit:
         return stripped
     return "..." + stripped[-limit:]
+
+
+def _module_switch_default(name: str) -> bool:
+    """The module level default of one grey switch.
+
+    Read **at call time** (not at import time) so that a test — or an
+    operator that patches ``runner.CONCURRENCY_GATE_ENFORCED`` — still
+    sees the patched value.  This keeps the historical contract of the
+    constants: they are the *fallback* for a home that does not configure
+    the switch.
+    """
+    defaults = {
+        "permission": PERMISSION_GATE_ENFORCED,
+        "concurrency": CONCURRENCY_GATE_ENFORCED,
+        "fail_alert": FAIL_ALERT_ENFORCED,
+        "model_evidence": MODEL_EVIDENCE_ENFORCED,
+    }
+    return bool(defaults[name])
+
+
+def _failure_evidence(
+    result: Any | None,
+    limit: int = FAIL_ALERT_STDERR_MAX_CHARS,
+) -> tuple[str, str]:
+    """``(stderr_tail, failure_reason)`` of a failed execution body.
+
+    ``stderr_tail`` is the tail of the body's stderr and never longer than
+    ``limit`` characters.  A body that failed **without saying anything on
+    stderr** falls back to its stdout — an execution body that fails
+    loudly on stdout must not leave the alert without a reason.
+
+    ``failure_reason`` is the first line of that tail that looks like an
+    error (``error`` / ``exception`` / ``failed`` / ``fatal`` / ``denied``
+    / ``no credits`` …).  A line that looks like nothing in particular is
+    **not** promoted to a reason — the acceptance category stays the
+    better answer than an arbitrary ``ok`` on stdout.
+    """
+    if result is None:
+        return "", ""
+    stderr = _as_text(getattr(result, "stderr", "")).strip()
+    stdout = _as_text(getattr(result, "stdout", "")).strip()
+    text = stderr or stdout
+    if not text:
+        return "", ""
+    tail = text[-limit:] if len(text) > limit else text
+    needles = ("error", "exception", "failed", "fatal", "denied", "no credit", "refused")
+    reason = ""
+    for line in tail.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if any(needle in lowered for needle in needles):
+            reason = stripped[:200]
+            break
+    return tail, reason
 
 
 def _has_model_slot(template: str) -> bool:
@@ -524,6 +608,77 @@ class Dispatcher:
         return evaluate_gate(card, self.ledger, base_dir=workdir)
 
     # ------------------------------------------------------------------
+    # M4 — the four grey switches: configuration driven + audited
+    # ------------------------------------------------------------------
+    def _enforced(self, name: str) -> bool:
+        """The effective value of one grey switch.
+
+        The home settings win **when they say something**
+        (``enforced.<name>``); otherwise the module constant is the
+        fallback.  With no configuration at all every switch is ``False``,
+        i.e. the grey mode the plane has always had (默认行为与现状完全
+        等价).
+        """
+        enforced = getattr(self.config, "enforced", None)
+        configured = enforced.get(name) if isinstance(enforced, dict) else None
+        if configured is None:
+            return bool(_module_switch_default(name))
+        return bool(configured)
+
+    def _enforced_snapshot(self) -> dict[str, bool]:
+        """The effective value of the four switches, as a plain dict."""
+        return {name: self._enforced(name) for name in ENFORCED_SWITCH_NAMES}
+
+    def _last_enforced_snapshot(self) -> dict[str, Any] | None:
+        """The newest ``enforced`` snapshot the ledger knows — or ``None``.
+
+        Only the events that carry an ``enforced`` field are considered
+        (the ``dispatch`` events and the ``gate_switch_changed`` audits).
+        """
+        found: dict[str, Any] | None = None
+        for record in self.ledger.events():
+            candidate = record.get("enforced")
+            if not isinstance(candidate, dict):
+                detail = record.get("detail")
+                candidate = detail.get("enforced") if isinstance(detail, dict) else None
+            if isinstance(candidate, dict):
+                found = candidate
+        return found
+
+    def _audit_gate_switch(self, moment: datetime, who: str) -> dict[str, Any] | None:
+        """Append a ``gate_switch_changed`` event when a switch flipped.
+
+        The reference is the **last snapshot the ledger knows**.  The very
+        first snapshot is only a baseline — nothing changed yet, so no
+        event is written and a plane whose configuration is never touched
+        behaves exactly as before (no new event, no new noise).
+
+        A flip writes one event with the new snapshot, the previous one and
+        the per-switch ``before`` / ``after`` — so "who switched what and
+        when" is answerable from the ledger alone.
+        """
+        snapshot = self._enforced_snapshot()
+        previous = self._last_enforced_snapshot()
+        if previous is None:
+            return None
+        changed = {
+            name: {"before": bool(previous.get(name)), "after": bool(value)}
+            for name, value in snapshot.items()
+            if bool(previous.get(name)) != bool(value)
+        }
+        if not changed:
+            return None
+        return self.ledger.append(
+            GATE_SWITCH_EVENT,
+            None,
+            enforced=snapshot,
+            previous_enforced={name: bool(previous.get(name)) for name in snapshot},
+            changed=changed,
+            detected_at=moment.isoformat(),
+            actor=who,
+        )
+
+    # ------------------------------------------------------------------
     # step 2a preflight layers (gate -> here -> Runner.run)
     # ------------------------------------------------------------------
     def _permission_admission(self, card: TaskCard) -> tuple[dict[str, Any], list[str], bool]:
@@ -546,6 +701,7 @@ class Dispatcher:
         declared = bool(card.scope_declared or card.permission_declared)
         if not declared:
             return {}, [], False
+        enforced = self._enforced("permission")
         high_risk = card.scope == "system" or card.permission == "danger-full-access"
         undeclared_high_risk = high_risk and not card.permission_declared
         reason = "high_risk_without_explicit_permission" if undeclared_high_risk else None
@@ -558,8 +714,8 @@ class Dispatcher:
             "permission_unparsed": card.permission_unparsed,
             "permission_high_risk": high_risk,
             "permission_undeclared_high_risk": undeclared_high_risk,
-            "permission_admission": "enforced" if PERMISSION_GATE_ENFORCED else "record_only",
-            "permission_gate_enforced": PERMISSION_GATE_ENFORCED,
+            "permission_admission": "enforced" if enforced else "record_only",
+            "permission_gate_enforced": enforced,
             "permission_reason": reason,
         }
         notes: list[str] = []
@@ -568,7 +724,7 @@ class Dispatcher:
                 "high-risk scope without an explicit [permission] marker — "
                 "recorded, not blocked (grey mode)"
             )
-        return fields, notes, bool(PERMISSION_GATE_ENFORCED and undeclared_high_risk)
+        return fields, notes, bool(enforced and undeclared_high_risk)
 
     def _snapshot_hook(
         self, card: TaskCard, attempt_id: str, moment: datetime
@@ -815,6 +971,7 @@ class Dispatcher:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        enforced = self._enforced("concurrency")
         observed, stale = self._observe_concurrency_locks(directory, agent_name, moment)
         over_global = observed["active_global"] >= limits["max_global"]
         over_agent = observed["active_agent"] >= limits["max_per_agent"]
@@ -824,13 +981,13 @@ class Dispatcher:
         if stale:
             notes.append(f"{len(stale)} stale concurrency lock(s) cleaned up — recorded, not blocked")
         if limit_reason:
-            if CONCURRENCY_GATE_ENFORCED:
+            if enforced:
                 notes.append(f"concurrency limit reached ({limit_reason}) — dispatch blocked")
             else:
                 notes.append(
                     f"concurrency limit reached ({limit_reason}) — recorded, not blocked (grey mode)"
                 )
-        blocked = bool(CONCURRENCY_GATE_ENFORCED and limit_reason)
+        blocked = bool(enforced and limit_reason)
         lock_path = None
         if not blocked:
             lock_path = self._acquire_concurrency_lock(card, agent_name, moment, directory)
@@ -844,8 +1001,8 @@ class Dispatcher:
             "concurrency_over_limit": bool(limit_reason),
             "concurrency_limit_reason": limit_reason,
             "concurrency_stale_locks": stale,
-            "concurrency_admission": "enforced" if CONCURRENCY_GATE_ENFORCED else "record_only",
-            "concurrency_gate_enforced": CONCURRENCY_GATE_ENFORCED,
+            "concurrency_admission": "enforced" if enforced else "record_only",
+            "concurrency_gate_enforced": enforced,
             "concurrency_lock_acquired": lock_path is not None,
             "concurrency_notes": notes,
         }
@@ -914,6 +1071,7 @@ class Dispatcher:
         ``True`` is the reserved fail-closed switch exercised in
         :meth:`dispatch`.
         """
+        enforced = self._enforced("model_evidence")
         requested = card.model
         applied = self._model_applied(agent_name, requested)
         actual = _read_actual_model(acceptance.path) if acceptance is not None else None
@@ -938,12 +1096,12 @@ class Dispatcher:
             "actual": actual,
             "verified": verified,
             "reason": reason,
-            "admission": "enforced" if MODEL_EVIDENCE_ENFORCED else "record_only",
-            "model_evidence_enforced": MODEL_EVIDENCE_ENFORCED,
+            "admission": "enforced" if enforced else "record_only",
+            "model_evidence_enforced": enforced,
         }
         notes: list[str] = []
         if reason and acceptance is not None:
-            if MODEL_EVIDENCE_ENFORCED:
+            if enforced:
                 notes.append(f"model override {reason} — failed closed (enforced)")
             else:
                 notes.append(f"model override {reason} — recorded, not failed (grey mode)")
@@ -988,9 +1146,14 @@ class Dispatcher:
             "task_id": record.get("task_id"),
             "verdict": record.get("verdict"),
             "acceptance_reason": record.get("acceptance_reason"),
+            "acceptance_reason_category": record.get("acceptance_reason_category"),
             "agent": record.get("agent"),
             "ts": record.get("ts"),
             "dedup_key": record.get("dedup_key"),
+            # M4: the *why* of the failure travels with the alert
+            "failure_reason": record.get("failure_reason"),
+            "stderr_tail": record.get("stderr_tail"),
+            "exit_code": record.get("exit_code"),
         }
         try:
             with open(self.config.home / FAIL_ALERT_QUEUE_FILE, "a", encoding="utf-8") as handle:
@@ -1007,6 +1170,7 @@ class Dispatcher:
         moment: datetime,
         who: str,
         attempt_id: str,
+        result: Any | None = None,
     ) -> dict | None:
         """Append one ``fail_alert`` after a red ``done``, deduped 24h.
 
@@ -1015,18 +1179,45 @@ class Dispatcher:
         ``task_id + acceptance_reason`` and the 24h history is read back
         from the ledger.  Nothing is sent to any external system: the
         ledger event and an append-only queue line are the whole contract.
+
+        M4 — the alert carries the **why**, not only the *what*:
+
+        * ``acceptance_reason`` — the **why**, never empty: the failure
+          reason read out of the execution body wins, then the acceptance
+          category, then the verdict itself.  The old classification stays
+          visible in ``acceptance_reason_category``.
+        * ``stderr_tail`` — the tail of the execution body's stderr, at
+          most :data:`FAIL_ALERT_STDERR_MAX_CHARS` characters.  A body
+          that failed without writing to stderr falls back to its stdout.
+        * ``failure_reason`` — the first error-looking line of that tail.
+        * ``exit_code`` / ``timed_out`` — the raw facts of the run.
+
+        The 24h **dedup key** stays the stable category
+        (``task_id + acceptance_reason_category``) — a noisy stderr must
+        not break the dedup.
+
+        Without a ``result`` (a red acceptance without a body) the new
+        fields are simply empty — the event keeps its old shape.
         """
         if verdict != "fail" and acceptance.ok is not False:
             return None
-        key = self._fail_alert_dedup_key(card.task_id, acceptance.reason)
+        stderr_tail, failure_reason = _failure_evidence(result)
+        # The *category* of the failure (artifact_missing / …) stays the
+        # stable dedup key; the *reason* the body died is what the alert
+        # has to carry (M4 — 告警链必须看得见失败原因).
+        category_reason = acceptance.reason
+        acceptance_reason = failure_reason or category_reason or f"verdict_{verdict}"
+        key = self._fail_alert_dedup_key(card.task_id, category_reason)
         now = utcnow()
         if self._recent_fail_alert(key, now) is not None:
             return None
+        enforced = self._enforced("fail_alert")
         record = self.ledger.append(
             "fail_alert",
             card.task_id,
             verdict=verdict,
-            acceptance_reason=acceptance.reason,
+            acceptance_reason=acceptance_reason,
+            acceptance_reason_category=category_reason,
             acceptance_ok=acceptance.ok,
             acceptance_path=acceptance.path,
             agent=agent_name,
@@ -1034,7 +1225,11 @@ class Dispatcher:
             dedup_key=key,
             window_s=FAIL_ALERT_WINDOW_S,
             attempt_id=attempt_id,
-            fail_alert_enforced=FAIL_ALERT_ENFORCED,
+            fail_alert_enforced=enforced,
+            stderr_tail=stderr_tail,
+            failure_reason=failure_reason,
+            exit_code=getattr(result, "exit_code", None),
+            timed_out=getattr(result, "timed_out", None),
             actor=who,
         )
         self._append_fail_alert_queue(record)
@@ -1053,7 +1248,8 @@ class Dispatcher:
         """Dispatch one task and return the receipt.
 
         Every dispatch allocates an **attempt**: an ``attempt_id``, an
-        ``epoch`` and a directory ``<workdir>/attempts/<attempt_id>/`` the
+        ``epoch`` and a directory ``<home>/attempts/<attempt_id>/`` (M4 —
+        always under the foreman home, never under the workdir) the
         execution body can write into.  A re-dispatch of the same task id
         allocates a *new* attempt, so the artefacts of two attempts never
         mix and a receipt can always be traced back to one attempt.
@@ -1090,6 +1286,11 @@ class Dispatcher:
         card = parse_task_card(task_text)
         agent_name = agent or self.runner.agent
         moment = now or utcnow()
+
+        # --- M4: did a grey switch flip since the last dispatch? ---
+        # The audit runs before every early return, so a switch that was
+        # flipped while the plane was idle is still recorded.
+        self._audit_gate_switch(moment, who)
 
         # --- step 3: evidence known before the run (grey: 只记不拦) ---
         model_fields, _ = self._model_evidence(card, agent_name)
@@ -1264,6 +1465,8 @@ class Dispatcher:
                 attempt_dir=str(attempt_dir),
                 card_path=str(card_path) if card_path else None,
                 card_sha256=_sha256_text(task_text),
+                # M4: the effective grey switches of this dispatch
+                enforced=self._enforced_snapshot(),
                 actor=who,
                 **permission_fields,
                 **snapshot_fields,
@@ -1306,7 +1509,7 @@ class Dispatcher:
             model_fields_done, model_notes = self._model_evidence(
                 card, agent_name, acceptance
             )
-            if MODEL_EVIDENCE_ENFORCED and (
+            if self._enforced("model_evidence") and (
                 model_fields_done.get("model_evidence", {}).get("verified") is not True
             ):
                 # reserved fail-closed switch: with the default False this
@@ -1346,7 +1549,7 @@ class Dispatcher:
             )
             # --- step 2b: fail_alert right after a red done (24h dedup) ---
             self._fail_alert(
-                card, agent_name, verdict, acceptance, moment, who, attempt_id
+                card, agent_name, verdict, acceptance, moment, who, attempt_id, result
             )
             notes = list(decision.notes)
             notes.extend(permission_notes)
@@ -1707,13 +1910,21 @@ class Dispatcher:
     def _attempt_dir(
         self, workdir: str | os.PathLike[str] | None, attempt_id: str
     ) -> Path:
-        """The artefact directory of one attempt: ``<workdir>/attempts/<id>``.
+        """The artefact directory of one attempt: ``<home>/attempts/<id>``.
 
-        The directory is created best effort — a read only workdir must not
-        break the dispatch, the execution body then simply cannot use it.
+        M4 — the attempt directory has **one** place: the foreman home.
+        Before, it followed the *workdir* of the dispatch, so an
+        interactive dispatch scattered empty ``attempts/`` folders over
+        the workspace (and the cron dispatch used another one).  The
+        artefacts of a run therefore always live next to the ledger that
+        describes them.
+
+        ``workdir`` is still accepted (and ignored) so that the calling
+        code and the tests keep their signature.  The directory is created
+        best effort — a read only home must not break the dispatch, the
+        execution body then simply cannot use it.
         """
-        base = Path(workdir).expanduser() if workdir else self.config.home
-        path = base / "attempts" / attempt_id
+        path = self.config.home / "attempts" / attempt_id
         try:
             path.mkdir(parents=True, exist_ok=True)
         except OSError:
