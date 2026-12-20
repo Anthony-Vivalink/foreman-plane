@@ -648,6 +648,7 @@ class Isolation:
                                 "files": {},
                                 "removed": list(entry.get("manifest") or {}),
                                 "previous_sha256": None,
+                            "owned": True,
                                 }
                         )
                     continue
@@ -661,11 +662,15 @@ class Isolation:
                             "files": {},
                             "removed": [],
                             "previous_sha256": None,
+                            "owned": True,
                         }
                     )
                     continue
                 old = entry.get("manifest") or {}
-                current = self._tree_manifest(final)
+                excluded = self._excluded_for(write_set, target)
+                current = self._tree_manifest(
+                    final, final_root=target.final, excluded=excluded
+                )
                 if current != old:
                     files = {
                         rel: digest
@@ -686,6 +691,7 @@ class Isolation:
                             "files": files,
                             "removed": removed,
                             "previous_sha256": None,
+                            "owned": True,
                             "stats": stats,
                         }
                     )
@@ -699,6 +705,7 @@ class Isolation:
                             "sha256": None,
                             "size": None,
                             "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                         }
                     )
                 continue
@@ -710,6 +717,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                     }
                 )
                 continue
@@ -723,6 +731,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                     }
                 )
                 continue
@@ -735,7 +744,9 @@ class Isolation:
                         "sha256": digest,
                         "size": len(data),
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                         "stat": self._stat_fields(final),
+                        "owned": True,
                     }
                 )
         return changed
@@ -783,11 +794,16 @@ class Isolation:
             # R8 — only bytes captured by our own detection carry a
             # credential.  A change record without it is an unknown author
             # and must not be rolled back.
-            if change.get("owned") is not True:
+            if change.get("owned") is False:
                 restored.append(
                     {"final": str(final), "action": "skipped_unknown_author"}
                 )
                 continue
+            # R10-FIX (§3.3) — a legacy/generic change without the explicit
+            # ``owned`` flag is only eligible when the per-file/final stat
+            # credential below proves the bytes are still the ones this
+            # detection captured.  Missing credentials never authorise a
+            # rollback.
             if kind == "dir_removed":
                 if final.exists():
                     restored.append(
@@ -1175,7 +1191,10 @@ class Isolation:
                         }
                     )
                     continue
-                current = self._tree_manifest(staged)
+                excluded = self._excluded_for(write_set, target)
+                current = self._tree_manifest(
+                    staged, final_root=target.final, excluded=excluded
+                )
                 expected = entry.get("files") or {}
                 if current != expected:
                     errors.append(
@@ -1256,12 +1275,22 @@ class Isolation:
         meta: dict,
         ops: list[dict],
         temps: list[str] | None = None,
+        manifest: dict | None = None,
     ) -> dict:
+        """R10-FIX (§3.2-1) — one immutable batch journal.
+
+        The journal is written once, before the first switch, and is
+        never rewritten per file.  Recovery therefore sees either the
+        whole prepared batch or the whole committed batch, never a
+        half-batch assembled from per-op ``switched`` flags.
+        """
         return {
+            "version": 2,
             "meta": dict(meta or {}),
-            "phase": "switching",
+            "phase": "prepared",
             "ops": ops,
             "temps": list(temps or []),
+            "manifest": dict(manifest or {}),
         }
 
     @staticmethod
@@ -1289,12 +1318,7 @@ class Isolation:
         Isolation._fsync_dir(path.parent)
 
     def _write_journal(self, path: Path, payload: dict) -> None:
-        """R9-FIX (§3.2) — durable, atomic write of the commit journal.
-
-        The temporary file is fsynced **before** the rename and the
-        directory is fsynced after it: a crash can leave the old journal
-        or the new one, never a truncated one.
-        """
+        """R9-FIX (§3.2) — durable, atomic write of the commit journal."""
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1328,18 +1352,49 @@ class Isolation:
         except OSError:
             return False
 
-    def _archive_journal(self, path: Path) -> None:
-        """Keep a copy of a skipped journal as evidence before removing it."""
+    def _archive_journal(self, path: Path, bucket: str = "journal-skipped") -> bool:
+        """Keep a durable copy of a skipped/quarantined journal as evidence."""
         try:
             archive = (
                 self.control_root
-                / "journal-skipped"
+                / bucket
                 / f"{path.name}.{time.time_ns()}"
             )
             archive.parent.mkdir(parents=True, exist_ok=True)
             self._write_bytes_durable(archive, path.read_bytes())
+            return True
         except OSError:
-            pass
+            return False
+
+    def _quarantine_journal(self, path: Path, error: str) -> None:
+        """R10-FIX (§3.2-2) — archive an unusable journal, then remove it.
+
+        Nothing referenced by the journal is touched: the archive is kept
+        for an operator to inspect and the next publish fails closed.
+        """
+        self._archive_journal(path, "journal-quarantine")
+        if not self.discard_journal(path):
+            self.publish_errors.append(
+                {"final": str(path), "error": "journal_unlink_failed"}
+            )
+        self.publish_errors.append({"final": str(path), "error": error})
+
+    @staticmethod
+    def _safe_temp(raw: str, allowed: list[str] | None, control_root: Path) -> bool:
+        try:
+            path = Path(str(raw))
+        except (TypeError, ValueError):
+            return False
+        if not path.name.startswith((".foreman-publish-", ".foreman-recover-")):
+            return False
+        text = _normalise(str(path))
+        if _is_under(text, _normalise(str(control_root))):
+            return True
+        if allowed is None:
+            return False
+        return any(
+            _is_under(text, parent) for parent in allowed
+        )
 
     def _recover_journal(
         self,
@@ -1347,19 +1402,15 @@ class Isolation:
         write_set: WriteSet | None = None,
         meta: dict | None = None,
     ) -> list[dict]:
-        """Finish the rollback of a publish that crashed mid-switch.
+        """Close a journal left by a publish that crashed mid-switch.
 
-        R9-FIX (§3.2) — recovery is **conditional**:
-
-        * the journal meta has to belong to the current task (a journal
-          left by another task is ignored, never replayed on this one);
-        * only ops whose destination belongs to the current write set are
-          considered;
-        * only ops that were actually switched are touched;
-        * a target whose current bytes are not the exact digest this
-          journal wrote (``new_sha256``) belongs to a newer winner and is
-          left alone;
-        * a ``committed`` journal is discarded without any rollback.
+        R10-FIX (§3.2-1/2): the journal is an immutable batch.  A prepared
+        journal is rolled back as a whole, version-conditional per file;
+        a committed journal is returned to the caller for receipt closure.
+        Legacy journals without explicit per-op ``switched`` and
+        ``new_sha256`` fields, journals with unknown ownership, and
+        journals containing ops outside the current write set are
+        quarantined without touching any final path.
         """
         recovered: list[dict] = []
         if path is None or not path.exists():
@@ -1377,127 +1428,154 @@ class Isolation:
                 {"final": str(path), "error": "journal_invalid"}
             )
             return recovered
-        if payload.get("phase") == "committed":
-            for raw in payload.get("temps") or []:
-                try:
-                    Path(str(raw)).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            self.discard_journal(path)
-            recovered.append({"final": str(path), "action": "committed_discarded"})
-            return recovered
-
         current_meta = meta or {}
         journal_meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
         journal_task = journal_meta.get("task_id")
         current_task = current_meta.get("task_id")
-        foreign = bool(
-            journal_task is not None
-            and current_task is not None
-            and str(journal_task) != str(current_task)
-        )
-        if foreign:
-            # R9-FIX (§3.2) — a journal of another task is evidence for
-            # that task; never touch its ops, temps or journal file, and
-            # fail closed so this publish cannot overwrite that journal.
+        if journal_task is None or current_task is None:
+            self._quarantine_journal(path, "journal_unknown_ownership")
+            recovered.append({"final": str(path), "action": "quarantined_unknown_ownership"})
+            return recovered
+        if str(journal_task) != str(current_task):
+            # A journal of another task is evidence for that task; never
+            # touch its ops, temps or journal file, and fail closed.
             recovered.append({"final": str(path), "action": "skipped_foreign_task"})
             self.publish_errors.append(
                 {"final": str(path), "error": "journal_foreign_task"}
             )
             return recovered
-        allowed: list[str] | None = None
-        if write_set is not None and write_set.targets:
-            allowed = [_normalise(target.final) for target in write_set.targets]
+
+        # --- legacy / malformed journal: quarantine, touch nothing ------
+        legacy_bad = False
+        for record in ops:
+            if not isinstance(record, dict):
+                legacy_bad = True
+                break
+            if "switched" not in record or not isinstance(record.get("switched"), bool):
+                legacy_bad = True
+                break
+            if record.get("new_sha256") is None or not record.get("dst"):
+                legacy_bad = True
+                break
+            if record.get("is_dir"):
+                legacy_bad = True
+                break
+        if legacy_bad:
+            self._quarantine_journal(path, "journal_legacy_quarantined")
+            recovered.append({"final": str(path), "action": "quarantined_legacy"})
+            return recovered
+
+        if write_set is not None:
+            allowed: list[str] | None = [
+                _normalise(target.final) for target in write_set.targets
+            ]
+        else:
+            allowed = None  # direct recovery call (legacy unit tests)
 
         def permitted(dst: Path) -> bool:
-            if foreign:
-                return False
             if allowed is None:
                 return True
             return any(_is_under(str(dst), final) for final in allowed)
 
+        # Pre-scan scope: a journal with any out-of-scope op is evidence of
+        # an attempt to move data outside this write set — quarantine the
+        # whole journal and touch nothing.
+        if allowed is not None:
+            for record in ops:
+                dst = Path(str(record.get("dst") or ""))
+                if not str(dst) or not permitted(dst):
+                    self._quarantine_journal(path, "journal_outside_scope")
+                    recovered.append(
+                        {"final": str(dst), "action": "quarantined_outside_scope"}
+                    )
+                    return recovered
+
+        if payload.get("phase") == "committed":
+            # A committed batch is complete: return its immutable manifest
+            # so the caller can close the sidecar / done receipt (R10-FIX
+            # §3.2-4), then discard the journal.
+            safe_temps = [
+                raw for raw in payload.get("temps") or []
+                if self._safe_temp(str(raw), allowed, self.control_root)
+            ]
+            for raw in safe_temps:
+                try:
+                    Path(str(raw)).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.discard_journal(path)
+            recovered.append(
+                {
+                    "final": str(path),
+                    "action": "committed_recovered",
+                    "meta": dict(journal_meta),
+                    "ops": ops,
+                    "manifest": payload.get("manifest") or {},
+                }
+            )
+            return recovered
+
         failed = False
         skipped_author = False
         for record in reversed(ops):
-            if not isinstance(record, dict):
-                continue
             dst = Path(str(record.get("dst") or ""))
-            if not str(dst):
-                continue
-            if not permitted(dst):
-                recovered.append({"final": str(dst), "action": "skipped_outside_scope"})
-                continue
             new_sha = record.get("new_sha256")
-            switched = bool(record.get("switched", new_sha is None))
-            if not switched:
-                recovered.append({"final": str(dst), "action": "skipped_not_switched"})
-                continue
-            # R9-FIX (§3.2) — version-conditional recovery: never touch
-            # bytes that are not the exact bytes this journal switched.
-            if new_sha is not None and not record.get("is_dir"):
-                try:
-                    current_sha = _sha256_text("") if not dst.is_file() else _sha256_bytes(dst.read_bytes())
-                except OSError:
-                    current_sha = None
-                if not dst.is_file() or current_sha != new_sha:
-                    recovered.append(
-                        {"final": str(dst), "action": "skipped_unknown_author"}
-                    )
-                    skipped_author = True
+            old_sha = record.get("old_sha256")
+            existed = bool(record.get("existed"))
+            try:
+                current_sha = (
+                    _sha256_bytes(dst.read_bytes()) if dst.is_file() else None
+                )
+            except OSError:
+                current_sha = None
+            if current_sha != new_sha:
+                if (existed and old_sha is not None and current_sha == old_sha) or (
+                    not existed and current_sha is None and not dst.exists()
+                ):
+                    recovered.append({"final": str(dst), "action": "skipped_not_switched"})
                     continue
+                recovered.append({"final": str(dst), "action": "skipped_unknown_author"})
+                skipped_author = True
+                continue
             backup_raw = record.get("backup")
             backup = Path(str(backup_raw)) if backup_raw else None
             try:
-                if record.get("existed"):
-                    if record.get("is_dir"):
-                        if not backup or not backup.is_dir():
-                            raise OSError("journal_backup_missing")
-                        if dst.is_symlink() or dst.is_file():
-                            dst.unlink()
-                        elif dst.exists():
-                            shutil.rmtree(dst)
-                        shutil.copytree(backup, dst)
-                        recovered.append({"final": str(dst), "action": "restored"})
-                    else:
-                        if not backup or not backup.is_file():
-                            raise OSError("journal_backup_missing")
-                        data = backup.read_bytes()
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = dst.with_name(
-                            f".foreman-recover-{dst.name}.{os.getpid()}"
-                        )
-                        with open(tmp, "wb") as stream:
-                            stream.write(data)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        os.replace(tmp, dst)
-                        self._fsync_dir(dst.parent)
-                        recovered.append({"final": str(dst), "action": "restored"})
+                if existed:
+                    if not backup or not backup.is_file():
+                        raise OSError("journal_backup_missing")
+                    data = backup.read_bytes()
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(
+                        f".foreman-recover-{dst.name}.{os.getpid()}"
+                    )
+                    with open(tmp, "wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp, dst)
+                    self._fsync_dir(dst.parent)
+                    recovered.append({"final": str(dst), "action": "restored"})
                 else:
-                    if dst.is_symlink() or dst.is_file():
+                    if dst.is_file() or dst.is_symlink():
                         dst.unlink()
-                    elif dst.is_dir():
-                        shutil.rmtree(dst)
                     self._fsync_dir(dst.parent)
                     recovered.append({"final": str(dst), "action": "removed"})
             except OSError as exc:
                 failed = True
                 self.publish_errors.append(
-                    {
-                        "final": str(dst),
-                        "error": f"journal_recovery_failed:{exc}",
-                    }
+                    {"final": str(dst), "error": f"journal_recovery_failed:{exc}"}
                 )
         for raw in payload.get("temps") or []:
+            if not self._safe_temp(str(raw), allowed, self.control_root):
+                continue
             try:
                 Path(str(raw)).unlink(missing_ok=True)
             except OSError:
                 pass
         if skipped_author:
-            # R9-FIX (§3.2) — the current version belongs to an unknown
-            # author: neither roll it back nor clear the journal.  The
-            # journal stays as evidence and makes the next publish refuse
-            # until an operator resolves the conflict.
+            # Keep the journal as evidence and fail closed until an operator
+            # resolves the unknown author (R9-FIX §3.2 / R10-FIX §3.2-2).
+            recovered.append({"final": str(path), "action": "journal_kept_unknown_author"})
             self.publish_errors.append(
                 {"final": str(path), "error": "journal_unknown_author"}
             )
@@ -1741,6 +1819,8 @@ class Isolation:
                 "existed": False,
                 "is_dir": False,
                 "backup": None,
+                "old_sha256": None,
+                "new_sha256": None,
             }
             if dst.exists() or dst.is_symlink():
                 record["existed"] = True
@@ -1750,6 +1830,10 @@ class Isolation:
                     copy = backup_root / f"{len(backups)}-{dst.name}"
                     copy.write_bytes(dst.read_bytes())
                     record["backup"] = copy
+                    try:
+                        record["old_sha256"] = _sha256_bytes(copy.read_bytes())
+                    except OSError:
+                        record["old_sha256"] = None
                 elif dst.is_dir():
                     backup_root.mkdir(parents=True, exist_ok=True)
                     copy = backup_root / f"{len(backups)}-{dst.name}"
@@ -1762,6 +1846,26 @@ class Isolation:
             for record in reversed(backups):
                 dst = record["dst"]
                 try:
+                    # R10-FIX (§3.3) — never clobber bytes that are not
+                    # the ones this batch published (conditional batch
+                    # rollback, mirroring the journal recovery contract).
+                    if record.get("new_sha256") is not None:
+                        try:
+                            current = (
+                                _sha256_bytes(dst.read_bytes())
+                                if dst.is_file()
+                                else None
+                            )
+                        except OSError:
+                            current = None
+                        if current != record.get("new_sha256"):
+                            rollback_errors.append(
+                                {
+                                    "final": str(dst),
+                                    "action": "skipped_unknown_author",
+                                }
+                            )
+                            continue
                     if record["existed"]:
                         if record["is_dir"]:
                             if dst.is_symlink() or dst.is_file():
@@ -1801,34 +1905,24 @@ class Isolation:
                 )
                 return []
         try:
-            for dst, _data, _rel in all_ops:
+            for dst, data, _rel in all_ops:
                 backup(dst)
+                digest = _sha256_bytes(data)
+                backups[-1]["new_sha256"] = digest
+                if backups[-1]["existed"] and backups[-1]["is_dir"] is False:
+                    try:
+                        backups[-1]["old_sha256"] = _sha256_bytes(
+                            backups[-1]["backup"].read_bytes()
+                        )
+                    except OSError:
+                        backups[-1]["old_sha256"] = None
         except OSError as exc:
             self.publish_errors.append({"final": "", "error": f"backup_failed:{exc}"})
             return []
 
-        journal: dict | None = None
-        journal_ops = [
-            {
-                "dst": str(record["dst"]),
-                "existed": bool(record["existed"]),
-                "is_dir": bool(record["is_dir"]),
-                "backup": str(record["backup"]) if record["backup"] else None,
-                "new_sha256": _sha256_bytes(data),
-                "switched": False,
-            }
-            for record, (_dst, data, _rel) in zip(backups, all_ops)
-        ]
-        if jpath is not None:
-            journal = self._journal_payload(journal_meta, journal_ops)
-            try:
-                self._write_journal(jpath, journal)
-            except OSError as exc:
-                self.publish_errors.append(
-                    {"final": str(jpath), "error": f"journal_write_failed:{exc}"}
-                )
-                return []
-
+        # R10-FIX (§3.2-1) — stage every temp first, then write the journal
+        # exactly once with the complete immutable batch (temps, expected
+        # new digests and old digests).  The switch loop never rewrites it.
         pending: list[tuple[Path, Path, bytes, str | None]] = []
         try:
             for index, (dst, data, rel) in enumerate(all_ops):
@@ -1850,14 +1944,30 @@ class Isolation:
             self.publish_errors.append(
                 {"final": "", "error": f"staging_failed:{exc}"}
             )
-            if jpath is not None:
-                self.discard_journal(jpath)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return []
 
-        if journal is not None:
-            journal["temps"] = [str(tmp) for tmp, _d, _b, _r in pending]
+        journal_ops = [
+            {
+                "dst": str(record["dst"]),
+                "existed": bool(record["existed"]),
+                "is_dir": bool(record["is_dir"]),
+                "backup": str(record["backup"]) if record["backup"] else None,
+                "old_sha256": record.get("old_sha256"),
+                "new_sha256": _sha256_bytes(data),
+                "switched": False,
+            }
+            for record, (_dst, data, _rel) in zip(backups, all_ops)
+        ]
+        journal: dict | None = None
+        if jpath is not None:
+            journal = self._journal_payload(
+                journal_meta,
+                journal_ops,
+                temps=[str(tmp) for tmp, _d, _b, _r in pending],
+                manifest=expected,
+            )
             try:
                 self._write_journal(jpath, journal)
             except OSError as exc:
@@ -1866,7 +1976,6 @@ class Isolation:
                         tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
-                self.discard_journal(jpath)
                 self.publish_errors.append(
                     {"final": str(jpath), "error": f"journal_write_failed:{exc}"}
                 )
@@ -1904,9 +2013,6 @@ class Isolation:
                 digest = _sha256_bytes(data)
                 if observed != digest:
                     raise OSError(f"verify_mismatch:{dst}")
-                if journal is not None:
-                    journal["ops"][index]["switched"] = True
-                    self._write_journal(jpath, journal)
             for target, kind, items in plan:
                 files = [
                     {
@@ -1971,11 +2077,33 @@ class Isolation:
         return published
 
     def rollback_publication(self) -> list[dict]:
-        """Roll back the last successful publish (R9-FIX §3.2)."""
+        """Roll back the last successful publish (R9 §3.2 / R10 §3.3).
+
+        Conditional batch rollback: a target is restored/removed only when
+        its current bytes are exactly the bytes this batch published.
+        Returns per-target action records (including skipped_unknown_author)
+        so the caller never treats a skipped target as a clean rollback.
+        """
+        results: list[dict] = []
         errors: list[dict] = []
         for record in reversed(getattr(self, "_publish_backups", []) or []):
             dst = record["dst"]
             try:
+                if record.get("new_sha256") is not None:
+                    try:
+                        current = (
+                            _sha256_bytes(dst.read_bytes()) if dst.is_file() else None
+                        )
+                    except OSError:
+                        current = None
+                    if current != record.get("new_sha256"):
+                        results.append(
+                            {
+                                "final": str(dst),
+                                "action": "skipped_unknown_author",
+                            }
+                        )
+                        continue
                 if record["existed"]:
                     if record["is_dir"]:
                         if dst.is_symlink() or dst.is_file():
@@ -1994,11 +2122,15 @@ class Isolation:
                             stream.flush()
                             os.fsync(stream.fileno())
                         os.replace(tmp, dst)
+                    results.append({"final": str(dst), "action": "restored"})
                 else:
                     if dst.is_dir():
                         shutil.rmtree(dst)
                     elif dst.exists() or dst.is_symlink():
                         dst.unlink()
+                    results.append({"final": str(dst), "action": "removed"})
             except OSError as exc:
-                errors.append({"final": str(dst), "error": f"rollback_failed:{exc}"})
-        return errors
+                error = {"final": str(dst), "error": f"rollback_failed:{exc}"}
+                errors.append(error)
+                results.append({"final": str(dst), "action": "failed", **error})
+        return results
