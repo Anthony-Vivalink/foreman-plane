@@ -113,6 +113,8 @@ from .guards import (
     ReleaseGuard,
     ResourceGuard,
     TaskIdGuard,
+    _create_lock_file,
+    _unlink_if_same,
     running_package_digest,
 )
 from .ledger import (
@@ -2336,20 +2338,239 @@ class Dispatcher:
             return True, "ok"
         if reason == "unknown_state":
             # no state at all → the attempt may not write
-            self._mark_lease_lost(task_id, epoch, reason)
+            persisted = self._mark_lease_lost(task_id, epoch, reason)
+            if not persisted:
+                # R10-FIX (§3.3) — the revocation could not be persisted:
+                # the commit is blocked instead of continuing with a lease
+                # loss nobody else can see.
+                return False, "revocation_persist_failed"
             return False, "unknown_state"
         if reason != "task_lock_busy":
             # R6-FIX (M1) — the loss of the lease is **irreversible**: the
             # commit endpoint has seen that this attempt is no longer the
             # owner of the task, so no later check may give the lease
             # back to it.  Only a busy lock is transient.
-            self._mark_lease_lost(task_id, epoch, reason)
+            persisted = self._mark_lease_lost(task_id, epoch, reason)
+            if not persisted:
+                # R10-FIX (§3.3) — a failed durable revocation blocks the
+                # commit: we may not publish bytes while the loss of the
+                # lease is invisible to the other instances.
+                return False, "revocation_persist_failed"
         return False, reason
 
     def _commit_journal_path(self, task_id: str) -> Path:
         """R8 — the durable write journal of a task's commit."""
         key = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:24]
         return Path(self.config.home) / "commits" / f"{key}.json"
+
+    def _pending_closure_path(self, task_id: str) -> Path:
+        key = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:24]
+        return Path(self.config.home) / "pending-closures" / f"{key}.json"
+
+    def _write_pending_closure(
+        self,
+        task_id: str,
+        attempt_id: str | None,
+        epoch: int | None,
+        commit_id: str,
+        version: dict[str, Any],
+        manifest: dict[str, Any] | None = None,
+    ) -> bool:
+        """R10-FIX (§3.2-4) — persist a replayable closure record.
+
+        Written before/during the terminal append so a crash or an
+        ``OSError`` between the sidecar and ``done`` leaves enough durable
+        evidence to close the task on the next commit under the lock.
+        """
+        path = self._pending_closure_path(task_id)
+        payload = {
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "epoch": epoch,
+            "commit_id": commit_id,
+            "version": version,
+            "manifest": manifest or {},
+            "ts": iso(utcnow()),
+        }
+        try:
+            self._write_json_durable(path, payload)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _write_json_durable(path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        try:
+            with open(tmp, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _clear_pending_closure(self, task_id: str) -> None:
+        try:
+            self._pending_closure_path(task_id).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _revoke_published_version(self, task_id: str, commit_id: str | None) -> None:
+        """Remove a sidecar that matches a commit we had to roll back.
+
+        R10-FIX (§3.2-2) — never leave a false authority behind.  A
+        sidecar belonging to a *different* commit (a newer winner) is
+        never touched.
+        """
+        if not task_id or not commit_id:
+            return
+        path = self._authority_path(task_id)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(payload, dict) and payload.get("commit_id") == commit_id:
+            try:
+                path.unlink(missing_ok=True)
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+
+    def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> None:
+        """Close published versions whose terminal receipt was lost."""
+        path = self._pending_closure_path(task_id)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        try:
+            record = json.loads(raw)
+        except (ValueError, TypeError):
+            self._clear_pending_closure(task_id)
+            return
+        if not isinstance(record, dict) or str(record.get("task_id")) != str(task_id):
+            return
+        attempt_id = record.get("attempt_id")
+        epoch = record.get("epoch")
+        commit_id = record.get("commit_id")
+        version = record.get("version")
+        if not isinstance(version, dict) or not commit_id:
+            self._clear_pending_closure(task_id)
+            return
+        already = False
+        try:
+            for event in self.ledger.events(task_id):
+                if (
+                    event.get("event") in ("done", "superseded")
+                    and str(event.get("attempt_id")) == str(attempt_id)
+                    and event.get("epoch") == epoch
+                ):
+                    already = True
+                    break
+        except Exception:
+            already = False
+        if already:
+            self._clear_pending_closure(task_id)
+            return
+        # sidecar: keep a newer winner's receipt; otherwise restore ours.
+        sidecar_path = self._authority_path(task_id)
+        sidecar_payload = None
+        try:
+            sidecar_payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            sidecar_payload = None
+        if isinstance(sidecar_payload, dict):
+            if sidecar_payload.get("commit_id") != commit_id:
+                self._clear_pending_closure(task_id)
+                return
+        else:
+            ok, _err = self._record_published_version(
+                task_id, attempt_id, epoch, version, commit_id
+            )
+            if not ok:
+                return  # keep the record for the next replay
+        superseded, reason = self._superseded(task_id, epoch) if epoch is not None else (False, None)
+        fields = {
+            "commit": "published",
+            "commit_reason": "ok",
+            "commit_id": commit_id,
+            "published_version": version,
+            "observations": record.get("manifest") or {},
+            "notes": [
+                "terminal closure replayed from the pending-closure record "
+                "(previous finalize failed after the publish)"
+            ],
+        }
+        try:
+            if superseded:
+                self.ledger.append(
+                    "superseded",
+                    task_id,
+                    verdict=None,
+                    raw_verdict="pass",
+                    acceptance_ok=True,
+                    superseded=True,
+                    superseded_reason=reason,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                    **fields,
+                )
+            else:
+                self.ledger.append(
+                    "done",
+                    task_id,
+                    verdict="pass",
+                    raw_verdict="pass",
+                    acceptance_ok=True,
+                    superseded=False,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                    **fields,
+                )
+        except Exception:
+            return
+        self._clear_pending_closure(task_id)
+
+    def _close_recovered_journal(self, entry: dict, actor: str | None = None) -> None:
+        """R10-FIX (§3.2-4) — close a committed journal whose done was lost."""
+        meta = entry.get("meta") or {}
+        task_id = meta.get("task_id")
+        if not task_id:
+            return
+        manifest = entry.get("manifest") or {}
+        version: dict[str, Any] = {"files": {}, "dirs": {}}
+        for final, item in manifest.items():
+            if item.get("kind") == "dir":
+                version["dirs"][final] = item.get("files") or {}
+            else:
+                version["files"][final] = {
+                    "exists": bool(item.get("exists")),
+                    "sha256": item.get("sha256"),
+                }
+        attempt_id = meta.get("attempt_id")
+        epoch = meta.get("epoch")
+        commit_id = self._commit_id(task_id, attempt_id, epoch, version)
+        if self._write_pending_closure(
+            task_id, attempt_id, epoch, commit_id, version, manifest
+        ):
+            self._replay_pending_closures(task_id, actor=actor)
 
     def _commit_isolation(
         self,
@@ -2390,7 +2611,31 @@ class Dispatcher:
 
         def finish(values: dict[str, Any]) -> dict[str, Any]:
             if finalize is not None:
-                finalize(values)
+                try:
+                    finalize(values)
+                except OSError as exc:
+                    # R10-FIX (§3.2-4) — the published bytes / sidecar are
+                    # durable but the terminal receipt was lost.  Persist a
+                    # replayable closure and never leave a false authority
+                    # or discard the committed journal.
+                    if (
+                        values.get("commit") == "published"
+                        and values.get("commit_id")
+                        and values.get("published_version")
+                    ):
+                        self._write_pending_closure(
+                            card.task_id,
+                            attempt_id,
+                            epoch,
+                            str(values["commit_id"]),
+                            dict(values["published_version"]),
+                            dict(isolation.published_manifest or {}),
+                        )
+                        values["terminal_deferred"] = True
+                        values["terminal_error"] = str(exc)
+                        values["commit_reason"] = "terminal_deferred"
+                        return values
+                    raise
             # R9-FIX (§3.2) — the journal is removed only after the
             # sidecar and the terminal receipt are durable.  A journal
             # already marked ``committed`` is safe to discard even if the
@@ -2433,6 +2678,9 @@ class Dispatcher:
                 except Exception:
                     pass
                 return fields
+            # R10-FIX (§3.2-4) — close any previously published version
+            # whose terminal receipt was lost, under the same task lock.
+            self._replay_pending_closures(card.task_id, actor=actor)
             authorised, reason = self._commit_admission_locked(
                 card.task_id, attempt_id, epoch, effective_moment
             )
@@ -2551,6 +2799,9 @@ class Dispatcher:
                     card.task_id, attempt_id, epoch, utcnow()
                 ),
             )
+            for _entry in isolation.recovered_journals:
+                if _entry.get("action") == "committed_recovered":
+                    self._close_recovered_journal(_entry, actor=actor)
             errors = list(isolation.publish_errors)
             fields.update(
                 {
@@ -2637,6 +2888,9 @@ class Dispatcher:
                 # not count.  Roll the bytes back and never append a
                 # successful done.
                 rolled_back = isolation.rollback_publication()
+                self._revoke_published_version(
+                    card.task_id, fields.get("commit_id")
+                )
                 errors = [
                     {
                         "final": str(self._authority_path(card.task_id)),
@@ -2676,6 +2930,9 @@ class Dispatcher:
                 return finish(fields)
             if not isolation.mark_journal_committed(journal_path):
                 rolled_back = isolation.rollback_publication()
+                self._revoke_published_version(
+                    card.task_id, fields.get("commit_id")
+                )
                 fields.update(
                     {
                         "commit": "failed",
@@ -2868,8 +3125,15 @@ class Dispatcher:
         for target in write_set.targets:
             final = Path(target.final)
             expected_entry = manifest.get(target.final)
+            excluded = Isolation._excluded_for(write_set, target)
             if expected_entry and expected_entry.get("kind") == "dir":
-                current = Isolation._tree_manifest(final) if final.is_dir() else {}
+                current = (
+                    Isolation._tree_manifest(
+                        final, final_root=target.final, excluded=excluded
+                    )
+                    if final.is_dir()
+                    else {}
+                )
                 if not final.is_dir():
                     observed.append(
                         {
@@ -3053,76 +3317,54 @@ class Dispatcher:
             return
         deadline = time.monotonic() + max(0.0, budget)
         token = f"{os.getpid()}-{time.time_ns()}-{id(path)}"
+        payload = json.dumps(
+            {
+                "task_id": task_id,
+                "pid": os.getpid(),
+                "token": token,
+                "at": time.time(),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         while True:
+            # R10-FIX (§3.3) — the same atomic lock protocol as the guards:
+            # the complete payload is linked into place, never O_EXCL+write.
+            if _create_lock_file(path, payload):
+                break
+            raw = None
             try:
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                raw = None
-                try:
-                    raw = path.read_bytes()
-                    age = time.time() - path.stat().st_mtime
-                except OSError:
-                    age = 0.0
-                holder_pid = None
-                try:
-                    holder_pid = int(json.loads(raw or b"{}").get("pid"))
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    holder_pid = None
-                # R7-FIX (M1): a lock is only stale when its owner is dead
-                # (or its pid is unreadable) — a live holder is never
-                # robbed by age alone.  The takeover unlinks the exact
-                # bytes we inspected (no blind unlink).
-                alive = False
-                if holder_pid and holder_pid > 0:
-                    try:
-                        os.kill(holder_pid, 0)
-                        alive = True
-                    except ProcessLookupError:
-                        alive = False
-                    except PermissionError:
-                        alive = True
-                if age > 60 and not alive:
-                    try:
-                        if raw is not None and path.read_bytes() == raw:
-                            path.unlink()
-                    except OSError:
-                        pass
-                    continue
-                # somebody else is changing the state of this task right
-                # now — wait for it (R5-FIX) instead of giving up
-                if time.monotonic() >= deadline:
-                    yield False
-                    return
-                time.sleep(0.02)
-                continue
+                raw = path.read_bytes()
+                age = time.time() - path.stat().st_mtime
             except OSError:
+                age = 0.0
+            holder_pid = None
+            try:
+                holder_pid = int(json.loads(raw or b"{}").get("pid"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                holder_pid = None
+            alive = False
+            if holder_pid and holder_pid > 0:
+                try:
+                    os.kill(holder_pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    alive = False
+                except PermissionError:
+                    alive = True
+            if age > 60 and not alive:
+                # Safe stale takeover: compare-and-remove under the cleanup
+                # flock, never a read-then-unlink race.
+                _unlink_if_same(path, raw)
+                continue
+            if time.monotonic() >= deadline:
                 yield False
                 return
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(
-                    json.dumps(
-                        {
-                            "task_id": task_id,
-                            "pid": os.getpid(),
-                            "token": token,
-                            "at": time.time(),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            try:
-                yield True
-            finally:
-                try:
-                    # only remove the lock we still own — the token check
-                    # prevents deleting a successor's lock after takeover
-                    content = json.loads(path.read_text(encoding="utf-8"))
-                    if content.get("token") == token:
-                        path.unlink()
-                except (OSError, ValueError, json.JSONDecodeError):
-                    pass
-            return
-        yield False
+            time.sleep(0.02)
+        try:
+            yield True
+        finally:
+            # Only remove the lock whose exact payload is still ours.
+            _unlink_if_same(path, payload)
 
     def _lease_authority(
         self,
@@ -3285,11 +3527,11 @@ class Dispatcher:
             },
             ensure_ascii=False,
         ).encode("utf-8")
+        tmp = path.with_name(
+            f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}"
+        )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(
-                f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}"
-            )
             with open(tmp, "wb") as stream:
                 stream.write(payload)
                 stream.flush()
@@ -3302,10 +3544,11 @@ class Dispatcher:
                 os.close(dir_fd)
             return True
         except OSError:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             # Fallback: write the marker in place (no atomic replace) and
             # sync it, so sibling instances still observe the revocation.
             try:
