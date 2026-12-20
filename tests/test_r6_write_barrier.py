@@ -224,10 +224,15 @@ class BarrierTests(BarrierTestCase):
         receipt = dispatcher.dispatch(card, agent="writer", workdir=str(self.home))
 
         self.assertEqual(receipt.get("commit"), "rejected", receipt)
-        self.assertFalse(
-            final.exists(),
-            "the final target still carries the bytes of the old generation",
+        # R9-FIX (§3.3) — an unauthorised generation never restores a
+        # final target: the unknown writer's bytes are left untouched.
+        self.assertTrue(final.exists())
+        self.assertEqual(
+            final.read_text(encoding="utf-8"),
+            "bytes of the old generation\n",
+            "the rejected generation restored over an unknown author",
         )
+        self.assertEqual(receipt.get("rolled_back"), [])
         rejected = receipt.get("rejected") or []
         self.assertTrue(rejected, "the rejected bytes were not kept as evidence")
         evidence = Path(rejected[0]["evidence"])

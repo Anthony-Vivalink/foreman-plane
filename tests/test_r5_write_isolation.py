@@ -247,7 +247,7 @@ class LeaseLossTests(IsolationTestCase):
 # 2 — after a takeover the old attempt writes late
 # ----------------------------------------------------------------------
 class LateWriteTests(IsolationTestCase):
-    def test_a_direct_write_of_the_old_generation_is_rolled_back(self) -> None:
+    def test_a_direct_write_of_the_old_generation_is_not_published(self) -> None:
         dispatcher = self.dispatcher()
         final = self.production / "late.md"
         card = self.card(acceptance=f"{final}::min_bytes=3")
@@ -270,17 +270,17 @@ class LateWriteTests(IsolationTestCase):
         thread.join(40)
         receipt = outcome.get("receipt")
         self.assertIsNotNone(receipt)
-        # the old generation wrote the final target directly — the rollback
-        # removes it again: the target carries zero bytes of that generation
-        self.assertFalse(
-            final.exists(),
-            "the late write of the old generation survived the rollback",
-        )
+        # R9-FIX (§3.3) — an unauthorised generation may not restore or
+        # roll back a final target: ownership of the bytes on disk cannot
+        # be proven, so the unknown writer's bytes are left untouched.
+        self.assertTrue(final.exists())
+        self.assertIn("rogue bytes", final.read_text(encoding="utf-8"))
         rejected = self.events("write_rejected")
         self.assertTrue(rejected, "the late write was not recorded")
         self.assertEqual(receipt.get("commit"), "rejected")
+        self.assertEqual(receipt.get("rolled_back"), [])
 
-    def test_a_rollback_restores_the_previous_content(self) -> None:
+    def test_an_unknown_author_is_left_untouched(self) -> None:
         final = self.production / "previous.md"
         final.write_text("the content of the previous generation\n", encoding="utf-8")
         dispatcher = self.dispatcher()
@@ -303,10 +303,11 @@ class LateWriteTests(IsolationTestCase):
         self.takeover()
         thread.join(40)
         self.assertTrue(final.exists())
+        # R9-FIX (§3.3) — the bytes on disk were written by an unknown
+        # author; a rejected generation must not restore over them.
         self.assertEqual(
             final.read_text(encoding="utf-8"),
-            "the content of the previous generation\n",
-            "the rollback did not restore the previous content",
+            "rogue bytes of an old generation\n",
         )
 
 

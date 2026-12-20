@@ -25,6 +25,7 @@ is inert and the plane behaves exactly as before (grey).
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -372,39 +373,109 @@ class TaskIdGuard:
         return outcome
 
 
+def _create_lock_file(path: Path, payload: bytes) -> bool:
+    """Publish a complete lock file atomically, or report it exists.
+
+    R9-FIX (§3.3) — the old code created the lock with ``O_EXCL`` and
+    then wrote its payload; a failed write left a half-written lock and
+    the cleanup unlinked the path unconditionally (possibly a successor's
+    fresh lock).  Here the payload is written and synced to a private
+    temporary file and linked into place atomically: the lock only ever
+    appears with its complete payload.
+    """
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    )
+    fd = -1
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _unlink_if_same(path: Path, raw: bytes | None) -> None:
     """Remove ``path`` only when it still holds the exact stale bytes.
 
     R8-FIX (M5) — compare-then-unlink was a TOCTOU race: another guard
     could replace the stale file between ``read_bytes`` and ``unlink``
-    and lose its fresh lock.  Rename the inspected file aside first
-    (atomic on POSIX), verify the bytes, and put it back when it was a
-    successor's lock.
+    and lose its fresh lock.  R9-FIX (§3.3) — serialise the cleanup with
+    an advisory lock, re-check the bytes under it, rename the inspected
+    file aside, and restore a successor's lock with an atomic ``link``
+    (never deleting it when a third lock appeared).
     """
     if raw is None:
         return
-    tmp = path.with_name(f".{path.name}.stale-{os.getpid()}-{threading.get_ident()}")
+    cleanup = path.with_name(f".{path.name}.cleanup-lock")
+    cfd = -1
     try:
-        os.rename(path, tmp)
-    except OSError:
-        return
-    try:
-        current = tmp.read_bytes()
-    except OSError:
-        current = None
-    if current == raw:
+        cfd = os.open(cleanup, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            tmp.unlink()
+            fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        try:
+            current = path.read_bytes()
+        except OSError:
+            return
+        if current != raw:
+            return
+        tmp = path.with_name(
+            f".{path.name}.stale-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+        )
+        try:
+            os.rename(path, tmp)
+        except OSError:
+            return
+        try:
+            moved = tmp.read_bytes()
+        except OSError:
+            moved = None
+        if moved == raw:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return
+        # A successor slipped in between the re-check and the rename.
+        # Restore it atomically if nobody else took the path meanwhile;
+        # otherwise leave the moved file in place as evidence.
+        try:
+            os.link(tmp, path)
         except OSError:
             pass
-        return
-    try:
-        if not path.exists():
-            os.rename(tmp, path)
         else:
-            tmp.unlink()
-    except OSError:
-        pass
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    finally:
+        if cfd >= 0:
+            try:
+                fcntl.flock(cfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(cfd)
+            except OSError:
+                pass
 
 
 # ----------------------------------------------------------------------
@@ -559,11 +630,17 @@ class ResourceGuard:
         path = lock_dir / ".resource-namespace.lock"
         deadline = time.monotonic() + timeout_s
         acquired = False
+        token = f"{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+        payload = json.dumps(
+            {"pid": os.getpid(), "token": token, "at": time.time()},
+            ensure_ascii=False,
+        ).encode("utf-8")
         while True:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
+                if _create_lock_file(path, payload):
+                    acquired = True
+                    break
                 raw = None
                 try:
                     raw = path.read_bytes()
@@ -575,15 +652,7 @@ class ResourceGuard:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
-                continue
             except OSError:
-                break
-            else:
-                with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                    stream.write(
-                        json.dumps({"pid": os.getpid(), "at": time.time()}, ensure_ascii=False)
-                    )
-                acquired = True
                 break
         self._local.namespace_depth = 1
         try:
@@ -592,10 +661,10 @@ class ResourceGuard:
             self._local.namespace_depth = 0
             if acquired:
                 try:
-                    # only remove the namespace lock we wrote
-                    content = json.loads(path.read_text(encoding="utf-8"))
-                    if content.get("pid") == os.getpid():
-                        path.unlink()
+                    raw = path.read_bytes()
+                    content = json.loads(raw.decode("utf-8"))
+                    if content.get("token") == token:
+                        _unlink_if_same(path, raw)
                 except (OSError, ValueError):
                     pass
 
@@ -640,33 +709,23 @@ class ResourceGuard:
                 },
                 ensure_ascii=False,
             )
+            raw_payload = payload.encode("utf-8")
             for _attempt in range(2):
                 try:
-                    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                except FileExistsError:
-                    if self._is_stale(path):
-                        try:
-                            raw = path.read_bytes()
-                        except OSError:
-                            raw = None
-                        _unlink_if_same(path, raw)
-                        continue
-                    raise GuardError(f"resource_busy:{resource}") from None
-                else:
-                    try:
-                        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                            stream.write(payload)
-                    except BaseException:
-                        # R8-FIX (M5) — a lock we created but whose payload
-                        # could not be written is not a held lock: remove it
-                        # immediately instead of leaving a half-written file.
-                        try:
-                            path.unlink()
-                        except OSError:
-                            pass
-                        raise
+                    created = _create_lock_file(path, raw_payload)
+                except OSError:
+                    raise GuardError(f"resource_lock_failed:{resource}") from None
+                if created:
                     self._held[str(resource)] = path
                     return path
+                if self._is_stale(path):
+                    try:
+                        raw = path.read_bytes()
+                    except OSError:
+                        raw = None
+                    _unlink_if_same(path, raw)
+                    continue
+                raise GuardError(f"resource_busy:{resource}") from None
             raise GuardError(f"resource_busy:{resource}")
 
     def acquire_many(
@@ -722,8 +781,12 @@ class ResourceGuard:
         for path in paths:
             key = self._key_of(path)
             try:
-                payload = json.loads(Path(path).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw = Path(path).read_bytes()
+            except OSError:
+                raw = None
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw is not None else {}
+            except (ValueError, UnicodeDecodeError):
                 payload = {}
             if owner is not None and str(payload.get("owner") or "") != str(owner):
                 # not our lock — leave it alone
@@ -739,9 +802,8 @@ class ResourceGuard:
                 foreign = False
             if foreign:
                 continue
-            try:
-                Path(path).unlink()
-            except OSError:
+            _unlink_if_same(Path(path), raw)
+            if Path(path).exists():
                 continue
             if key is not None:
                 self._held.pop(key, None)
@@ -761,9 +823,10 @@ class ResourceGuard:
         """Release every lock this instance holds."""
         for path in list(self._held.values()):
             try:
-                Path(path).unlink()
+                raw = Path(path).read_bytes()
             except OSError:
-                pass
+                continue
+            _unlink_if_same(Path(path), raw)
         self._held.clear()
 
     def __enter__(self) -> "ResourceGuard":

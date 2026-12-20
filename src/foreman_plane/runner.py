@@ -220,6 +220,13 @@ LEASE_LOST_EXIT_CODE = 143
 LEASE_LOCK_WAIT_S = float(os.environ.get("FOREMAN_LEASE_LOCK_WAIT_S", "2.0") or 2.0)
 
 
+# R9-FIX (§3.3) — in-process fallback for a revocation whose durable
+# marker could not be persisted (e.g. os.replace fails).  Keyed by home so
+# another Dispatcher instance sharing the same home in this process still
+# fails closed.
+_LEASE_LOSS_FALLBACK: set[tuple[str, str, int]] = set()
+
+
 @dataclass
 class RunResult:
     """Outcome of one execution body run (SPEC §6)."""
@@ -1995,7 +2002,7 @@ class Dispatcher:
                 attempt_dir=attempt_dir,
             )
             acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
-            verdict = self._verdict(card, result, acceptance_ok)
+            verdict = self._verdict(card, result, acceptance_ok, acceptance)
             # --- step 3: model evidence is complete before the switch ---
             model_fields_done, model_notes = self._model_evidence(
                 card, agent_name, acceptance
@@ -2378,9 +2385,18 @@ class Dispatcher:
             "rejected": [],
         }
 
+        journal_to_clear: Path | None = None
+        journal_committed = False
+
         def finish(values: dict[str, Any]) -> dict[str, Any]:
             if finalize is not None:
                 finalize(values)
+            # R9-FIX (§3.2) — the journal is removed only after the
+            # sidecar and the terminal receipt are durable.  A journal
+            # already marked ``committed`` is safe to discard even if the
+            # terminal append above failed: recovery only discards it.
+            if journal_to_clear is not None and journal_committed:
+                isolation.discard_journal(journal_to_clear)
             return values
 
         with self._lease_lock(card.task_id) as locked:
@@ -2394,8 +2410,28 @@ class Dispatcher:
                         "commit": "rejected",
                         "commit_reason": "task_lock_busy",
                         "commit_barrier": False,
+                        "commit_deferred": True,
                     }
                 )
+                # R9-FIX (§3.2) — a busy lock must leave non-closing
+                # evidence and be retry-able, without writing done or a
+                # terminal rejection event from outside the lock.
+                try:
+                    self.ledger.append(
+                        "commit_deferred",
+                        card.task_id,
+                        reason="task_lock_busy",
+                        retryable=True,
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        notes=[
+                            "the task lock is busy — no final target was touched; "
+                            "settlement will be retried"
+                        ],
+                        actor=actor,
+                    )
+                except Exception:
+                    pass
                 return fields
             authorised, reason = self._commit_admission_locked(
                 card.task_id, attempt_id, epoch, effective_moment
@@ -2415,10 +2451,8 @@ class Dispatcher:
                     # R8 — surviving processes are the more specific
                     # evidence; they also prevent any retry.
                     gate_ok, gate_reason = False, "process_tree_residual"
-                elif execution.exit_code != 0 and not (
-                    acceptance is not None
-                    and acceptance.ok is True
-                    and "exit_code=" in str(card.acceptance or "")
+                elif execution.exit_code != 0 and not self._exit_code_accepted(
+                    acceptance
                 ):
                     gate_ok, gate_reason = False, "execution_failed"
             if acceptance is not None and acceptance.ok is not True:
@@ -2435,15 +2469,16 @@ class Dispatcher:
                 gate_ok, gate_reason = False, "accepted_bytes_changed"
 
             if not authorised:
+                # R9-FIX (§3.3) — a revoked generation is not the owner:
+                # it may not restore or roll back any final target (that
+                # would itself be an unauthorised write over the winner's
+                # bytes).  Only quarantine evidence.
                 evidence = isolation.quarantine(changes)
-                rolled_back = isolation.restore(
-                    write_set, snapshot, changes, authoritative=authoritative
-                )
                 fields.update(
                     {
                         "commit": "rejected",
                         "commit_reason": reason,
-                        "rolled_back": rolled_back,
+                        "rolled_back": [],
                         "rejected": evidence,
                     }
                 )
@@ -2454,10 +2489,10 @@ class Dispatcher:
                     attempt_id=attempt_id,
                     epoch=epoch,
                     targets=[item.get("final") for item in changes],
-                    rolled_back=rolled_back,
+                    rolled_back=[],
                     notes=[
                         "the attempt is not allowed to write — its staged files "
-                        "were not published and its direct writes were rolled back"
+                        "were not published and no final target was restored"
                     ],
                     actor=actor,
                 )
@@ -2500,6 +2535,7 @@ class Dispatcher:
                 return finish(fields)
 
             journal_path = self._commit_journal_path(card.task_id)
+            journal_to_clear = journal_path
             published = isolation.publish(
                 write_set,
                 seeded=seeded,
@@ -2510,6 +2546,10 @@ class Dispatcher:
                     "attempt_id": attempt_id,
                     "epoch": epoch,
                 },
+                keep_journal=True,
+                authorize=lambda: self._commit_admission_locked(
+                    card.task_id, attempt_id, epoch, utcnow()
+                ),
             )
             errors = list(isolation.publish_errors)
             fields.update(
@@ -2585,12 +2625,85 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
+                journal_committed = isolation.mark_journal_committed(journal_path)
                 return finish(fields)
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id
-            self._record_published_version(
+            sidecar_ok, sidecar_error = self._record_published_version(
                 card.task_id, attempt_id, epoch, version, commit_id
             )
+            if not sidecar_ok:
+                # R9-FIX (§3.2) — no durable receipt means the publish does
+                # not count.  Roll the bytes back and never append a
+                # successful done.
+                rolled_back = isolation.rollback_publication()
+                errors = [
+                    {
+                        "final": str(self._authority_path(card.task_id)),
+                        "error": f"sidecar_failed:{sidecar_error}",
+                    }
+                ]
+                fields.update(
+                    {
+                        "commit": "failed",
+                        "commit_reason": "sidecar_failed",
+                        "published": [],
+                        "publish_errors": errors,
+                        "rolled_back": rolled_back,
+                        "rejected": isolation.quarantine(changes),
+                    }
+                )
+                fields.pop("commit_id", None)
+                fields.pop("published_version", None)
+                fields.pop("observed", None)
+                self.ledger.append(
+                    "write_failed",
+                    card.task_id,
+                    reason="sidecar_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    errors=errors,
+                    rolled_back=rolled_back,
+                    notes=[
+                        "the published-version sidecar could not be persisted — "
+                        "the publish was rolled back"
+                    ],
+                    actor=actor,
+                )
+                if not rolled_back:
+                    if isolation.discard_journal(journal_path):
+                        journal_to_clear = None
+                return finish(fields)
+            if not isolation.mark_journal_committed(journal_path):
+                rolled_back = isolation.rollback_publication()
+                fields.update(
+                    {
+                        "commit": "failed",
+                        "commit_reason": "journal_commit_failed",
+                        "published": [],
+                        "rolled_back": rolled_back,
+                    }
+                )
+                fields.pop("commit_id", None)
+                fields.pop("published_version", None)
+                self.ledger.append(
+                    "write_failed",
+                    card.task_id,
+                    reason="journal_commit_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    rolled_back=rolled_back,
+                    notes=[
+                        "the journal could not be marked committed — the publish "
+                        "was rolled back"
+                    ],
+                    actor=actor,
+                )
+                if not rolled_back:
+                    if isolation.discard_journal(journal_path):
+                        journal_to_clear = None
+                return finish(fields)
+            journal_committed = True
             if changes:
                 self.ledger.append(
                     "isolation_violation",
@@ -2644,11 +2757,19 @@ class Dispatcher:
     def _record_published_version(
         self, task_id: str, attempt_id: str | None, epoch: int | None,
         version: dict[str, Any], commit_id: str | None = None,
-    ) -> None:
+    ) -> tuple[bool, str | None]:
+        """Persist the recoverable receipt of the published version.
+
+        R9-FIX (§3.2) — the write is synced, atomically replaced and the
+        parent directory is synced.  A failure is returned, never ignored:
+        without a durable sidecar the publish must not become a done.
+        """
         path = self._authority_path(task_id)
+        tmp = path.with_name(
+            f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             payload = {
                 "task_id": task_id,
                 "attempt_id": attempt_id,
@@ -2656,17 +2777,26 @@ class Dispatcher:
                 "commit_id": commit_id,
                 "version": version,
             }
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, sort_keys=True),
-                encoding="utf-8",
-            )
+            data = json.dumps(
+                payload, ensure_ascii=False, sort_keys=True
+            ).encode("utf-8")
+            with open(tmp, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, path)
-        except OSError:
-            # The sidecar is an extra guard.  A failure to persist it must
-            # not turn a verified publish into a failed commit; the ledger
-            # fallback below still knows the version after the terminal
-            # event, and the same lock serialises concurrent commits.
-            pass
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return True, None
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, str(exc)
 
     def _published_authority(
         self, task_id: str | None
@@ -3102,54 +3232,97 @@ class Dispatcher:
         """True when this generation lost its lease (irreversible)."""
         if not task_id or epoch is None:
             return False
-        if (str(task_id), int(epoch)) in self._lease_lost:
+        key = (str(task_id), int(epoch))
+        if key in self._lease_lost:
             return True
-        path = self._lease_loss_path(str(task_id), int(epoch))
-        try:
-            if not path.exists():
-                return False
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            # A marker we cannot read fails closed: the generation may
-            # not regain authority merely because the disk is unreadable.
-            return path.exists()
-        return (
-            str(raw.get("task_id")) == str(task_id)
-            and raw.get("epoch") == int(epoch)
-        )
+        if (str(self.config.home), key[0], key[1]) in _LEASE_LOSS_FALLBACK:
+            return True
+        path = self._lease_loss_path(key[0], key[1])
+        candidates = [path, path.with_name(path.name + ".fallback")]
+        for candidate in candidates:
+            try:
+                if not candidate.exists():
+                    continue
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                # A marker we cannot read fails closed: the generation may
+                # not regain authority merely because the disk is unreadable.
+                try:
+                    if candidate.exists():
+                        return True
+                except OSError:
+                    return True
+                continue
+            if (
+                isinstance(raw, dict)
+                and str(raw.get("task_id")) == key[0]
+                and raw.get("epoch") == key[1]
+            ):
+                return True
+        return False
 
-    def _mark_lease_lost(self, task_id: str | None, epoch: int | None, reason: str) -> None:
+    def _mark_lease_lost(self, task_id: str | None, epoch: int | None, reason: str) -> bool:
         """Remember the loss of the lease — it can never be taken back.
 
         R8 — the marker is written under ``${FOREMAN_HOME}/lease_loss``
         atomically, so another Dispatcher instance reading the same home
-        sees the revocation too.
+        sees the revocation too.  R9-FIX (§3.3) — a failed durable write
+        is reported (never silently ignored) and falls back to a synced
+        direct marker plus an in-process registry.
         """
         if not task_id or epoch is None:
-            return
+            return True
         key = (str(task_id), int(epoch))
         self._lease_lost[key] = str(reason or "lease_lost")
+        _LEASE_LOSS_FALLBACK.add((str(self.config.home), key[0], key[1]))
         path = self._lease_loss_path(key[0], key[1])
+        payload = json.dumps(
+            {
+                "task_id": key[0],
+                "epoch": key[1],
+                "reason": self._lease_lost[key],
+                "ts": iso(utcnow()),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(
                 f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}"
             )
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "task_id": key[0],
-                        "epoch": key[1],
-                        "reason": self._lease_lost[key],
-                        "ts": iso(utcnow()),
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            with open(tmp, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return True
         except OSError:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            # Fallback: write the marker in place (no atomic replace) and
+            # sync it, so sibling instances still observe the revocation.
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fallback = path.with_name(path.name + ".fallback")
+                with open(fallback, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+                return True
+            except OSError:
+                return False
 
     def _renew_lease(
         self,
@@ -3337,13 +3510,37 @@ class Dispatcher:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _verdict(card: TaskCard, result: RunResult, acceptance_ok: bool | None) -> str:
+    def _exit_code_accepted(acceptance: Any | None) -> bool:
+        """True only when the parsed acceptance explicitly pins exit_code.
+
+        R9-FIX (§3.3) — ``contains=exit_code=0`` is a text criterion, not
+        an exit-code criterion; only a successfully evaluated
+        ``exit_code`` check may turn a non-zero exit into a pass.
+        """
+        if acceptance is None or getattr(acceptance, "ok", None) is not True:
+            return False
+        checks = getattr(acceptance, "checks", None) or []
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            if str(check.get("name")) == "exit_code" and check.get("ok") is True:
+                return True
+        return False
+
+    @staticmethod
+    def _verdict(
+        card: TaskCard,
+        result: RunResult,
+        acceptance_ok: bool | None,
+        acceptance: Any | None = None,
+    ) -> str:
         if acceptance_ok is False:
             return "fail"
         if result.exit_code == 0:
             return "pass"
-        # a failing exit code is expected when the acceptance string pins it
-        if card.acceptance and "exit_code=" in card.acceptance:
+        # a failing exit code is expected only when the parsed acceptance
+        # pins it as an explicit criterion
+        if Dispatcher._exit_code_accepted(acceptance):
             return "pass"
         return "fail"
 
