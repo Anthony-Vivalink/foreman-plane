@@ -428,7 +428,10 @@ def _unlink_if_same(path: Path, raw: bytes | None) -> None:
     try:
         cfd = os.open(cleanup, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # R10-FIX (§3.3) — cleanup must not silently give up on
+            # contention (that leaked the stale lock and the cleanup
+            # fd forever).  The critical section is a few syscalls.
+            fcntl.flock(cfd, fcntl.LOCK_EX)
         except OSError:
             return
         try:
@@ -872,23 +875,17 @@ class AttemptClaim:
                 "at": time.time(),
             },
             ensure_ascii=False,
-        )
-        try:
-            handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            raise GuardError("attempt_already_claimed") from None
-        except OSError as exc:
-            raise GuardError(f"attempt_claim_failed:{exc}") from exc
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(payload)
+        ).encode("utf-8")
+        # R10-FIX (§3.3) — the claim is published with its complete
+        # payload atomically (temp + fsync + link), never O_EXCL + write.
+        if not _create_lock_file(self.path, payload):
+            raise GuardError("attempt_already_claimed")
+        self._payload = payload
         self.claimed = True
 
     def release(self) -> None:
         """Give the claim back (the attempt is over)."""
         if not self.claimed:
             return
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        _unlink_if_same(self.path, getattr(self, "_payload", None))
         self.claimed = False
