@@ -81,12 +81,14 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .acceptance import AcceptanceResult, parse_acceptance, verify
 from .config import (
@@ -122,6 +124,12 @@ from .ledger import (
     lease_remaining_s,
     parse_timestamp,
     utcnow,
+)
+from .isolation import (
+    Isolation,
+    WriteSet,
+    build_write_set,
+    parse_acceptance_path,
 )
 
 __all__ = [
@@ -200,6 +208,16 @@ GATE_SWITCH_EVENT = "gate_switch_changed"
 
 #: M4 — upper bound of the stderr tail carried by a ``fail_alert``.
 FAIL_ALERT_STDERR_MAX_CHARS = 800
+
+#: R5-FIX — the exit code of a worker that was stopped because the plane
+#: (the lease of the attempt) was lost while it was still running.
+LEASE_LOST_EXIT_CODE = 143
+
+#: R5-FIX — how long the plane waits for the lock of a task.  The same
+#: lock serialises the renewal, the takeover, the reclaim and the commit
+#: endpoint, so a short wait is enough to serialise them without
+#: blocking the plane for long.
+LEASE_LOCK_WAIT_S = float(os.environ.get("FOREMAN_LEASE_LOCK_WAIT_S", "2.0") or 2.0)
 
 
 @dataclass
@@ -483,6 +501,9 @@ class Runner:
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
         token_map: dict[str, str] | None = None,
+        tick: Callable[[], None] | None = None,
+        tick_interval_s: float = 30.0,
+        lease_state: dict | None = None,
     ) -> RunResult:
         """Run one task.  Never raises: failures become exit codes.
 
@@ -494,6 +515,11 @@ class Runner:
         ``token_map`` (R2-FIX · P0-2) points the execution at the
         **snapshot** of the executor wrapper that belongs to this attempt,
         so a live rewrite of the wrapper cannot break a running attempt.
+
+        ``tick`` (R4-FIX) is called while the worker is still alive: the
+        plane uses it to renew the lease of the attempt, so a task that
+        runs longer than the lease (9652 ran 1108s against a 900s lease)
+        never loses the plane while it is still working.
         """
         agent_name = agent or self.agent
         spec = self.config.agents.get(agent_name)
@@ -535,25 +561,18 @@ class Runner:
         env["FOREMAN_WORKDIR"] = str(Path(workdir).expanduser()) if workdir else str(Path.cwd())
         started = time.monotonic()
         try:
-            completed = subprocess.run(  # noqa: S603 - argv list, no shell
+            proc = subprocess.Popen(  # noqa: S603 - argv list, no shell
                 tokens,
                 cwd=str(workdir) if workdir else None,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 env=env,
+                # R5-FIX: the worker gets its own process group, so the
+                # plane can stop the **whole tree** (the body, the agent,
+                # the tools it spawned) instead of one process only.
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as exc:
-            duration = time.monotonic() - started
-            result = RunResult(
-                exit_code=124,
-                stdout=_as_text(exc.stdout),
-                stderr=_as_text(exc.stderr) or f"timeout after {timeout}s",
-                timed_out=True,
-                duration_s=duration,
-            )
-            self._write_log(task_id, agent_name, result, attempt_id)
-            return result
         except OSError as exc:
             duration = time.monotonic() - started
             result = RunResult(
@@ -564,15 +583,177 @@ class Runner:
             )
             self._write_log(task_id, agent_name, result, attempt_id)
             return result
+        # R4-FIX: wait in slices instead of one blocking call, so the
+        # lease of the attempt can be renewed while the worker runs.
+        deadline = started + timeout
+        interval = max(0.05, float(tick_interval_s or 30.0))
+        stdout_text = ""
+        stderr_text = ""
+        timed_out = False
+        lease_lost = False
+        tick_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._stop_process_tree(proc)
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    stdout_text, stderr_text = "", ""
+                timed_out = True
+                break
+            if lease_state is not None and lease_state.get("lost"):
+                # R5-FIX: the plane was lost (a newer attempt took over).
+                # The worker is stopped — a body that keeps running would
+                # write into a target that no longer belongs to it.
+                lease_lost = True
+                self._stop_process_tree(proc)
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                    stdout_text, stderr_text = "", ""
+                break
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=min(interval, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                # the worker is alive — let the caller renew its lease
+                if tick is not None:
+                    try:
+                        tick()
+                    except Exception as exc:
+                        # R6-FIX (M2) — a broken tick is **not** a healthy
+                        # lease: the plane does not know any more whether
+                        # the lease is still ours.  The old code swallowed
+                        # the error (``except Exception: pass``) and kept
+                        # the worker running, so a dead heartbeat looked
+                        # like a healthy attempt.  Fail closed: the worker
+                        # is stopped and the attempt reports the loss of
+                        # the lease.
+                        lease_lost = True
+                        tick_error = f"the heartbeat failed: {exc}"
+                        if lease_state is not None:
+                            lease_state["lost"] = True
+                        self._stop_process_tree(proc)
+                        try:
+                            stdout_text, stderr_text = proc.communicate(timeout=10)
+                        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+                            stdout_text, stderr_text = "", ""
+                        break
+                continue
         duration = time.monotonic() - started
+        if lease_lost:
+            result = RunResult(
+                exit_code=LEASE_LOST_EXIT_CODE,
+                stdout=stdout_text or "",
+                stderr=stderr_text
+                or tick_error
+                or "the lease of the attempt was lost — the worker was stopped",
+                duration_s=duration,
+            )
+            self._write_log(task_id, agent_name, result, attempt_id)
+            return result
+        if timed_out:
+            result = RunResult(
+                exit_code=124,
+                stdout=stdout_text or "",
+                stderr=stderr_text or f"timeout after {timeout}s",
+                timed_out=True,
+                duration_s=duration,
+            )
+            self._write_log(task_id, agent_name, result, attempt_id)
+            return result
         result = RunResult(
-            exit_code=int(completed.returncode),
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
+            exit_code=int(proc.returncode or 0),
+            stdout=stdout_text or "",
+            stderr=stderr_text or "",
             duration_s=duration,
         )
         self._write_log(task_id, agent_name, result, attempt_id)
         return result
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _process_group_members(pgid: int | None) -> list[int]:
+        """The pids that still live in the process group ``pgid``.
+
+        R6-FIX (M2) — the old cleanup only looked at the **leader** of the
+        group: as soon as the leader was gone the cleanup returned and
+        the children of the body kept running (and kept writing).  The
+        group is read from ``/proc`` — the leader is not enough.
+        """
+        if not pgid or pgid <= 1:
+            return []
+        members: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:  # pragma: no cover - defensive
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as handle:
+                    raw = handle.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            try:
+                # the fields after the (comm) field: state ppid pgrp ...
+                rest = raw[raw.rindex(")") + 1 :].split()
+                group = int(rest[2])
+            except (ValueError, IndexError):
+                continue
+            if group == pgid:
+                members.append(int(entry))
+        return members
+
+    @classmethod
+    def _stop_process_tree(cls, proc: subprocess.Popen, grace_s: float = 5.0) -> list[int]:
+        """Stop the worker **and everything it spawned** (R5-FIX / R6-FIX).
+
+        The worker runs in its own process group (``start_new_session``),
+        so a signal to the group reaches the body, the agent and every
+        tool the body started.  ``SIGTERM`` first, ``SIGKILL`` after the
+        grace period.
+
+        R6-FIX (M2): the cleanup waits for the **whole group**, not only
+        for the leader — a child that ignores ``SIGTERM`` is killed, and
+        the pids that survived are returned as evidence.
+        """
+        pgid = None
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:  # pragma: no cover - defensive
+            pgid = None
+        own_group = os.getpgid(0) if hasattr(os, "getpgid") else None
+
+        def _signal(sig: int) -> None:
+            if pgid is not None and pgid != own_group:
+                try:
+                    os.killpg(pgid, sig)
+                    return
+                except OSError:  # pragma: no cover - defensive
+                    pass
+            try:
+                proc.send_signal(sig)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+        if proc.poll() is None:
+            _signal(signal.SIGTERM)
+        deadline = time.monotonic() + max(0.1, float(grace_s))
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not cls._process_group_members(pgid):
+                return []
+            time.sleep(0.05)
+        # the leader is gone but the group is not: kill the rest
+        _signal(signal.SIGKILL)
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            if not cls._process_group_members(pgid):
+                return []
+            time.sleep(0.05)
+        return cls._process_group_members(pgid)
 
     # ------------------------------------------------------------------
     def _write_log(
@@ -634,6 +815,10 @@ class Dispatcher:
         self.release_guard = ReleaseGuard(self.config.guards)
         self.task_id_guard = TaskIdGuard(self.config.guards)
         self.resource_guard = ResourceGuard(self.config.guards)
+        # R6-FIX (M2) — the loss of a lease is **irreversible**: the key
+        # is the (task, epoch) pair of the generation that lost it.  A
+        # later check can never give the lease back to that generation.
+        self._lease_lost: dict[tuple[str, int], str] = {}
 
     # ------------------------------------------------------------------
     def gate(self, card: TaskCard, workdir: str | os.PathLike[str] | None = None) -> GateDecision:
@@ -1342,6 +1527,18 @@ class Dispatcher:
                     notes.append(
                         "the lease expired — run `foreman-plane reclaim` and dispatch again"
                     )
+            # R4-FIX: the refusal is recorded as a rejection of **this**
+            # request; the attempt that holds the task keeps it.
+            self.ledger.append(
+                "rejected",
+                card.task_id,
+                reason="duplicate_task",
+                notes=notes,
+                holder_attempt_id=state.get("attempt_id"),
+                holder_epoch=state.get("epoch"),
+                holder_status=status,
+                actor=who,
+            )
             return {
                 "ok": False,
                 "blocked": True,
@@ -1359,8 +1556,9 @@ class Dispatcher:
         # --- gate
         decision = self.gate(card, workdir)
         if not decision.allowed:
+            holder = self._live_holder(card.task_id, moment)
             self.ledger.append(
-                "blocked",
+                "rejected" if holder else "blocked",
                 card.task_id,
                 reason=decision.reason,
                 missing=decision.missing,
@@ -1371,6 +1569,8 @@ class Dispatcher:
                 needs_api_unparsed=card.needs_api_unparsed,
                 acceptance=card.acceptance,
                 acceptance_unparsed=card.acceptance_unparsed,
+                holder_attempt_id=(holder or {}).get("attempt_id"),
+                holder_epoch=(holder or {}).get("epoch"),
                 actor=who,
             )
             return {
@@ -1476,6 +1676,20 @@ class Dispatcher:
             release_outcome = None
             claim = AttemptClaim(attempt_dir)
             guard_block: str | None = None
+            # R5-FIX: the write set of the card — every resource this
+            # attempt may touch (the acceptance artefact, the declared
+            # 【可写路径】, the absolute needs_api artefacts).  It is built
+            # before the guards, because the guards need its keys, and it
+            # is the input of the isolation below.
+            write_set = build_write_set(card, workdir)
+            # R6-FIX (M5) — the locks of **this** dispatch.  The guard
+            # instance is shared by the whole plane, so the release must
+            # only give back the locks this dispatch took: the old code
+            # released *every* lock of the guard in the ``finally`` of a
+            # refused dispatch, and a third dispatch could slip into the
+            # gap that the release opened.
+            owned_resource_locks: list[Path] = []
+            lock_owner = str(attempt_id or "")
             try:
                 if self.task_id_guard.enabled:
                     outcome = self.task_id_guard.admit(
@@ -1487,16 +1701,41 @@ class Dispatcher:
                     guard_fields["exec_release"] = release_outcome.to_dict()
                     guard_fields["plane_package_sha256"] = running_package_digest()
                 claim.acquire(card.task_id, agent_name)
-                resource_key = self._resource_key(card, workdir)
-                if resource_key:
-                    self.resource_guard.acquire(resource_key)
-                    guard_fields["resource_key"] = resource_key
+                # R5-FIX: the mutual exclusion covers **every** resource
+                # the card may write — the acceptance artefact *and* the
+                # paths it declares in 【可写路径】.  Two different reports
+                # that write the same production file (or into the same
+                # production directory) can no longer run at the same
+                # time: the second one is refused instead of overwriting
+                # the result of the first one.
+                # R6-FIX (M5) — the locks of the whole write set are taken
+                # as **one** block: a parent directory and a path inside it
+                # are the same production resource and are mutually
+                # exclusive, and a busy resource gives the locks of this
+                # dispatch back — and only those.
+                owned_resource_locks = self.resource_guard.acquire_many(
+                    write_set.keys(), owner=lock_owner
+                )
+                resource_keys = list(write_set.keys())
+                guard_fields["resource_key"] = resource_keys[0] if resource_keys else None
+                guard_fields["resource_keys"] = resource_keys
+                guard_fields["write_set"] = write_set.describe()
             except GuardError as exc:
                 guard_block = str(exc)
             if guard_block:
                 claim.release()
+                # R5-FIX / R6-FIX (M5): the resource locks acquired before
+                # the refusal must be released — otherwise the refused
+                # dispatch would keep the production resource locked for
+                # ever.  Only the locks of **this** dispatch are given
+                # back: the locks of another dispatch that runs in the
+                # same process stay untouched.
+                self.resource_guard.release_paths(owned_resource_locks, owner=lock_owner)
+                # R4-FIX: a refusal that competes with a running attempt is
+                # recorded as a rejection — the winner keeps the task.
+                holder = self._live_holder(card.task_id, moment)
                 self.ledger.append(
-                    "blocked",
+                    "rejected" if holder else "blocked",
                     card.task_id,
                     reason=guard_block,
                     notes=[
@@ -1506,6 +1745,8 @@ class Dispatcher:
                     agent=agent_name,
                     attempt_id=attempt_id,
                     epoch=epoch,
+                    holder_attempt_id=(holder or {}).get("attempt_id"),
+                    holder_epoch=(holder or {}).get("epoch"),
                     actor=who,
                     **guard_fields,
                 )
@@ -1532,6 +1773,40 @@ class Dispatcher:
                     "epoch": epoch,
                     **guard_fields,
                 }
+
+            # --- R5-FIX · P0-1: the write isolation --------------------
+            # The body of this attempt writes **only** into the isolation
+            # area (the attempt directory).  The card text it receives
+            # points at the staged copies, and the working directory of the
+            # body *is* the isolation area.  The final targets are touched
+            # by the commit endpoint below — and only when this attempt is
+            # still allowed to write.
+            isolation = Isolation(attempt_dir)
+            write_set = isolation.bind(write_set)
+            isolation_snapshot = isolation.snapshot(write_set)
+            # The body must be able to **read** the current state of the
+            # production files it may touch: their content is copied into
+            # the isolation area before the body starts.  The acceptance
+            # artefact is never seeded — it is the *output* of the task,
+            # and a seeded copy would let a stale artefact pass.
+            acceptance_literal = parse_acceptance_path(card.acceptance)
+            seeded_copies = isolation.seed(
+                write_set,
+                skip={
+                    target.final
+                    for target in write_set.targets
+                    if target.literal == acceptance_literal
+                },
+            )
+            body_task_text = isolation.rewrite(task_text, write_set)
+            isolation_fields: dict[str, Any] = {
+                "write_set": write_set.describe(),
+                "isolation_dir": str(isolation.attempt_dir),
+                "isolation_stage": str(isolation.stage_root),
+                "isolated": not write_set.empty,
+                "seeded_files": sorted(seeded_copies),
+            }
+            guard_fields.update(isolation_fields)
 
             # --- R2-FIX · P0-2: release isolation -----------------------
             # The attempt runs its **own copy** of the executor wrapper.
@@ -1606,28 +1881,85 @@ class Dispatcher:
                 epoch=epoch,
                 actor=who,
             )
-            result, attempts = self._run_with_retries(
+            # R5-FIX: the body runs **inside the isolation area** when the
+            # card writes something.  A card without a write set keeps the
+            # old behaviour (the body runs in the working directory).
+            body_workdir = str(isolation.attempt_dir) if not write_set.empty else workdir
+            result, attempts, lease_lost = self._run_with_retries(
                 card.task_id,
                 agent_name,
-                task_text,
-                workdir,
+                body_task_text,
+                body_workdir,
                 completed,
                 attempt_id=attempt_id,
                 attempt_dir=attempt_dir,
                 token_map=token_map,
+                epoch=epoch,
             )
 
-            # The acceptance reads the artefact of **this** attempt: a relative
-            # path is looked up in the attempt directory first, the base
-            # directory is only the fallback for bodies that predate it.
-            acceptance: AcceptanceResult = verify(
-                card.acceptance,
+            # --- R5-FIX: the commit endpoint --------------------------
+            # The only place that writes a final target of the write set.
+            # The staged files are published when this attempt is still
+            # allowed to write; otherwise they are dropped and a direct
+            # write of the body is rolled back.
+            commit_fields = self._commit_isolation(
+                card,
+                attempt_id,
+                epoch,
+                write_set,
+                isolation,
+                isolation_snapshot,
+                utcnow(),
+                actor=who,
+                seeded=seeded_copies,
+            )
+            guard_fields.update(commit_fields)
+
+            # The acceptance reads the artefact of **this** attempt: the
+            # staged copy in the isolation area.  A stale file that the
+            # body never produced can therefore never satisfy a criterion
+            # — the acceptance is not checked against the production file
+            # that an earlier generation may have left there.
+            #
+            # The receipt of an attempt that was **not** allowed to write
+            # (the lease was lost, the task was cancelled) keeps the raw
+            # verdict of the body, but it does not close the task: the
+            # verdict of the receipt stays ``None`` (superseded) and
+            # nothing was published.
+            acceptance_input = card.acceptance
+            if not write_set.empty:
+                acceptance_input = isolation.rewrite_acceptance(
+                    card.acceptance, write_set
+                )
+            acceptance = verify(
+                acceptance_input,
                 exit_code=result.exit_code,
                 base_dir=workdir,
                 attempt_dir=attempt_dir,
             )
             acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
             verdict = self._verdict(card, result, acceptance_ok)
+            # R6-FIX (M4) — the acceptance is read from the staged copy,
+            # so a commit that failed (or was rejected) would still look
+            # good.  A write that did not reach the production tree is
+            # **not** a pass.
+            commit_failed_note = ""
+            if commit_fields.get("commit") == "failed":
+                # the write itself failed — the receipt must not pass
+                acceptance_ok = False
+                verdict = "fail"
+                commit_failed_note = (
+                    f"the commit failed ({commit_fields.get('commit_reason')}) — "
+                    "the attempt did not write the final target"
+                )
+            elif commit_fields.get("commit") == "rejected":
+                # the write was refused (the attempt may not write): the
+                # raw verdict still describes the body, but the receipt
+                # must say that nothing was published.
+                commit_failed_note = (
+                    f"the write was refused ({commit_fields.get('commit_reason')}) — "
+                    "nothing was published"
+                )
 
             # --- step 3: final evidence (with the artefact readback) ---
             model_fields_done, model_notes = self._model_evidence(
@@ -1644,6 +1976,12 @@ class Dispatcher:
             # while the worker was still running.  The receipt must not be
             # taken for the success of the current attempt.
             superseded, superseded_reason = self._superseded(card.task_id, epoch)
+            # R4-FIX: the lease was lost while the worker ran (a newer
+            # attempt took over).  The receipt of this attempt must not
+            # close the task either.
+            if lease_lost and not superseded:
+                superseded = True
+                superseded_reason = "lease_lost_to_new_attempt"
 
             # --- R3-FIX: did the live run package change under us? ------
             # The order itself is unaffected (it runs the pinned copies
@@ -1655,10 +1993,19 @@ class Dispatcher:
                 if release_drift:
                     guard_fields["release_drift"] = release_drift
 
+            # R4-FIX: the writer that lost the plane does not commit its
+            # result.  The epoch was checked right above (the state was
+            # re-read): when it moved on — a newer attempt took over, the
+            # task was cancelled or the lease was taken over — the receipt
+            # is written as a ``superseded`` event and **never** as a
+            # successful ``done``.  The fold counts it as a late receipt
+            # and leaves the status of the task alone.
+            terminal_kind = "superseded" if superseded else "done"
             self.ledger.append(
-                "done",
+                terminal_kind,
                 card.task_id,
-                verdict=verdict,
+                verdict=None if superseded else verdict,
+                raw_verdict=verdict,
                 acceptance_ok=acceptance_ok,
                 exit_code=result.exit_code,
                 duration_s=round(result.duration_s, 3),
@@ -1683,13 +2030,18 @@ class Dispatcher:
                 **guard_fields,
             )
             # --- step 2b: fail_alert right after a red done (24h dedup) ---
-            self._fail_alert(
-                card, agent_name, verdict, acceptance, moment, who, attempt_id, result
-            )
+            # A receipt of an attempt that lost the plane is not the result
+            # of the task — it must not raise a fail alert (R4-FIX).
+            if not superseded:
+                self._fail_alert(
+                    card, agent_name, verdict, acceptance, moment, who, attempt_id, result
+                )
             notes = list(decision.notes)
             notes.extend(permission_notes)
             notes.extend(concurrency_notes)
             notes.extend(model_notes)
+            if commit_failed_note:
+                notes.append(commit_failed_note)
             if snapshot_fields.get("snapshot_reason"):
                 notes.append(f"snapshot: {snapshot_fields['snapshot_reason']} — recorded, not blocked")
             if completed:
@@ -1754,8 +2106,9 @@ class Dispatcher:
             }
         finally:
             self._release_concurrency_lock(lock_path)
-            # R3-FIX: the production resource is free again.
-            self.resource_guard.release()
+            # R3-FIX / R6-FIX (M5): the production resources of **this**
+            # dispatch are free again — and only those.
+            self.resource_guard.release_paths(owned_resource_locks, owner=lock_owner)
 
     # ------------------------------------------------------------------
     # R3-FIX — the resource key of a card (the artefact it writes)
@@ -1787,6 +2140,260 @@ class Dispatcher:
             return os.path.normpath(path)
         base = Path(workdir) if workdir else Path(self.config.home)
         return os.path.normpath(str(base / path))
+
+    # ------------------------------------------------------------------
+    # R5-FIX — the commit endpoint (the only writer of a final target)
+    # ------------------------------------------------------------------
+    def _commit_admission(
+        self,
+        task_id: str | None,
+        attempt_id: str | None,
+        epoch: int | None,
+        moment: datetime,
+    ) -> tuple[bool, str]:
+        """May this attempt still write?
+
+        The check happens **inside the task lock** — the same lock the
+        renewal, the takeover and the reclaim use — so it can never race
+        with the change of the state it reads.
+
+        Returns:
+            ``(True, reason)`` when the attempt may publish its writes,
+            ``(False, reason)`` when it may not.
+        """
+        if not task_id:
+            # a card without a task number has no lease and no epoch:
+            # nothing can supersede it
+            return True, "no_task_id"
+        with self._lease_lock(task_id) as locked:
+            if not locked:
+                return False, "task_lock_busy"
+            return self._commit_admission_locked(task_id, attempt_id, epoch, moment)
+
+    def _commit_admission_locked(
+        self,
+        task_id: str | None,
+        attempt_id: str | None,
+        epoch: int | None,
+        moment: datetime,
+    ) -> tuple[bool, str]:
+        """The admission check of the commit endpoint — **under the lock**.
+
+        The caller holds the task lock; the check is the same conditional
+        update the renewal uses (R6-FIX · M2), so the commit endpoint and
+        the renewal can never disagree about who owns the task.
+        """
+        granted, reason, _state = self._lease_authority(
+            task_id,
+            attempt_id,
+            epoch,
+            moment,
+            action="commit",
+            require_live_lease=True,
+        )
+        if granted:
+            return True, "ok"
+        if reason == "unknown_state":
+            # no state at all → the attempt may not write
+            self._mark_lease_lost(task_id, epoch, reason)
+            return False, "unknown_state"
+        if reason != "task_lock_busy":
+            # R6-FIX (M1) — the loss of the lease is **irreversible**: the
+            # commit endpoint has seen that this attempt is no longer the
+            # owner of the task, so no later check may give the lease
+            # back to it.  Only a busy lock is transient.
+            self._mark_lease_lost(task_id, epoch, reason)
+        return False, reason
+
+    def _commit_isolation(
+        self,
+        card: TaskCard,
+        attempt_id: str | None,
+        epoch: int | None,
+        write_set: WriteSet,
+        isolation: Isolation,
+        snapshot: dict[str, dict],
+        moment: datetime,
+        actor: str | None = None,
+        seeded: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Publish the staged files — or refuse and roll back.
+
+        This is the **only** place where a final target of the write set
+        is written.  The staged files are published when the attempt is
+        still allowed to write (see :meth:`_commit_admission`).
+
+        A body that ignored the isolation and wrote a final target
+        directly is detected with the snapshot that was taken before the
+        body started.  When the attempt may not write, that direct write
+        is **rolled back**: the final target carries zero bytes of the
+        old generation.
+        """
+        fields: dict[str, Any] = {
+            "commit": "skipped",
+            "commit_reason": "no_write_set",
+            "published": [],
+            "direct_writes": [],
+            "rolled_back": [],
+            "rejected": [],
+        }
+        if write_set.empty:
+            return fields
+
+        # R6-FIX (item 3 · M4) — the **barrier**: the admission check and
+        # the publish happen under the **same** task lock.  The old code
+        # released the lock after the check and published afterwards — a
+        # new generation could take over in between and the old writer
+        # published its bytes into a target that belonged to the new one.
+        # With the barrier the check and the write are one atomic step
+        # and the commit is bound to the receipt of this attempt.
+        with self._lease_lock(card.task_id) as locked:
+            if not locked:
+                authorised, reason = False, "task_lock_busy"
+            else:
+                authorised, reason = self._commit_admission_locked(
+                    card.task_id, attempt_id, epoch, moment
+                )
+            changes = isolation.detect_changes(write_set, snapshot)
+            fields["direct_writes"] = changes
+            fields["commit_barrier"] = True
+            if not authorised:
+                # R6-FIX (M3) — the evidence of the rejected write is
+                # taken **before** the rollback.  The old code restored
+                # first and quarantined after, so the evidence it kept was
+                # the *restored* content and the content of the new
+                # winner was gone.  The restore itself only undoes bytes
+                # that are still ours (see ``Isolation.restore``).
+                evidence = isolation.quarantine(changes)
+                rolled_back = isolation.restore(write_set, snapshot, changes)
+                fields.update(
+                    {
+                        "commit": "rejected",
+                        "commit_reason": reason,
+                        "rolled_back": rolled_back,
+                        "rejected": evidence,
+                    }
+                )
+                self.ledger.append(
+                    "write_rejected",
+                    card.task_id,
+                    reason=reason,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in changes],
+                    rolled_back=rolled_back,
+                    notes=[
+                        "the attempt is not allowed to write — its staged files "
+                        "were not published and its direct writes were rolled back"
+                    ],
+                    actor=actor,
+                )
+                return fields
+
+            published = isolation.publish(write_set, seeded=seeded)
+            errors = list(isolation.publish_errors)
+            fields.update(
+                {
+                    "commit": "published",
+                    "commit_reason": reason,
+                    "published": published,
+                    "publish_errors": errors,
+                }
+            )
+            if errors:
+                # R6-FIX (M4) — a write that failed is **not** a success:
+                # the receipt of an attempt whose artefact did not reach
+                # the production tree must not pass.
+                fields["commit"] = "failed"
+                fields["commit_reason"] = "publish_failed"
+                self.ledger.append(
+                    "write_failed",
+                    card.task_id,
+                    reason="publish_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    errors=errors,
+                    notes=[
+                        "the staged files could not be published — the attempt "
+                        "did not write the final target"
+                    ],
+                    actor=actor,
+                )
+                return fields
+        # R6-FIX (item 3) — the final target is **observed** after the
+        # commit: the bytes that are really there must be the bytes this
+        # attempt published.  A target that changed in the meantime is
+        # reported as evidence and the commit does not count as a success.
+        observed = self._observe_targets(write_set)
+        fields["observed"] = observed
+        mismatch = [item for item in observed if item.get("mismatch")]
+        if mismatch and fields.get("commit") == "published":
+            fields["commit"] = "failed"
+            fields["commit_reason"] = "observe_mismatch"
+            self.ledger.append(
+                "write_failed",
+                card.task_id,
+                reason="observe_mismatch",
+                attempt_id=attempt_id,
+                epoch=epoch,
+                observed=mismatch,
+                notes=[
+                    "the bytes on the final target are not the bytes this "
+                    "attempt published — the commit does not count"
+                ],
+                actor=actor,
+            )
+        if changes:
+            # the body wrote a final target directly — the published copy
+            # wins, but the bypass is recorded as evidence
+            self.ledger.append(
+                "isolation_violation",
+                card.task_id,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                targets=[item.get("final") for item in changes],
+                notes=[
+                    "the body wrote a final target directly — the isolation "
+                    "was bypassed, the published copy is the result"
+                ],
+                actor=actor,
+            )
+        return fields
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _observe_targets(write_set: WriteSet) -> list[dict]:
+        """Read the final targets back and compare them with the commit.
+
+        R6-FIX (item 3) — the commit endpoint does not trust its own
+        write: it reads the bytes that are really on the target and
+        compares them with the bytes it published.
+        """
+        observed: list[dict] = []
+        for target in write_set.targets:
+            final = Path(target.final)
+            try:
+                data = final.read_bytes()
+            except OSError:
+                observed.append({"final": target.final, "exists": False, "mismatch": False})
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            staged = Path(target.staged)
+            expected = None
+            try:
+                expected = hashlib.sha256(staged.read_bytes()).hexdigest()
+            except OSError:
+                expected = None
+            observed.append(
+                {
+                    "final": target.final,
+                    "exists": True,
+                    "sha256": digest,
+                    "expected_sha256": expected,
+                    "mismatch": bool(expected is not None and expected != digest),
+                }
+            )
+        return observed
 
     # ------------------------------------------------------------------
     def retry_policy(self, agent: str) -> RetryPolicy | None:
@@ -1823,6 +2430,9 @@ class Dispatcher:
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
         token_map: dict[str, str] | None = None,
+        tick: Callable[[], None] | None = None,
+        tick_interval_s: float = 30.0,
+        lease_state: dict | None = None,
     ) -> RunResult:
         kwargs: dict[str, Any] = {
             "workdir": workdir,
@@ -1837,7 +2447,271 @@ class Dispatcher:
             kwargs["attempt_dir"] = attempt_dir
         if self._runner_takes("token_map"):
             kwargs["token_map"] = token_map
+        if tick is not None and self._runner_takes("tick"):
+            kwargs["tick"] = tick
+        if self._runner_takes("tick_interval_s"):
+            kwargs["tick_interval_s"] = tick_interval_s
+        if lease_state is not None and self._runner_takes("lease_state"):
+            kwargs["lease_state"] = lease_state
         return self.runner.run(task_text, **kwargs)
+
+    def _live_holder(self, task_id: str | None, moment: datetime) -> dict | None:
+        """The attempt that currently holds the task (R4-FIX).
+
+        A refusal of a competing request must never fold the winner into
+        a re-dispatchable state.  The holder is the attempt whose lease is
+        still alive; when there is none, the refusal is a normal
+        ``blocked`` and the task can be dispatched again.
+        """
+        if not task_id:
+            return None
+        state = self.ledger.state_of(task_id) or {}
+        if state.get("status") not in ("running", "dispatched"):
+            return None
+        remaining = lease_remaining_s(state, moment)
+        if remaining is None or remaining > 0:
+            return state
+        return None
+
+    def _heartbeat_interval_s(self) -> float:
+        """How often the lease of a running attempt is renewed.
+
+        The default is a third of the lease (``max(30, lease_s // 3)``):
+        the lease of a 900 s attempt is renewed every 300 s, so it never
+        expires while the worker is still running (9652 ran 1108 s
+        against a 900 s lease and lost it silently).  The interval is
+        never as long as the lease itself — the renewal has to happen
+        *before* the deadline.  ``FOREMAN_HEARTBEAT_S`` overrides the
+        default (short leases, tests).
+        """
+        override = self.config.heartbeat_s
+        if override:
+            return float(override)
+        lease = max(1, int(self.config.lease_s))
+        return float(max(1, min(max(30, lease // 3), max(1, lease // 2))))
+
+    def _lease_lock_path(self, task_id: str) -> Path:
+        """The lock file that serialises the lease renewal of one task."""
+        digest = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:16]
+        lock_dir = str(self.config.guards.lock_dir or "").strip()
+        base = Path(lock_dir) if lock_dir else Path(str(self.config.home)) / "locks"
+        return base / f"lease-{digest}.lock"
+
+    @contextmanager
+    def _lease_lock(self, task_id: str, wait_s: float | None = None):
+        """Serialise every state change of one task (``O_EXCL``, like the guards).
+
+        Two planes that work on the same task must not change the state
+        of the task at the same time: the second one would read a state
+        that the first one is already changing.  The lock is held for the
+        few microseconds of the read-modify-write; a lock left behind by
+        a crashed plane is removed after a minute.
+
+        R5-FIX: the **same** lock serialises the renewal, the takeover,
+        the reclaim and the commit endpoint, so the check of the commit
+        endpoint ("is this attempt still allowed to write?") can never
+        race with the change of the state it checks.
+
+        Yields:
+            ``True`` when the lock was taken (the caller may change the
+            state), ``False`` when somebody else holds it right now.
+        """
+        path = self._lease_lock_path(task_id)
+        budget = LEASE_LOCK_WAIT_S if wait_s is None else float(wait_s)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            yield False
+            return
+        deadline = time.monotonic() + max(0.0, budget)
+        while True:
+            try:
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                try:
+                    age = time.time() - path.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                if age > 60:
+                    # a crashed plane left the lock behind — take it over
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                # somebody else is changing the state of this task right
+                # now — wait for it (R5-FIX) instead of giving up
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.02)
+                continue
+            except OSError:
+                yield False
+                return
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {"task_id": task_id, "pid": os.getpid(), "at": time.time()},
+                        ensure_ascii=False,
+                    )
+                )
+            try:
+                yield True
+            finally:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            return
+        yield False
+
+    def _lease_authority(
+        self,
+        task_id: str | None,
+        attempt_id: str | None,
+        epoch: int | None,
+        moment: datetime,
+        *,
+        action: str = "renew",
+        require_live_lease: bool = True,
+    ) -> tuple[bool, str, dict]:
+        """The **one** conditional update of the lease (R6-FIX · M2).
+
+        Every state change of a running attempt — the renewal, the
+        takeover, the cancel, the reclaim, the retry and the commit —
+        asks this method first.  It answers one question: *is this
+        generation still the one that is allowed to act?*  The three
+        facts that decide it are
+
+        * the **owner** — the attempt in the state of the task must still
+          be our attempt,
+        * the **epoch** — a newer attempt bumps the epoch; the older
+          generation is not allowed to act any more,
+        * the **expiry** — a lease that ran out belongs to nobody.
+
+        An **unknown** state (no state at all for the task) never grants
+        the authority: the caller has to refuse.
+
+        The caller holds the task lock while it calls this method, so the
+        check and the write that follows it are one atomic step.
+
+        Args:
+            task_id: The task the generation works on.
+            attempt_id: The attempt of this generation.
+            epoch: The epoch this generation was admitted with.
+            moment: The moment the lease is measured at.
+            action: The name of the action (only used in the notes).
+            require_live_lease: ``False`` for the renewal — a lease that
+                ran out can still be renewed by its owner as long as
+                nobody took over (the epoch did not move).
+
+        Returns:
+            ``(granted, reason, state)``.
+        """
+        if not task_id:
+            # a card without a task number has no lease and no epoch:
+            # nothing can supersede it
+            return True, "no_task_id", {}
+        state = self.ledger.state_of(task_id)
+        if not state:
+            # unknown state — the authority is never granted
+            return False, "unknown_state", {}
+        status = str(state.get("status") or "")
+        if status in ("cancelled", "done"):
+            return False, f"task_{status}", state
+        if status == "stale":
+            return False, "task_stale", state
+        owner = state.get("attempt_id")
+        if attempt_id and owner and str(owner) != str(attempt_id):
+            return False, "not_the_owner", state
+        current = state.get("epoch")
+        try:
+            current_int = int(current) if current is not None else None
+        except (TypeError, ValueError):
+            current_int = None
+        if epoch is not None and current_int is not None and current_int != int(epoch):
+            # a newer attempt took over — this generation is old
+            return False, "epoch_moved", state
+        if require_live_lease:
+            remaining = lease_remaining_s(state, moment)
+            if remaining is not None and remaining <= 0:
+                return False, "lease_expired", state
+        return True, "ok", state
+
+    def _lease_is_lost(self, task_id: str | None, epoch: int | None) -> bool:
+        """True when this generation lost its lease (irreversible)."""
+        if not task_id or epoch is None:
+            return False
+        return (str(task_id), int(epoch)) in self._lease_lost
+
+    def _mark_lease_lost(self, task_id: str | None, epoch: int | None, reason: str) -> None:
+        """Remember the loss of the lease — it can never be taken back."""
+        if not task_id or epoch is None:
+            return
+        self._lease_lost[(str(task_id), int(epoch))] = str(reason or "lease_lost")
+
+    def _renew_lease(
+        self,
+        task_id: str | None,
+        attempt_id: str | None,
+        epoch: int | None,
+    ) -> bool:
+        """Renew the lease of **our** attempt.
+
+        Returns ``False`` when the plane was lost: a newer attempt took
+        over (the epoch moved on), or the task was cancelled / closed.
+        The caller then stops renewing and the receipt of this attempt is
+        discarded instead of closing the task (R4-FIX).
+
+        The renewal is serialised with the lock of the task, so two
+        planes can never renew the same lease at the same time; the epoch
+        check happens **inside** the lock, so the read and the write are
+        one atomic step.
+        """
+        if not task_id or epoch is None:
+            return True
+        # R6-FIX (M2) — the loss of the lease is irreversible: a second
+        # check can never give the lease back to a generation that lost
+        # it (the old code re-read the state on every tick, so a
+        # generation that lost the plane could win it back).
+        if self._lease_is_lost(task_id, epoch):
+            return False
+        with self._lease_lock(task_id) as locked:
+            if not locked:
+                # R5-FIX: somebody else is changing the state of this task
+                # right now.  The old code returned ``True`` here ("the
+                # lease is fine"), which hid a lost plane: the attempt
+                # kept working while another generation had taken over.
+                # The renewal is now fail-closed — the attempt stops.
+                # A busy lock is a **transient** unknown state, not the
+                # loss of the lease: the loss itself is irreversible, the
+                # lock contention only stops this renewal.
+                return False
+            # R6-FIX (M2) — one conditional update for the renewal, the
+            # takeover, the cancel, the reclaim and the commit: owner,
+            # epoch and expiry are checked the same way everywhere.
+            granted, reason, _state = self._lease_authority(
+                task_id,
+                attempt_id,
+                epoch,
+                utcnow(),
+                action="renew",
+                require_live_lease=False,
+            )
+            if not granted:
+                self._mark_lease_lost(task_id, epoch, reason)
+                return False
+            self.ledger.append(
+                "heartbeat",
+                task_id,
+                lease_expires_at=iso(utcnow() + timedelta(seconds=self.config.lease_s)),
+                lease_s=self.config.lease_s,
+                reason="renew",
+                attempt_id=attempt_id,
+                epoch=epoch,
+            )
+            return True
 
     def _run_with_retries(
         self,
@@ -1849,16 +2723,42 @@ class Dispatcher:
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
         token_map: dict[str, str] | None = None,
-    ) -> tuple[RunResult, int]:
+        epoch: int | None = None,
+    ) -> tuple[RunResult, int, bool]:
         """Run the execution body, retrying with exponential backoff.
 
         A retry never writes a second ``dispatch`` event: the task stays
         idempotent and the dependency graph counts it once.  Every retry
         writes a ``retry`` event and refreshes the lease.
+
+        R4-FIX: while the worker runs, the lease is renewed (a heartbeat
+        every third of the lease), so a task that outlives the lease does
+        not get reclaimed under the running worker.  The third element of
+        the result tells whether the plane was lost while the worker ran.
         """
         policy = self.retry_policy(agent_name)
         attempts = 0
         result: RunResult | None = None
+        lease_lost = False
+        #: R5-FIX — the runner reads this flag while it waits and stops
+        #: the worker as soon as the plane was lost.
+        lease_state: dict[str, bool] = {"lost": False}
+
+        def tick() -> None:
+            """Renew the lease — called while the worker is alive."""
+            nonlocal lease_lost
+            try:
+                alive = self._renew_lease(task_id, attempt_id, epoch)
+            except Exception as exc:  # pragma: no cover - defensive
+                # R6-FIX (M2) — a broken heartbeat is a lost lease, never
+                # a healthy attempt: fail closed.
+                self._mark_lease_lost(task_id, epoch, f"tick_failed:{exc}")
+                alive = False
+            if not alive:
+                lease_lost = True
+                lease_state["lost"] = True
+
+        tick_interval = self._heartbeat_interval_s()
         while True:
             attempts += 1
             result = self._run_once(
@@ -1870,7 +2770,18 @@ class Dispatcher:
                 attempt_id=attempt_id,
                 attempt_dir=attempt_dir,
                 token_map=token_map,
+                tick=tick,
+                tick_interval_s=tick_interval,
+                lease_state=lease_state,
             )
+            if lease_lost or lease_state.get("lost"):
+                # R5-FIX: the plane was lost while the worker ran (a newer
+                # attempt took over, the task was cancelled, the lease was
+                # taken over).  A **second** execution body must not start:
+                # it would work on a task that no longer belongs to this
+                # attempt — and it would write into a target that the new
+                # generation owns.
+                break
             if policy is None or attempts >= policy.max_attempts:
                 break
             if result.exit_code not in policy.retry_on_exit_codes:
@@ -1882,6 +2793,7 @@ class Dispatcher:
                 attempt=attempts,
                 mode="backoff",
                 attempt_id=attempt_id,
+                epoch=epoch,
                 max_attempts=policy.max_attempts,
                 delay_s=delay,
                 exit_code=result.exit_code,
@@ -1896,11 +2808,23 @@ class Dispatcher:
                 lease_s=self.config.lease_s,
                 reason="retry",
                 attempt=attempts,
+                attempt_id=attempt_id,
+                epoch=epoch,
             )
             if delay > 0:
                 time.sleep(delay)
+            # R6-FIX (M2) — the backoff was a hole: while the attempt
+            # slept, its lease could run out and another generation could
+            # take over.  The old code went on with the next retry
+            # without looking at the state again.  The lease is now
+            # checked **after** the backoff — and the loss is
+            # irreversible, so the retry never runs.
+            if not self._renew_lease(task_id, attempt_id, epoch):
+                lease_lost = True
+                lease_state["lost"] = True
+                break
         assert result is not None  # the loop always runs at least once
-        return result, attempts
+        return result, attempts, lease_lost
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -2059,13 +2983,49 @@ class Dispatcher:
                     "lease_remaining_s": remaining,
                 }
             )
-            if not dry_run:
+            if dry_run:
+                continue
+            # R5-FIX: the reclaim is a state change of the task — it runs
+            # under the **same lock** as the renewal, the takeover and the
+            # commit endpoint.  The state is re-read inside the lock, so a
+            # task that was renewed a moment ago is never marked stale.
+            with self._lease_lock(tid, wait_s=0.2) as locked:
+                if not locked:
+                    marked.pop()
+                    skipped.append(
+                        {"task_id": tid, "status": status, "reason": "task_lock_busy"}
+                    )
+                    continue
+                current = self.ledger.state_of(tid) or {}
+                current_status = current.get("status")
+                if current_status not in ("running", "dispatched"):
+                    marked.pop()
+                    skipped.append(
+                        {
+                            "task_id": tid,
+                            "status": current_status,
+                            "reason": "state_moved",
+                        }
+                    )
+                    continue
+                current_remaining = lease_remaining_s(current, moment)
+                if current_remaining is not None and current_remaining > 0:
+                    marked.pop()
+                    active.append(
+                        {
+                            "task_id": tid,
+                            "status": current_status,
+                            "lease_expires_at": current.get("lease_expires_at"),
+                            "lease_remaining_s": current_remaining,
+                        }
+                    )
+                    continue
                 self.ledger.append(
                     "stale",
                     tid,
                     reason="lease_expired",
                     lease_expires_at=expiry,
-                    previous_status=status,
+                    previous_status=current_status,
                     evaluated_at=iso(moment),
                 )
         return {
@@ -2154,6 +3114,10 @@ class Dispatcher:
             return False, None
         if state.get("status") == "cancelled":
             return True, "cancelled_during_run"
+        if state.get("status") == "stale":
+            # the task was reclaimed (the lease expired) while this worker
+            # was still running — its receipt must not close the task
+            return True, "lease_expired_reclaimed"
         current = state.get("epoch")
         try:
             current_int = int(current) if current is not None else None

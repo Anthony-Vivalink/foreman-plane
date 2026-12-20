@@ -31,12 +31,14 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
+from .isolation import paths_overlap
 from .release_pin import (
     Release,
     ReleaseError,
     ReleaseSource,
+    dependencies_from_mapping,
     hash_tree,
     package_drift,
     resolve_release,
@@ -79,6 +81,14 @@ class GuardSettings:
     release_sources: list[ReleaseSource] = field(default_factory=list)
     release_package: ReleaseSource | None = None
     release_rewrite_paths: bool = True
+    #: Dependency groups (the configuration files / shared helper modules).
+    release_dependencies: list[ReleaseSource] = field(default_factory=list)
+    #: The labels a usable release has to provide.
+    release_required_labels: list[str] = field(default_factory=list)
+    #: Whether the real probes (import / model / reject / finalize) run.
+    #: The production configuration turns them on — a release that does
+    #: not work is not a usable release.
+    release_probes: bool = False
     #: Task numbers.
     idmap_path: str | None = None
     validated_idmap_path: str | None = None
@@ -138,6 +148,13 @@ class GuardSettings:
                 kind = "dir" if Path(package).is_dir() else "file"
                 out.release_package = ReleaseSource(label="run_package", path=package, kind=kind)
             out.release_rewrite_paths = bool(release.get("rewrite_paths", True))
+            out.release_dependencies = dependencies_from_mapping(
+                release.get("dependencies")
+            )
+            required = release.get("required_labels")
+            if isinstance(required, (list, tuple, set)):
+                out.release_required_labels = [str(item) for item in required]
+            out.release_probes = bool(release.get("probes", False))
         task_ids = settings.get("task_ids")
         if isinstance(task_ids, Mapping):
             out.idmap_path = str(task_ids.get("idmap") or "").strip() or None
@@ -205,23 +222,45 @@ class ReleaseGuard:
         """
         if not self.enabled:
             raise GuardError("release_not_configured")
+        required = list(
+            dict.fromkeys(
+                list(self.settings.release_required_labels)
+                + [source.label for source in self.settings.release_dependencies]
+            )
+        )
+        root = Path(str(self.settings.release_root))
+        published = (
+            {path.name for path in root.iterdir() if path.is_dir()}
+            if root.is_dir()
+            else set()
+        )
         try:
             release = resolve_release(
                 str(self.settings.release_root),
                 list(self.settings.release_sources),
                 package=self.settings.release_package,
+                dependencies=list(self.settings.release_dependencies),
                 rewrite_paths=self.settings.release_rewrite_paths,
+                required_labels=required,
+                probes=self.settings.release_probes,
             )
         except ReleaseError as exc:
+            message = str(exc)
+            if message.startswith("release_invalidated"):
+                raise GuardError(message) from exc
             raise GuardError(f"release_build_failed:{exc}") from exc
-        problems = verify_release(release)
+        problems = verify_release(release, required_labels=required)
         if problems:
             raise GuardError("release_invalid:" + ",".join(problems))
         if self.settings.release_package is not None:
             drift = package_drift(release, self.settings.release_package.path)
             if drift:
                 raise GuardError(f"release_drift:{drift}")
-        return ReleaseOutcome(release=release, token_map=release.token_map())
+        return ReleaseOutcome(
+            release=release,
+            token_map=release.token_map(),
+            reused=release.release_id in published,
+        )
 
     def check_drift(self, outcome: ReleaseOutcome) -> str | None:
         """Whether the live run package changed since the release.
@@ -337,15 +376,32 @@ class TaskIdGuard:
 class ResourceGuard:
     """Makes the production writes mutually exclusive per resource.
 
-    A *resource* is the artefact the card writes (the acceptance path).
-    Two instances that dispatch the same card compete for the same lock;
-    the loser is refused instead of writing the same file.
+    A *resource* is the artefact the card writes (the acceptance path and
+    every path of the write set of the card).  Two instances that
+    dispatch the same card compete for the same lock; the loser is
+    refused instead of writing the same file.
+
+    R6-FIX (M5) — three properties of the lock:
+
+    * **per dispatch** — the locks a dispatch takes are tracked *per
+      dispatch*, so a refused dispatch releases **its own** locks only.
+      The old code kept one table per instance and released the whole
+      table in a ``finally``: a refusal (or the end of a second
+      dispatch) unlocked the resources of the first one, and a third
+      dispatch (C) could take a resource while its holder (A) was still
+      running;
+    * **ownership checked** — a lock is only removed when it still
+      belongs to the owner that took it;
+    * **directory overlap** — a card that writes ``/srv/app`` and a card
+      that writes ``/srv/app/report.json`` compete for the same lock:
+      the parent directory and the child path are mutually exclusive.
     """
 
     def __init__(self, settings: GuardSettings, *, stale_after_s: int = 3600) -> None:
         self.settings = settings
         self.stale_after_s = stale_after_s
-        self._held: list[Path] = []
+        # resource key -> lock path (the locks this instance holds)
+        self._held: dict[str, Path] = {}
 
     @property
     def enabled(self) -> bool:
@@ -376,7 +432,44 @@ class ResourceGuard:
             return True
         return age > self.stale_after_s
 
-    def acquire(self, resource: str) -> Path | None:
+    def _overlapping_lock(
+        self,
+        resource: str,
+        own: Path | None = None,
+        owner: str | None = None,
+    ) -> str | None:
+        """The resource of a held lock that overlaps ``resource``.
+
+        The lock files carry the resource they guard, so a directory and
+        a path inside it can be recognised as the same production
+        resource (R6-FIX · M5).
+        """
+        lock_dir = Path(str(self.settings.lock_dir))
+        if not lock_dir.is_dir():
+            return None
+        try:
+            candidates = sorted(lock_dir.glob("resource-*.lock"))
+        except OSError:  # pragma: no cover - defensive
+            return None
+        for candidate in candidates:
+            if own is not None and candidate == own:
+                continue
+            try:
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            other = str(payload.get("resource") or "")
+            if not other:
+                continue
+            if owner is not None and str(payload.get("owner") or "") == str(owner):
+                # our own lock — the same dispatch may write a directory
+                # and a file inside it
+                continue
+            if paths_overlap(other, resource):
+                return other
+        return None
+
+    def acquire(self, resource: str, *, owner: str | None = None) -> Path | None:
         """Acquire the lock of one resource.
 
         Returns:
@@ -384,14 +477,29 @@ class ResourceGuard:
             (guards disabled).
 
         Raises:
-            GuardError: Another instance holds the lock.
+            GuardError: Another instance holds the lock (or a lock of a
+                resource that overlaps it — a parent directory or a path
+                inside it).
         """
         if not self.enabled or not resource:
             return None
         path = self._lock_path(resource)
+        # R6-FIX (M5) — a directory and a path inside it are the same
+        # production resource: the lock of the parent directory blocks the
+        # file inside it and the other way round.  The old code compared
+        # only the exact key, so two cards could write the same bytes of
+        # the production tree at the same time.
+        overlapping = self._overlapping_lock(resource, own=path, owner=owner)
+        if overlapping is not None:
+            raise GuardError(f"resource_busy:{resource}") from None
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
-            {"resource": str(resource), "pid": os.getpid(), "at": time.time()},
+            {
+                "resource": str(resource),
+                "pid": os.getpid(),
+                "owner": str(owner or ""),
+                "at": time.time(),
+            },
             ensure_ascii=False,
         )
         for _attempt in range(2):
@@ -408,18 +516,85 @@ class ResourceGuard:
             else:
                 with os.fdopen(handle, "w", encoding="utf-8") as stream:
                     stream.write(payload)
-                self._held.append(path)
+                self._held[str(resource)] = path
                 return path
         raise GuardError(f"resource_busy:{resource}")
 
+    def acquire_many(
+        self, resources: Iterable[str], *, owner: str | None = None
+    ) -> list[Path]:
+        """Acquire the locks of **every** resource of one dispatch.
+
+        The locks are taken one after the other; when one of them is
+        busy, the locks this call already took are given back — and
+        **only** those: the locks of another dispatch that runs in the
+        same process stay untouched (R6-FIX · M5).
+
+        Raises:
+            GuardError: One of the resources is busy.
+        """
+        taken: list[Path] = []
+        for resource in resources:
+            if not resource:
+                continue
+            overlap = self._overlapping_lock(resource)
+            if overlap is not None:
+                self.release_paths(taken, owner=owner)
+                raise GuardError(f"resource_busy:{resource}") from None
+            try:
+                path = self.acquire(resource, owner=owner)
+            except GuardError:
+                self.release_paths(taken, owner=owner)
+                raise
+            if path is not None:
+                taken.append(path)
+        return taken
+
+    def release_paths(
+        self, paths: Iterable[Path], *, owner: str | None = None
+    ) -> list[Path]:
+        """Give the given locks back — and only those.
+
+        A lock whose payload belongs to another owner is **not**
+        removed: the release checks the ownership of the lock file
+        before it unlinks it (R6-FIX · M5).
+        """
+        released: list[Path] = []
+        for path in paths:
+            key = self._key_of(path)
+            try:
+                payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = {}
+            if owner is not None and str(payload.get("owner") or "") != str(owner):
+                # not our lock — leave it alone
+                continue
+            try:
+                Path(path).unlink()
+            except OSError:
+                continue
+            if key is not None:
+                self._held.pop(key, None)
+            released.append(Path(path))
+        return released
+
+    @staticmethod
+    def _key_of(path: Path) -> str | None:
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        key = payload.get("resource")
+        return str(key) if key else None
+
     def release(self) -> None:
         """Release every lock this instance holds."""
-        while self._held:
-            path = self._held.pop()
+        for path in list(self._held.values()):
             try:
-                path.unlink()
+                Path(path).unlink()
             except OSError:
                 pass
+        self._held.clear()
 
     def __enter__(self) -> "ResourceGuard":
         """Enter the context (the locks are released on exit)."""
