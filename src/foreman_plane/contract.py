@@ -53,6 +53,7 @@ __all__ = [
     "split_acceptance",
     "TASK_ID_RE",
     "PATH_TOKEN_RE",
+    "is_writable_path",
     "SNAPSHOT_PATH_RE",
     "MODEL_TOKEN_RE",
     "SCOPES",
@@ -68,6 +69,27 @@ PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-./~]{1,200}(?:#[A-Za-z0-9_\-./~]{1,20
 
 #: Acceptance path: same character class, without the ``id#path`` prefix form.
 ACCEPT_PATH_RE = re.compile(r"^[A-Za-z0-9_\-./~]{1,200}$")
+
+#: A token of a 【可写路径】 section must look like a **path**, not like a
+#: word of the prose that follows the section: a path either contains a
+#: separator or carries an extension (``out.md``, ``/srv/data/x.json``).
+#: Without this rule the prose of a card (``write the report``) would be
+#: parsed as a list of production resources.
+_WRITABLE_PATH_RE = re.compile(
+    r"^(?=.*[A-Za-z0-9])(?:[A-Za-z0-9_\-./~]{1,200})$"
+)
+_WRITABLE_HAS_SEPARATOR = re.compile(r"[/~]")
+_WRITABLE_HAS_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
+def is_writable_path(token: str) -> bool:
+    """True when a token of a 【可写路径】 section really is a path."""
+    text = str(token or "").strip()
+    if not text or not _WRITABLE_PATH_RE.match(text):
+        return False
+    return bool(
+        _WRITABLE_HAS_SEPARATOR.search(text) or _WRITABLE_HAS_EXTENSION.search(text)
+    )
 
 #: Step 2a — a snapshot path must be absolute (``/...``), with no
 #: whitespace and no comma/CJK comma.  Anything else is *invalid*, not
@@ -91,7 +113,7 @@ SNAPSHOT_NAMES = ("快照", "snapshot")
 #: Marker names accepted in the bracketed form.  ``acceptance`` and ``model``
 #: (step 3) exist *only* in this form, so English prose such as
 #: "acceptance criteria: ..." or "model: ..." can never be read as a marker.
-_BRACKETED_NAME = r"(?P<name>id|depends_on|needs_api|验收|acceptance|scope|permission|快照|snapshot|model)"
+_BRACKETED_NAME = r"(?P<name>id|depends_on|needs_api|验收|acceptance|scope|permission|快照|snapshot|model|可写路径|writable_paths)"
 
 #: Marker names accepted in the colon form.
 _COLON_NAME = r"(?P<name>id|depends_on|needs_api|验收|scope|permission|快照|snapshot)"
@@ -141,6 +163,10 @@ class TaskCard:
     model: str | None = None
     model_declared: bool = False
     model_unparsed: bool = False
+    # --- R5-FIX: [可写路径] — the resources the task may write ---
+    writable_paths: list[str] = field(default_factory=list)
+    writable_paths_declared: bool = False
+    writable_paths_unparsed: bool = False
 
 
 def _valid_ymd(digits: str) -> bool:
@@ -395,6 +421,40 @@ def parse_task_card(text: str) -> TaskCard:
             ]
             card.model = _model_value(values)
             card.model_unparsed = card.model is None
+
+        # --- R5-FIX: [可写路径] — the resources the task may write ---
+        writable_indices = [
+            index
+            for name in ("可写路径", "writable_paths")
+            for index in by_name.get(name, [])
+        ]
+        if writable_indices:
+            card.writable_paths_declared = True
+            paths: list[str] = []
+            for index in writable_indices:
+                start = markers[index][1]
+                end = len(raw)
+                for next_index in range(index + 1, len(markers)):
+                    if markers[next_index][2] in ("可写路径", "writable_paths"):
+                        # another declaration of the same kind: the section
+                        # continues, it is not the end of the list
+                        continue
+                    end = markers[next_index][0]
+                    break
+                for line in raw[start:end].split("\n"):
+                    chunk = line.strip()
+                    if not chunk:
+                        if paths:
+                            break
+                        continue
+                    tokens = [t for t in re.split(r"[\s,，]+", chunk) if t]
+                    if not tokens or not all(is_writable_path(t) for t in tokens):
+                        break
+                    for token in tokens:
+                        if token not in paths:
+                            paths.append(token)
+            card.writable_paths = paths
+            card.writable_paths_unparsed = not paths
     except Exception:  # pragma: no cover - defensive, parsing must not raise
         card.task_id = None
         card.depends_on = []
@@ -420,4 +480,8 @@ def parse_task_card(text: str) -> TaskCard:
         card.model = None
         card.model_declared = "model" in lowered
         card.model_unparsed = card.model_declared
+        # the same holds for the writable path declaration
+        card.writable_paths = []
+        card.writable_paths_declared = "可写路径" in raw or "writable_paths" in lowered
+        card.writable_paths_unparsed = card.writable_paths_declared
     return card

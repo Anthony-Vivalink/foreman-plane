@@ -146,6 +146,18 @@ class GuardEndToEndTests(unittest.TestCase):
     def _runner(self) -> Dispatcher:
         return Dispatcher(self.config)
 
+    def _writes(self) -> int:
+        """How often the execution body wrote its artefact.
+
+        R5-FIX: the body writes into the **isolation area** of the
+        attempt, so the counter file sits next to the staged artefact
+        and not next to the production file.
+        """
+        counters = sorted((self.tmp / "attempts").glob("**/*.counter"))
+        if not counters:
+            return 0
+        return counters[0].read_text(encoding="utf-8").count("write")
+
     # ------------------------------------------------------------------
     def test_the_same_task_id_has_exactly_one_writer(self) -> None:
         """Two instances dispatch the same card at the same time."""
@@ -169,8 +181,15 @@ class GuardEndToEndTests(unittest.TestCase):
         blocked = [r for r in results if r.get("blocked")]
         self.assertEqual(len(dispatched), 1, [r.get("reason") for r in results])
         self.assertEqual(len(blocked), 1, [r.get("reason") for r in results])
-        self.assertIn("attempt_already_claimed", str(blocked[0].get("reason")))
-        self.assertEqual(self.counter.read_text(encoding="utf-8").count("write"), 1)
+        # R7-FIX: dispatch registration is serialised by the task lock, so
+        # the loser may be refused by the claim (same attempt) or by the
+        # resource guard (same acceptance resource) — both mean one writer.
+        self.assertTrue(
+            "attempt_already_claimed" in str(blocked[0].get("reason"))
+            or "resource_busy" in str(blocked[0].get("reason")),
+            blocked[0].get("reason"),
+        )
+        self.assertEqual(self._writes(), 1)
 
     # ------------------------------------------------------------------
     def test_two_task_ids_do_not_write_the_same_file_at_once(self) -> None:
@@ -192,7 +211,7 @@ class GuardEndToEndTests(unittest.TestCase):
         self.assertTrue(first.get("ok"), first.get("reason"))
         self.assertTrue(second.get("blocked"), second)
         self.assertIn("resource_busy", str(second.get("reason")))
-        self.assertEqual(self.counter.read_text(encoding="utf-8").count("write"), 1)
+        self.assertEqual(self._writes(), 1)
 
     # ------------------------------------------------------------------
     def test_a_foreign_agent_cannot_take_a_reserved_number(self) -> None:

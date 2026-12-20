@@ -368,16 +368,29 @@ class AcceptanceEvidenceTests(AttemptTestCase):
         self.assertNotEqual(receipt["acceptance_path"], str(stale))
         self.assertIn("COMPLETE", Path(receipt["acceptance_path"]).read_text(encoding="utf-8"))
 
-    def test_without_an_attempt_artefact_the_base_directory_is_the_fallback(self) -> None:
+    def test_the_artefact_is_read_from_the_isolation_area_of_the_attempt(self) -> None:
+        """R5-FIX: the acceptance never reads the base directory.
+
+        Before R5-FIX a body that wrote into the base directory was
+        enough to satisfy the acceptance — the artefact of the attempt
+        and the file of the working directory were the same file.  Now
+        the body works in the isolation area of the attempt, so the
+        acceptance reads **its** artefact and the base directory is not
+        consulted at all.
+        """
         dispatcher = self.dispatcher()
-        # the body writes into the base directory only (0.2.x behaviour)
         receipt = dispatcher.dispatch(
             self.card(acceptance="out.md::contains=COMPLETE"),
             agent="base",
             workdir=str(self.home),
         )
         self.assertTrue(receipt["acceptance_ok"], receipt)
-        self.assertEqual(receipt["acceptance_path"], str(self.home / "out.md"))
+        self.assertNotEqual(receipt["acceptance_path"], str(self.home / "out.md"))
+        self.assertIn(receipt["attempt_id"], receipt["acceptance_path"])
+        self.assertTrue(Path(receipt["acceptance_path"]).is_file())
+        # the artefact was published to the final target
+        self.assertTrue((self.home / "out.md").is_file())
+        self.assertIn("COMPLETE", (self.home / "out.md").read_text(encoding="utf-8"))
 
     def test_a_cancelled_task_ignores_a_late_receipt(self) -> None:
         dispatcher = self.dispatcher()

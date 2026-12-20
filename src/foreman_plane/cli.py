@@ -17,7 +17,16 @@ from typing import Any
 from .acceptance import verify
 from .config import describe, load_config, resolve_default_agent
 from .errors import UnknownTaskError
-from .ledger import parse_timestamp
+from .ledger import Ledger, parse_timestamp
+from .release_pin import (
+    clear_invalidation,
+    invalidate_release,
+    invalidation_reason,
+    load_release,
+    quarantine_release,
+    release_holders,
+    verify_release,
+)
 from .runner import Dispatcher
 
 __all__ = ["main", "build_parser"]
@@ -139,6 +148,42 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--acceptance", required=True, help="acceptance string")
     verify_cmd.add_argument("--base-dir", default=None, help="base directory for relative paths")
     _add_json(verify_cmd)
+
+    release_cmd = sub.add_parser(
+        "release",
+        help="release lifecycle: list, verify, invalidate, quarantine, clear",
+    )
+    release_sub = release_cmd.add_subparsers(dest="release_command")
+
+    release_list = release_sub.add_parser("list", help="list the published releases")
+    _add_json(release_list)
+
+    release_verify = release_sub.add_parser(
+        "verify", help="verify one release against the expected required set"
+    )
+    release_verify.add_argument("--release-id", required=True)
+    _add_json(release_verify)
+
+    release_invalidate = release_sub.add_parser(
+        "invalidate", help="forbid new references to a release (keeps the files)"
+    )
+    release_invalidate.add_argument("--release-id", required=True)
+    release_invalidate.add_argument("--reason", default="")
+    _add_json(release_invalidate)
+
+    release_quarantine = release_sub.add_parser(
+        "quarantine",
+        help="invalidate a release and move it away (refused while in flight)",
+    )
+    release_quarantine.add_argument("--release-id", required=True)
+    release_quarantine.add_argument("--reason", default="")
+    _add_json(release_quarantine)
+
+    release_clear = release_sub.add_parser(
+        "clear", help="remove the invalidation marker of a release"
+    )
+    release_clear.add_argument("--release-id", required=True)
+    _add_json(release_clear)
 
     sub.add_parser("mcp", help="run the MCP stdio server")
     sub.add_parser("config", help="print the effective configuration")
@@ -429,6 +474,105 @@ def _cmd_config(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _release_root(config: Any) -> Path | None:
+    """The configured release root (``None`` when the pinning is off)."""
+    guards = getattr(config, "guards", None)
+    root = getattr(guards, "release_root", None)
+    return Path(str(root)) if root else None
+
+
+def _release_required_labels(config: Any) -> list[str]:
+    """The labels a usable release has to provide."""
+    guards = getattr(config, "guards", None)
+    labels = [str(item) for item in (getattr(guards, "release_required_labels", None) or [])]
+    for source in getattr(guards, "release_dependencies", None) or []:
+        labels.append(source.label)
+    return labels
+
+
+def _published_release_ids(root: Path) -> list[str]:
+    """The ids of the published releases (the quarantine is not published)."""
+    if not root.is_dir():
+        return []
+    return sorted(
+        path.name
+        for path in root.iterdir()
+        if path.is_dir() and path.name.startswith("rel-")
+    )
+
+
+def _cmd_release(args: argparse.Namespace, config: Any) -> int:
+    """The release lifecycle commands (R4-FIX)."""
+    root = _release_root(config)
+    if root is None:
+        print("release_not_configured", file=sys.stderr)
+        return EXIT_ERROR
+    action = getattr(args, "release_command", None)
+    if not action:
+        print("release command missing (list|verify|invalidate|quarantine|clear)")
+        return EXIT_ERROR
+    required = _release_required_labels(config)
+    if action == "list":
+        events = Ledger(config.ledger_path).events()
+        payload = []
+        for release_id in _published_release_ids(root):
+            reason = invalidation_reason(root, release_id)
+            problems: list[str] = []
+            try:
+                problems = verify_release(
+                    load_release(root, release_id), required_labels=required
+                )
+            except Exception as exc:  # noqa: BLE001 — reported, never fatal
+                problems = [f"unreadable:{exc}"]
+            payload.append(
+                {
+                    "release_id": release_id,
+                    "invalidated": reason,
+                    "problems": problems,
+                    "in_flight": release_holders(events, release_id),
+                }
+            )
+        _emit(payload, args.json, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    release_id = str(args.release_id)
+    if action == "verify":
+        try:
+            release = load_release(root, release_id)
+        except Exception as exc:  # noqa: BLE001 — reported, never fatal
+            print(f"release_unreadable:{exc}", file=sys.stderr)
+            return EXIT_ERROR
+        problems = verify_release(release, required_labels=required)
+        payload = {"release_id": release_id, "problems": problems, "ok": not problems}
+        _emit(payload, args.json, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK if not problems else EXIT_ERROR
+    if action == "invalidate":
+        marker = invalidate_release(root, release_id, args.reason)
+        payload = {"release_id": release_id, "marker": marker, "invalidated": True}
+        _emit(payload, args.json, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if action == "quarantine":
+        events = Ledger(config.ledger_path).events()
+        holders = release_holders(events, release_id)
+        report = quarantine_release(
+            root, release_id, reason=args.reason, in_flight=bool(holders)
+        )
+        report["in_flight"] = holders
+        _emit(report, args.json, json.dumps(report, ensure_ascii=False, indent=2))
+        if report.get("kept"):
+            print(
+                "release_in_flight:" + release_id + ":" + ",".join(holders),
+                file=sys.stderr,
+            )
+            return EXIT_BLOCKED
+        return EXIT_OK
+    if action == "clear":
+        cleared = clear_invalidation(root, release_id)
+        payload = {"release_id": release_id, "cleared": cleared}
+        _emit(payload, args.json, json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK if cleared else EXIT_ERROR
+    return EXIT_ERROR
+
+
 def _cmd_mcp() -> int:
     from .mcp_server import main as mcp_main
 
@@ -450,7 +594,11 @@ def main(argv: list[str] | None = None) -> int:
     if command == "mcp":
         return _cmd_mcp()
 
-    dispatcher = Dispatcher(load_config())
+    config = load_config()
+    if command == "release":
+        return _cmd_release(args, config)
+
+    dispatcher = Dispatcher(config)
     if command == "dispatch":
         return _cmd_dispatch(args, dispatcher)
     if command == "status":

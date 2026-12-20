@@ -69,10 +69,18 @@ class FinalNumberConflict(TaskIdRegistryError):
 def _cron_field(field_text: str, lo: int, hi: int) -> list[int]:
     """Expand one cron field into the list of its values.
 
+    Every value is range checked: ``61`` is not a minute and ``29`` is not
+    an hour.  R4-FIX (2026-12-21): the range check was missing, so a
+    broken schedule (``61 29 * * *``) passed the validation and the
+    slot it owned was silently unusable.
+
     Args:
         field_text: The field (``*``, ``*/30``, ``1-5``, ``1,2``, ``7``).
         lo: Lowest value of the field (0 for minutes, 0 for hours).
         hi: Highest value of the field (59 for minutes, 23 for hours).
+
+    Raises:
+        ValueError: The field is malformed or a value is out of range.
     """
     out: list[int] = []
     for part in str(field_text).split(","):
@@ -87,7 +95,7 @@ def _cron_field(field_text: str, lo: int, hi: int) -> list[int]:
                 step = int(part[2:])
             except ValueError:
                 raise ValueError(f"bad cron field: {field_text}") from None
-            if step <= 0:
+            if step <= 0 or step > hi - lo + 1:
                 raise ValueError(f"bad cron field: {field_text}")
             out.extend(range(lo, hi + 1, step))
             continue
@@ -97,12 +105,17 @@ def _cron_field(field_text: str, lo: int, hi: int) -> list[int]:
                 start, end = int(bounds[0]), int(bounds[1])
             except ValueError:
                 raise ValueError(f"bad cron field: {field_text}") from None
+            if start > end or start < lo or end > hi:
+                raise ValueError(f"bad cron field: {field_text}")
             out.extend(range(start, end + 1))
             continue
         try:
-            out.append(int(part))
+            value = int(part)
         except ValueError:
             raise ValueError(f"bad cron field: {field_text}") from None
+        if value < lo or value > hi:
+            raise ValueError(f"bad cron field: {field_text}")
+        out.append(value)
     return out
 
 
@@ -127,6 +140,40 @@ def cron_slots(schedule: str) -> list[tuple[int, int]]:
             slots.append((hour, minute))
     slots.sort()
     return slots
+
+
+#: The ranges of the five crontab fields: minute, hour, day of month,
+#: month, day of week (``0`` and ``7`` are both Sunday).
+CRON_FIELD_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+
+
+def validate_cron(schedule: str) -> list[tuple[int, int]]:
+    """Check a five field crontab expression and return its daily slots.
+
+    Every field is range checked — ``61`` is not a minute, ``29`` is not
+    an hour, ``32`` is not a day of the month — and only the crontab
+    notations ``*``, ``*/step``, ``a-b`` and ``a,b`` are accepted.
+
+    R4-FIX (2026-12-21): the old check only looked at the minute and the
+    hour of a **slot** task, so a fixed task with a broken schedule
+    (``61 29 * * *``) passed the validation of the idmap.
+
+    Args:
+        schedule: The crontab expression.
+
+    Returns:
+        The ``(hour, minute)`` slots of one day.
+
+    Raises:
+        ValueError: The expression is not a usable crontab expression.
+    """
+    parts = str(schedule or "").split()
+    if len(parts) != 5:
+        raise ValueError(f"bad cron schedule: {schedule!r}")
+    for field_text, (lo, hi) in zip(parts, CRON_FIELD_RANGES):
+        if not _cron_field(field_text, lo, hi):
+            raise ValueError(f"bad cron schedule: {schedule!r}")
+    return cron_slots(schedule)
 
 
 def slot_index(schedule: str, hour: int, minute: int) -> int | None:
@@ -212,17 +259,37 @@ class TaskIdRegistry:
         return None
 
     def owner_task(self, task_id: str) -> TaskSpec | None:
-        """The idmap task a number belongs to (``None`` = free number)."""
+        """The idmap task a number belongs to (``None`` = free number).
+
+        R4-FIX (2026-12-21): the slot branch read ``spec.base_seq`` — a
+        field :class:`TaskSpec` does not have — so every call raised
+        ``AttributeError: 'TaskSpec' object has no attribute 'base_seq'``.
+        """
         parsed = self.parse_task_id(task_id)
         if parsed is None:
             return None
         _date, seq = parsed
         for spec in self.tasks.values():
-            if spec.slot and spec.base_seq <= seq <= spec.base_seq + spec.slots_per_day - 1:
+            if spec.slot and spec.seq <= seq <= spec.seq + spec.slots_per_day - 1:
                 return spec
             if not spec.slot and spec.seq == seq:
                 return spec
         return None
+
+    def reserved_seqs(self) -> set[int]:
+        """Every number the idmap reserves (slot ranges + fixed numbers).
+
+        R4-FIX (2026-12-21): the number ranges are derived from the
+        *validated* registry, so a caller can never hand out a number
+        that belongs to a cron slot.
+        """
+        out: set[int] = set()
+        for owner in self.slot_owners.values():
+            out.update(range(owner.base_seq, owner.last_seq + 1))
+        for spec in self.tasks.values():
+            if not spec.slot:
+                out.add(spec.seq)
+        return out
 
     def reserved_ranges(self) -> list[dict[str, Any]]:
         """The reserved ranges of the slot owners."""
@@ -278,8 +345,59 @@ def _canonical(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def validate_idmap(data: Any) -> tuple[dict[str, TaskSpec], dict[str, SlotOwner]]:
+def _task_field(spec: Any, field: str) -> Any:
+    """One comparable field of a task spec (normalised)."""
+    if field == "slot":
+        return bool(spec.get("slot")) if isinstance(spec, dict) else None
+    value = spec.get(field) if isinstance(spec, dict) else None
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _compare_with_baseline(data: dict, baseline: Any) -> None:
+    """Check the live idmap against the last known good one.
+
+    A task that disappears, or a task whose number / owner / schedule
+    changes, invalidates the live idmap: the reserved number space would
+    silently differ from what the dispatcher believes.  Such a change has
+    to be re-baselined explicitly (operator decision), it is never
+    accepted on the fly.
+
+    Args:
+        data: The live idmap.
+        baseline: The idmap of the last validated copy (``None`` ⇒ no check).
+
+    Raises:
+        ValueError: The live idmap drifted away from the baseline.
+    """
+    if not isinstance(baseline, dict):
+        return
+    base_tasks = baseline.get("tasks")
+    if not isinstance(base_tasks, dict) or not base_tasks:
+        return
+    live_tasks = data.get("tasks")
+    if not isinstance(live_tasks, dict):
+        raise ValueError("idmap_without_tasks")
+    for name, base_spec in base_tasks.items():
+        if name not in live_tasks:
+            raise ValueError(f"task_dropped:{name}")
+        live_spec = live_tasks[name]
+        if not isinstance(live_spec, dict):
+            raise ValueError(f"task_not_an_object:{name}")
+        for field in ("seq", "agent", "schedule", "slot"):
+            if _task_field(base_spec, field) != _task_field(live_spec, field):
+                raise ValueError(f"task_changed:{name}:{field}")
+
+
+def validate_idmap(
+    data: Any, *, baseline: Any = None
+) -> tuple[dict[str, TaskSpec], dict[str, SlotOwner]]:
     """Validate an idmap and return its tasks and slot owners.
+
+    Args:
+        data: The idmap structure.
+        baseline: The last known good idmap (``None`` ⇒ no drift check).
 
     Raises:
         ValueError: The structure is not usable (with the reason).
@@ -306,11 +424,14 @@ def validate_idmap(data: Any) -> tuple[dict[str, TaskSpec], dict[str, SlotOwner]
             raise ValueError(f"bad_agent:{name}")
         slot = bool(spec.get("slot"))
         slots: tuple[tuple[int, int], ...] = ()
+        # Every task runs on a crontab schedule — a broken one is refused,
+        # also for a fixed task that owns a single number (R4-FIX).
+        try:
+            cron = tuple(validate_cron(schedule))
+        except ValueError as exc:
+            raise ValueError(f"bad_schedule:{name}:{exc}") from None
         if slot:
-            try:
-                slots = tuple(cron_slots(schedule))
-            except ValueError as exc:
-                raise ValueError(f"bad_schedule:{name}:{exc}") from None
+            slots = cron
             if not slots:
                 raise ValueError(f"empty_slots:{name}")
             if agent in slot_owners:
@@ -339,6 +460,14 @@ def validate_idmap(data: Any) -> tuple[dict[str, TaskSpec], dict[str, SlotOwner]
         for seq, name in fixed_seqs.items():
             if owner.base_seq <= seq <= owner.last_seq:
                 raise ValueError(f"seq_inside_reserved_range:{name}:{owner.agent}")
+    # Two slot ranges of different agents may not overlap either — the
+    # numbers of both would be handed out twice.
+    ordered = sorted(slot_owners.values(), key=lambda o: o.base_seq)
+    for left, right in zip(ordered, ordered[1:]):
+        if right.base_seq <= left.last_seq:
+            raise ValueError(f"slot_range_overlap:{left.name}:{right.name}")
+    # The live idmap may not drift away from the last known good one.
+    _compare_with_baseline(data, baseline)
     return tasks, slot_owners
 
 
@@ -392,16 +521,48 @@ def _load_validated_copy(validated_path: Path) -> dict | None:
     return idmap
 
 
+def rebaseline_validated_copy(
+    idmap_path: str | os.PathLike[str],
+    validated_path: str | os.PathLike[str],
+) -> dict:
+    """Accept the live idmap as the new baseline (operator decision).
+
+    A change of the idmap (a new task, a new number) is only accepted
+    when the operator re-baselines it explicitly; until then the
+    dispatcher keeps using the last known good copy.
+
+    Args:
+        idmap_path: The live idmap.
+        validated_path: The validated copy to refresh.
+
+    Returns:
+        The accepted idmap.
+
+    Raises:
+        ValueError: The live idmap is not usable on its own.
+    """
+    data = _read_json(Path(idmap_path))
+    if data is None:
+        raise ValueError(f"idmap_unreadable:{idmap_path}")
+    validate_idmap(data)  # standalone check — no baseline comparison
+    write_validated_copy(Path(validated_path), data)
+    return data
+
+
 def load_registry(
     idmap_path: str | os.PathLike[str],
     validated_path: str | os.PathLike[str] | None = None,
 ) -> TaskIdRegistry:
     """Load and validate the idmap.
 
-    The live idmap wins; when it is corrupt the **validated copy** is used
-    (and the live one is *not* silently accepted).  When neither is usable
-    the registry raises :class:`TaskIdRegistryError` — the caller must stop
-    dispatching (停发), never fall back to the old behaviour.
+    The live idmap wins — but only when it is valid **and** it did not
+    drift away from the last known good copy (a dropped task or a changed
+    number invalidates it: the reserved number space would silently
+    differ from what the dispatcher believes).  When the live idmap is
+    unusable the **validated copy** is used (and the live one is *not*
+    silently accepted).  When neither is usable the registry raises
+    :class:`TaskIdRegistryError` — the caller must stop dispatching
+    (停发), never fall back to the old behaviour.
 
     Args:
         idmap_path: The live idmap.
@@ -415,12 +576,13 @@ def load_registry(
     """
     live = Path(idmap_path)
     problems: list[str] = []
+    baseline = _load_validated_copy(Path(validated_path)) if validated_path else None
     data = _read_json(live)
     if data is None:
         problems.append("idmap_unreadable")
     else:
         try:
-            tasks, owners = validate_idmap(data)
+            tasks, owners = validate_idmap(data, baseline=baseline)
         except ValueError as exc:
             problems.append(f"idmap_invalid:{exc}")
         else:
@@ -470,6 +632,7 @@ class FinalNumberRecord:
     slot: int | None
     attempt_id: str | None
     registered_at: str
+    request_key: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe representation."""
@@ -481,6 +644,7 @@ class FinalNumberRecord:
             "slot": self.slot,
             "attempt_id": self.attempt_id,
             "registered_at": self.registered_at,
+            "request_key": self.request_key,
         }
 
 
@@ -527,9 +691,36 @@ class FinalNumberRegistry:
                 slot=payload.get("slot"),
                 attempt_id=payload.get("attempt_id"),
                 registered_at=str(payload.get("registered_at") or ""),
+                request_key=payload.get("request_key"),
             )
         except (KeyError, TypeError, ValueError):
             return None
+
+    def _request_key_path(self, path: Path) -> Path:
+        """Sidecar that carries the request key of a legacy record."""
+        return path.with_suffix(".req")
+
+    def _read_request_key(self, path: Path) -> str | None:
+        """The request key of a record (sidecar for legacy records)."""
+        try:
+            text = self._request_key_path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return text or None
+
+    def _write_request_key(self, path: Path, request_key: str) -> None:
+        """Remember the request key of a legacy record (best effort)."""
+        side = self._request_key_path(path)
+        if side.exists():
+            return
+        try:
+            side.parent.mkdir(parents=True, exist_ok=True)
+            tmp = side.with_name(side.name + ".tmp")
+            tmp.write_text(request_key + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o444)
+            os.replace(tmp, side)
+        except OSError:
+            pass
 
     def claim(
         self,
@@ -538,15 +729,32 @@ class FinalNumberRegistry:
         *,
         slot: int | None = None,
         attempt_id: str | None = None,
+        request_key: str | None = None,
     ) -> FinalNumberRecord:
         """Register the final number of a task — exactly once.
 
-        Re-registering the very same task (same agent, same slot) returns
-        the existing record; a different owner raises
-        :class:`FinalNumberConflict`.
+        Re-registering the **very same logical request** (same task id,
+        same agent, same ``request_key``) returns the existing record — the
+        winner of the number is never overwritten.  A *different* request
+        that lands on an already registered number is refused with
+        :class:`FinalNumberConflict`; the old rule (same agent + same
+        slot, or either of them ``None`` ⇒ reuse) let a second card take
+        over a number that was already handed out.
+
+        Args:
+            task_id: The task id (``T-YYYYMMDD-NNNN``).
+            agent: The agent that owns the number.
+            slot: The cron slot of the number (when it has one).
+            attempt_id: The attempt that claims the number.
+            request_key: Idempotency key of the request — normally the
+                digest of the task card.  ``None`` keeps the legacy
+                behaviour (same agent ⇒ reuse); a keyed claim of a number
+                that another request already bound is refused
+                (``final_number_request_mismatch``).
 
         Raises:
-            FinalNumberConflict: The number belongs to somebody else.
+            FinalNumberConflict: The number belongs to somebody else or to
+                a different request.
             TaskIdRegistryError: The task id is not parsable.
         """
         parsed = TaskIdRegistry.parse_task_id(task_id)
@@ -567,6 +775,7 @@ class FinalNumberRegistry:
             slot=slot,
             attempt_id=attempt_id,
             registered_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            request_key=request_key,
         )
         payload = json.dumps(record.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         handle = tempfile.NamedTemporaryFile(
@@ -580,13 +789,32 @@ class FinalNumberRegistry:
                 os.link(handle.name, path)
             except FileExistsError:
                 existing = self.read(task_id)
-                if existing is not None and existing.agent == agent and (
-                    existing.slot == slot or slot is None or existing.slot is None
-                ):
+                if existing is None:
+                    raise FinalNumberConflict(
+                        f"final_number_taken:{task_id}:unreadable"
+                    ) from None
+                if existing.agent != agent:
+                    raise FinalNumberConflict(
+                        f"final_number_taken:{task_id}:{existing.agent}"
+                    ) from None
+                existing_key = existing.request_key or self._read_request_key(path)
+                if request_key is None:
+                    # A keyless caller (the plane dispatching a card whose
+                    # digest it cannot reproduce) re-uses the record of the
+                    # same agent: the request key only discriminates when
+                    # **both** sides know their key.  Without this the plane
+                    # would refuse every card whose number the plugin had
+                    # already claimed.
                     return existing
-                raise FinalNumberConflict(
-                    f"final_number_taken:{task_id}:{existing.agent if existing else 'unknown'}"
-                ) from None
+                if existing_key is not None and existing_key != request_key:
+                    raise FinalNumberConflict(
+                        f"final_number_request_mismatch:{task_id}"
+                    ) from None
+                if existing.request_key is None and existing_key is None:
+                    # legacy record without any key: bind it to this
+                    # request now (the record itself stays untouched).
+                    self._write_request_key(path, request_key)
+                return existing
         finally:
             try:
                 os.unlink(handle.name)
@@ -622,6 +850,7 @@ __all__ = [
     "FinalNumberRegistry",
     "check_owner",
     "cron_slots",
+    "rebaseline_validated_copy",
     "load_registry",
     "slot_index",
     "validate_idmap",

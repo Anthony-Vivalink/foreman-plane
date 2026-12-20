@@ -62,15 +62,31 @@ STUB_SPEC = {
 # helpers
 # ----------------------------------------------------------------------
 class StubRunner:
-    """Fake execution body — no network, no real agent."""
+    """Fake execution body — no network, no real agent.
 
-    def __init__(self, exit_code: int = 0) -> None:
+    R5-FIX: the body works in the **isolation area** of the attempt, so
+    the artefact it produces is written into ``workdir`` (the attempt
+    directory) and not into the working directory of the dispatcher.
+    """
+
+    def __init__(
+        self,
+        exit_code: int = 0,
+        artefact: dict | None = None,
+        artefact_name: str = "out.json",
+    ) -> None:
         self.agent = "stub"
         self.exit_code = exit_code
+        self.artefact = artefact
+        self.artefact_name = artefact_name
         self.calls: list[str] = []
 
     def run(self, task, workdir=None, timeout_s=None, agent=None, task_id=None):
         self.calls.append(task)
+        if self.artefact is not None and workdir:
+            path = Path(workdir) / self.artefact_name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.artefact, ensure_ascii=False), encoding="utf-8")
         return RunResult(exit_code=self.exit_code, stdout="ok", stderr="", duration_s=0.01)
 
 
@@ -80,6 +96,8 @@ class Step3TestCase(unittest.TestCase):
         self.home = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
         self.write_agents(STUB_SPEC)
+        self.artefact: dict | None = None
+        self.artefact_name = "out.json"
 
     def write_agents(self, spec: dict) -> None:
         (self.home / "agents.json").write_text(
@@ -90,7 +108,11 @@ class Step3TestCase(unittest.TestCase):
         return load_config({"FOREMAN_HOME": str(self.home)})
 
     def dispatcher(self, runner=None) -> Dispatcher:
-        return Dispatcher(self.config(), runner=runner or StubRunner())
+        if runner is None:
+            runner = StubRunner(
+                artefact=self.artefact, artefact_name=self.artefact_name
+            )
+        return Dispatcher(self.config(), runner=runner)
 
     def model_card(self, model: str = "hy4std", acceptance: str = "out.json::contains=结论") -> str:
         return (
@@ -103,6 +125,10 @@ class Step3TestCase(unittest.TestCase):
     def write_artifact(self, payload: dict, name: str = "out.json") -> Path:
         path = self.home / name
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        # R5-FIX: the body produces the artefact inside the isolation
+        # area of the attempt — the stub writes it there.
+        self.artefact = payload
+        self.artefact_name = name
         return path
 
     def dispatch_event(self, dispatcher: Dispatcher) -> dict:
@@ -419,8 +445,16 @@ class Step3IdempotencyTests(Step3TestCase):
         self.assertEqual(receipt["reason"], "duplicate_task")
         self.assertTrue(receipt["blocked"])
         self.assertFalse(receipt["dispatched"])
-        self.assertEqual(len(dispatcher.ledger.events()), before)
+        # R4-FIX: the refusal is recorded as a rejection of this request —
+        # it never writes a dispatch/attempt event and it never folds the
+        # winner (the finished task stays done).
+        self.assertEqual(len(dispatcher.ledger.events()), before + 1)
         self.assertNotIn("dispatch", self.kinds(dispatcher))
+        self.assertNotIn("attempt", self.kinds(dispatcher))
+        self.assertIn("rejected", self.kinds(dispatcher))
+        state = dispatcher.ledger.state_of(TASK)
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["rejections"], 1)
 
     def test_force_allocates_a_new_attempt_after_done(self) -> None:
         dispatcher = self.dispatcher()

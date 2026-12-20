@@ -58,18 +58,35 @@ LEGACY_CARD = f"【id】{TASK}\n请实现并产出报告。\n"
 # helpers
 # ----------------------------------------------------------------------
 class StubRunner:
-    """Fake execution body — no network, no real agent."""
+    """Fake execution body — no network, no real agent.
 
-    def __init__(self, exit_code: int = 0, raises: bool = False) -> None:
+    R5-FIX: the body works in the **isolation area** of the attempt, so
+    an artefact it produces is written into ``workdir`` (the attempt
+    directory) and not into the working directory of the dispatcher.
+    """
+
+    def __init__(
+        self,
+        exit_code: int = 0,
+        raises: bool = False,
+        artefact: str | None = None,
+        artefact_name: str = "out.md",
+    ) -> None:
         self.agent = "stub"
         self.exit_code = exit_code
         self.raises = raises
+        self.artefact = artefact
+        self.artefact_name = artefact_name
         self.calls: list[str] = []
 
     def run(self, task, workdir=None, timeout_s=None, agent=None, task_id=None):
         self.calls.append(task)
         if self.raises:
             raise RuntimeError("execution body exploded")
+        if self.artefact is not None and workdir:
+            path = Path(workdir) / self.artefact_name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.artefact, encoding="utf-8")
         return RunResult(exit_code=self.exit_code, stdout="ok", stderr="", duration_s=0.01)
 
 
@@ -473,8 +490,8 @@ class Step2bFailAlertTests(Step2bTestCase):
         self.assertEqual(self.queue_lines(), [])
 
     def test_pass_with_an_accepted_artefact_never_alerts(self) -> None:
-        (self.home / "out.md").write_text("结论 ok\n", encoding="utf-8")
-        dispatcher = self.dispatcher(StubRunner(exit_code=0))
+        # R5-FIX: the body writes the artefact into the isolation area
+        dispatcher = self.dispatcher(StubRunner(exit_code=0, artefact="结论 ok\n"))
         card = f"【id】{TASK}\n【验收】out.md::contains=结论\n干活。\n"
         receipt = self.fail_dispatch(dispatcher, card, workdir=str(self.home))
         self.assertTrue(receipt["ok"], receipt)
@@ -490,8 +507,7 @@ class Step2bFailAlertTests(Step2bTestCase):
         self.assertEqual(self.kinds(dispatcher).count("done"), 2)
 
     def test_different_acceptance_reason_is_a_new_alert(self) -> None:
-        (self.home / "out.md").write_text("x", encoding="utf-8")
-        dispatcher = self.dispatcher(StubRunner(exit_code=0))
+        dispatcher = self.dispatcher(StubRunner(exit_code=0, artefact="x\n"))
         first = self.fail_dispatch(
             dispatcher, f"【id】{TASK}\n【验收】missing.md\n干活。\n"
         )

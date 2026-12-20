@@ -13,12 +13,31 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 
+#: The execution body follows the card (R5-FIX): it writes the artefact
+#: the acceptance line names — the card it receives points at the staged
+#: copy in the isolation area of the attempt.
 FAKE_AGENT = """import os
+import pathlib
+import sys
 
-path = os.environ.get("FAKE_ARTIFACT")
-if path:
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("done\\n")
+card = sys.argv[1] if len(sys.argv) > 1 else ""
+target = ""
+for line in card.splitlines():
+    stripped = line.strip()
+    for marker in ("\\u3010\\u9a8c\\u6536\\u3011", "[acceptance]"):
+        if stripped.startswith(marker):
+            target = stripped[len(marker):].strip().split("::")[0].strip()
+            break
+    if target:
+        break
+if target:
+    artefact = pathlib.Path(target)
+    artefact.parent.mkdir(parents=True, exist_ok=True)
+    artefact.write_text("done\\n", encoding="utf-8")
+else:
+    path = os.environ.get("FAKE_ARTIFACT")
+    if path:
+        pathlib.Path(path).write_text("done\\n", encoding="utf-8")
 print("fake agent ran")
 """
 
@@ -139,7 +158,12 @@ class CliTests(unittest.TestCase):
 
     def test_acceptance_failure_exits_with_3(self) -> None:
         card = self.home / "card.md"
-        card.write_text("【id】T-20261109-20\n【验收】missing.md\n干活。\n", encoding="utf-8")
+        # the body follows the card and writes the artefact — the
+        # criterion (999999 bytes) is the one that cannot be satisfied
+        card.write_text(
+            "【id】T-20261109-20\n【验收】missing.md::min_bytes=999999\n干活。\n",
+            encoding="utf-8",
+        )
         done = self._run(
             "dispatch",
             "--file",

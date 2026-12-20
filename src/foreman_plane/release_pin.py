@@ -56,7 +56,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 #: Schema marker of the manifest written next to every release.
 RELEASE_SCHEMA = "foreman-plane/release-manifest-v1"
@@ -90,6 +90,20 @@ RELEASE_EXCLUDES: tuple[str, ...] = (
     "*.log",
 )
 
+#: Directory (inside the release root) holding the invalidation markers.
+#:
+#: R4-FIX (2026-12-21): a published release is read-only (0555) and an
+#: attempt that is still running keeps the path it was started with — so
+#: the marker that forbids *new* references has to live **outside** the
+#: release directory.
+RELEASE_MARKER_DIRNAME = "_markers"
+
+#: Directory (inside the release root) holding the quarantined releases.
+RELEASE_QUARANTINE_DIRNAME = "_invalid"
+
+#: Suffix of an invalidation marker file.
+RELEASE_MARKER_SUFFIX = ".invalid.json"
+
 
 class ReleaseError(RuntimeError):
     """Raised when a release cannot be built or does not verify."""
@@ -103,18 +117,37 @@ class ReleaseSource:
         label: Name of the entry inside the release (``files/<label>``).
         path: Absolute path of the live file or directory.
         executable: Keep the executable bit on the copies.
-        kind: ``"file"`` or ``"dir"``.
+        kind: ``"file"``, ``"dir"`` or ``"group"``.
+        files: The files of a *group* (a subset of a live directory).
+        live_dir: The live directory of a *group*.
+        rewrite_dir: Rewrite the live directory literal inside the copies
+            (a group that is imported by path).
     """
 
     label: str
     path: str
     executable: bool = False
     kind: str = "file"
+    files: tuple[str, ...] = ()
+    live_dir: str = ""
+    rewrite_dir: bool = False
 
     @property
     def is_dir(self) -> bool:
         """Whether the source is a directory tree."""
         return self.kind == "dir"
+
+    @property
+    def is_group(self) -> bool:
+        """Whether the source is a group of files inside a live directory.
+
+        R4-FIX (2026-12-21): a *group* pins only a few files of a live
+        directory (the configuration files of the router, the shared
+        helper module) and publishes them as ``files/<label>/<name>`` — so
+        the pinned code can be pointed at the pinned copy instead of the
+        live file.
+        """
+        return self.kind == "group"
 
 
 @dataclass
@@ -242,6 +275,37 @@ def hash_tree(root: str | os.PathLike[str]) -> str:
     return digest.hexdigest()
 
 
+def _group_digest(source: ReleaseSource) -> str:
+    """Digest of a dependency group (the listed files of a shared directory).
+
+    A group pins a few files of a live directory; the digest covers exactly
+    those files, so a change of one of them is detected — and a change of
+    an unrelated file of the same directory is not.
+    """
+    base = Path(source.path)
+    parts: list[str] = []
+    for name in sorted(source.files):
+        path = base / name
+        if not path.is_file():
+            raise ReleaseError(f"missing_source:{source.label}:{path}")
+        parts.append(f"{name}\0{sha256_file(path)}\n")
+    return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
+
+
+def _source_digest(source: ReleaseSource) -> str:
+    """The digest of one source (file, tree or dependency group)."""
+    if source.is_group:
+        return _group_digest(source)
+    base = Path(source.path)
+    if source.is_dir:
+        if not base.is_dir():
+            raise ReleaseError(f"missing_source:{source.label}:{source.path}")
+        return hash_tree(base)
+    if not base.is_file():
+        raise ReleaseError(f"missing_source:{source.label}:{source.path}")
+    return sha256_file(base)
+
+
 def _safe_label(label: str) -> str:
     """Turn a label into a safe file name (no path traversal)."""
     cleaned = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(label))
@@ -333,11 +397,26 @@ def _plan_all(
     plan: list[tuple[int, ReleaseSource, str, Path]] = []
     for index, source in enumerate(sources):
         base = Path(source.path)
-        name = base.name or _safe_label(source.label)
+        if source.is_group:
+            # A group keeps the *label* as the directory name and the
+            # original file names inside it.
+            name = _safe_label(source.label)
+        else:
+            name = base.name or _safe_label(source.label)
         if name in used:
             name = f"{_safe_label(source.label)}__{name}"
         used.add(name)
-        if source.is_dir:
+        if source.is_group:
+            if not base.is_dir():
+                raise ReleaseError(f"missing_source:{source.label}:{source.path}")
+            for item in source.files:
+                live = base / item
+                if not live.is_file():
+                    raise ReleaseError(f"missing_source:{source.label}:{live}")
+                plan.append(
+                    (index, source, f"{RELEASE_FILES_DIRNAME}/{name}/{item}", live)
+                )
+        elif source.is_dir:
             for rel, path in tree_entries(base):
                 plan.append(
                     (index, source, f"{RELEASE_FILES_DIRNAME}/{name}/{rel}", path)
@@ -352,7 +431,7 @@ def _dir_name(
 ) -> str:
     """The directory name a source got inside ``files/``."""
     for _index, source, relpath, _live in plan:
-        if _index != index or not source.is_dir:
+        if _index != index or not (source.is_dir or source.is_group):
             continue
         parts = Path(relpath).parts
         if len(parts) >= 2:
@@ -387,30 +466,256 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+# ----------------------------------------------------------------------
+# release lifecycle (R4-FIX · 2026-12-21)
+# ----------------------------------------------------------------------
+def marker_path(release_root: str | os.PathLike[str], release_id: str) -> Path:
+    """The path of the invalidation marker of a release."""
+    return (
+        Path(release_root)
+        / RELEASE_MARKER_DIRNAME
+        / f"{release_id}{RELEASE_MARKER_SUFFIX}"
+    )
+
+
+def invalidate_release(
+    release_root: str | os.PathLike[str],
+    release_id: str,
+    reason: str = "",
+    *,
+    now: str | None = None,
+) -> str:
+    """Forbid **new** references to a release — without touching it.
+
+    R4-FIX (2026-12-21): the incident of T-20261221-9649 came from two
+    different operations being mixed up:
+
+    * *quarantining* a bad release (moving the directory away), and
+    * *forbidding new references* to it.
+
+    The move took the ``files/run_task_sh`` of the running order with it,
+    so the finalize of 9649 died with ``foreman_verdict: command not
+    found``.  The two operations are separate now: the marker lives
+    **outside** the release directory (a published release is read-only
+    and an in-flight attempt keeps its path), and only
+    :func:`quarantine_release` moves a directory.
+
+    Args:
+        release_root: Directory holding the published releases.
+        release_id: The release to invalidate.
+        reason: Why the release is invalidated (recorded in the marker).
+        now: The timestamp of the marker (default: now).
+
+    Returns:
+        The path of the marker.
+    """
+    path = marker_path(release_root, release_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ReleaseError(f"marker_not_writable:{path}:{exc}") from exc
+    stamp = now or time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    payload = {
+        "release_id": str(release_id),
+        "reason": str(reason or "invalidated"),
+        "marked_at": str(stamp),
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def invalidation_reason(
+    release_root: str | os.PathLike[str], release_id: str
+) -> str | None:
+    """Why a release was invalidated (``None`` when it may be used)."""
+    path = marker_path(release_root, release_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "marker_unreadable"
+    if not isinstance(data, dict):
+        return "marker_invalid"
+    return str(data.get("reason") or "invalidated")
+
+
+def clear_invalidation(
+    release_root: str | os.PathLike[str], release_id: str
+) -> bool:
+    """Remove the invalidation marker of a release (an operator decision)."""
+    path = marker_path(release_root, release_id)
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def release_holders(events: Iterable[Any], release_id: str) -> list[str]:
+    """The attempts that still reference a release.
+
+    Args:
+        events: The raw ledger events (dicts).
+        release_id: The release id.
+
+    Returns:
+        The attempt ids that pinned the release and are not finished.
+    """
+    pinned: set[str] = set()
+    closed: set[str] = set()
+    for event in events or []:
+        if not isinstance(event, Mapping):
+            continue
+        kind = str(event.get("event") or event.get("kind") or "")
+        attempt_id = str(event.get("attempt_id") or "")
+        exec_release = event.get("exec_release")
+        if isinstance(exec_release, Mapping) and attempt_id:
+            if str(exec_release.get("release_id") or "") == str(release_id):
+                pinned.add(attempt_id)
+        if kind in ("done", "cancelled") and attempt_id:
+            closed.add(attempt_id)
+    return sorted(aid for aid in pinned if aid not in closed)
+
+
+def quarantine_release(
+    release_root: str | os.PathLike[str],
+    release_id: str,
+    *,
+    reason: str = "",
+    in_flight: bool = False,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Invalidate a release and — only when it is unused — move it away.
+
+    Args:
+        release_root: Directory holding the published releases.
+        release_id: The release to quarantine.
+        reason: Why the release is quarantined.
+        in_flight: Whether an attempt is still running on the release.  An
+            in-flight release is **not** moved: the running order would
+            lose its pinned files (incident T-20261221-9649).
+        now: The timestamp of the marker (default: now).
+
+    Returns:
+        A report (``{"release_id", "moved", "kept", "path", "reason"}``).
+    """
+    root = Path(release_root)
+    marker = invalidate_release(root, release_id, reason, now=now)
+    target = root / str(release_id)
+    report: dict[str, Any] = {
+        "release_id": str(release_id),
+        "marker": marker,
+        "moved": False,
+        "kept": False,
+        "path": str(target),
+        "reason": str(reason or ""),
+    }
+    if in_flight:
+        report["kept"] = True
+        report["reason"] = "in_flight"
+        return report
+    if not target.is_dir():
+        report["reason"] = "not_published"
+        return report
+    quarantine = root / RELEASE_QUARANTINE_DIRNAME
+    try:
+        quarantine.mkdir(parents=True, exist_ok=True)
+        destination = quarantine / str(release_id)
+        if destination.exists():
+            destination = quarantine / (
+                f"{release_id}-{time.strftime('%Y%m%d-%H%M%S')}"
+            )
+        os.rename(target, destination)
+    except OSError as exc:
+        report["reason"] = f"move_failed:{exc}"
+        return report
+    report["moved"] = True
+    report["path"] = str(destination)
+    return report
+
+
+def expected_labels(
+    sources: Sequence[ReleaseSource],
+    package: ReleaseSource | None = None,
+    dependencies: Sequence[ReleaseSource] = (),
+) -> list[str]:
+    """The labels a release has to provide — the *expected required set*.
+
+    R4-FIX (2026-12-21): the verification used to walk the manifest
+    only, so a release that was missing a file (or a whole dependency)
+    still verified as long as the manifest described itself.  The caller
+    now states what it needs and the release has to provide it.
+    """
+    labels: list[str] = []
+    for source in list(sources) + list(dependencies) + ([package] if package else []):
+        if source.label and source.label not in labels:
+            labels.append(source.label)
+    return sorted(labels)
+
+
+def _run_probes(release: Release, *, timeout: float = 180.0) -> list[str]:
+    """Run the real probes against a published release.
+
+    The probes live in :mod:`foreman_plane.release_probes` (imported lazily
+    to keep the module import free of side effects).  The result is cached
+    beside the release (in the marker directory, never inside the read
+    only release itself) — the probes run once per release, not once per
+    dispatch.
+    """
+    from .release_probes import run_release_probes
+
+    cache_path = marker_path(release.root.parent, release.release_id).with_name(
+        f"{release.release_id}.probes.json"
+    )
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        failures = [str(item) for item in (cached.get("failures") or [])]
+        if not failures:
+            return []
+    except (OSError, ValueError):
+        failures = []
+    failures = run_release_probes(release, timeout=timeout)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "release_id": release.release_id,
+                    "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "failures": failures,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return failures
+
+
 def _build_once(
     release_root: Path,
     sources: Sequence[ReleaseSource],
     package: ReleaseSource | None,
     rewrite_paths: bool,
+    dependencies: Sequence[ReleaseSource] = (),
 ) -> Release:
     """Build one release (single attempt)."""
     if not sources:
         raise ReleaseError("no_sources")
 
-    all_sources = list(sources) + ([package] if package is not None else [])
+    all_sources = (
+        list(sources) + list(dependencies) + ([package] if package is not None else [])
+    )
     plan: list[tuple[int, ReleaseSource, str, Path]] = _plan_all(all_sources)
     before: dict[int, str] = {}
     digests_by_label: dict[str, str] = {}
     for index, source in enumerate(all_sources):
-        base = Path(source.path)
-        if source.is_dir:
-            if not base.is_dir():
-                raise ReleaseError(f"missing_source:{source.label}:{source.path}")
-            before[index] = hash_tree(base)
-        else:
-            if not base.is_file():
-                raise ReleaseError(f"missing_source:{source.label}:{source.path}")
-            before[index] = sha256_file(base)
+        before[index] = _source_digest(source)
         digests_by_label[source.label] = before[index]
 
     entry_digests: dict[str, str] = {}
@@ -419,9 +724,19 @@ def _build_once(
     release_id = _release_id(entry_digests)
     target = release_root / release_id
 
+    # R4-FIX (2026-12-21): an invalidated release is never rebuilt under
+    # the same id — the id is content addressed, so a rebuild would
+    # resurrect exactly the version that was quarantined.
+    reason = invalidation_reason(release_root, release_id)
+    if reason:
+        raise ReleaseError(f"release_invalidated:{release_id}:{reason}")
+
     # An existing release with the same id is reused — but only after it
-    # verified.  A corrupt one is rebuilt (it is read-only, so it has to be
-    # unlocked first).
+    # verified.  A corrupt one is **not** removed any more: it may still
+    # be used by an attempt that runs right now (incident T-20261221-9649
+    # — the rebuild took the pinned files of the running order away).
+    # The operator quarantines the broken release explicitly, and the
+    # quarantine refuses to move a release that is still in flight.
     if target.exists():
         try:
             existing = load_release(release_root, release_id)
@@ -429,7 +744,7 @@ def _build_once(
                 return existing
         except (ReleaseError, OSError, ValueError):
             pass
-        _remove_tree(target)
+        raise ReleaseError(f"release_corrupt:{release_id}")
 
     staging = release_root / f".staging-{os.getpid()}-{time.time_ns()}"
     staging.mkdir(parents=True, exist_ok=False)
@@ -462,17 +777,25 @@ def _build_once(
 
         # The live tree must not have changed while it was copied.
         for index, source in enumerate(all_sources):
-            base = Path(source.path)
-            now = hash_tree(base) if source.is_dir else sha256_file(base)
-            if now != before[index]:
+            if _source_digest(source) != before[index]:
                 raise ReleaseError(f"source_changed_during_copy:{source.label}")
 
         dir_map: dict[str, str] = {}
         for index, source in enumerate(all_sources):
+            if source.is_group:
+                # A group that is imported by path (e.g. the shared
+                # verdict terms) is pointed at the pinned copy.
+                if not source.rewrite_dir:
+                    continue
+                live_dir = source.live_dir or source.path
+                dir_map[str(Path(live_dir))] = str(
+                    target / RELEASE_FILES_DIRNAME / _dir_name(plan, index)
+                )
+                continue
             if not source.is_dir:
                 continue
             dir_map[str(Path(source.path))] = str(
-                staging / RELEASE_FILES_DIRNAME / _dir_name(plan, index)
+                target / RELEASE_FILES_DIRNAME / _dir_name(plan, index)
             )
 
         if rewrite_paths:
@@ -500,6 +823,10 @@ def _build_once(
                 "sha256": digests_by_label.get(package.label, ""),
             }
 
+        expected_relpaths: dict[str, list[str]] = {}
+        for entry in entries:
+            expected_relpaths.setdefault(entry.label, []).append(entry.relpath)
+        dependency_labels = {source.label for source in dependencies}
         manifest = {
             "schema": RELEASE_SCHEMA,
             "release_id": release_id,
@@ -508,12 +835,26 @@ def _build_once(
             "files": [entry.to_dict() for entry in entries],
             "package": package_info,
             "source_digests": digests_by_label,
+            # R4-FIX (2026-12-21): the *expected* set (the build plan) is
+            # recorded apart from the file list — a release that lost
+            # entries can no longer verify itself.
+            "expected": {
+                "labels": sorted(expected_relpaths),
+                "relpaths": expected_relpaths,
+            },
+            "dependencies": [
+                {
+                    "label": entry.label,
+                    "relpath": entry.relpath,
+                    "source": entry.source,
+                }
+                for entry in entries
+                if entry.label in dependency_labels
+            ],
         }
-        # the dir_map has to point at the *published* location, not the staging one
-        manifest["dir_map"] = {
-            key: str(target / Path(value).relative_to(staging))
-            for key, value in dir_map.items()
-        }
+        # the dir_map points at the *published* location (the staging
+        # directory is renamed to the target at the end of the build)
+        manifest["dir_map"] = dict(dir_map)
         manifest_path = staging / RELEASE_MANIFEST_NAME
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -553,8 +894,12 @@ def build_release(
     sources: Sequence[ReleaseSource],
     *,
     package: ReleaseSource | None = None,
+    dependencies: Sequence[ReleaseSource] = (),
     rewrite_paths: bool = True,
     retries: int = RELEASE_BUILD_RETRIES,
+    probes: bool = False,
+    probe_timeout: float = 180.0,
+    required_labels: Sequence[str] | None = None,
 ) -> Release:
     """Build (or reuse) a release and return it.
 
@@ -562,15 +907,26 @@ def build_release(
         release_root: Directory holding the published releases.
         sources: Files / trees that have to be pinned.
         package: The run package (pinned like a source, reported apart).
+        dependencies: Dependency groups (the configuration files, the
+            shared helper module) that are pinned as well.
         rewrite_paths: Rewrite absolute source paths inside the copies so
             the pinned wrapper calls the pinned helpers.
         retries: How often a copy race is retried.
+        probes: Run the real probes (import / model routing / reject /
+            finalize) against the published release.  The **guard** turns
+            them on for the production releases (a release that does not
+            work is not a usable release); the library default is off, so
+            a unit test may publish a synthetic release.
+        probe_timeout: Seconds per probe.
+        required_labels: The labels the caller needs — a release that does
+            not provide them is refused.
 
     Returns:
         The published :class:`Release`.
 
     Raises:
-        ReleaseError: The release could not be built or does not verify.
+        ReleaseError: The release could not be built, does not verify or
+            does not pass the probes.
     """
     root = Path(release_root)
     try:
@@ -581,16 +937,44 @@ def build_release(
     last: Exception | None = None
     for attempt in range(1, max(1, retries) + 1):
         try:
-            return _build_once(root, list(sources), package, rewrite_paths)
+            release = _build_once(
+                root, list(sources), package, rewrite_paths, list(dependencies)
+            )
         except ReleaseError as exc:
             # A race with the operator (the live files changed while they
             # were copied) or a missing source is **not** a transient error:
             # retrying would publish a *different* version than the one the
             # caller snapshotted.  The caller decides what to do next.
-            if str(exc).startswith(("source_changed_during_copy", "missing_source")):
+            if str(exc).startswith(
+                (
+                    "source_changed_during_copy",
+                    "missing_source",
+                    "release_corrupt",
+                    "release_invalidated",
+                )
+            ):
                 raise
             last = exc
             time.sleep(0.05 * attempt)
+            continue
+        problems = verify_release(release, required_labels=required_labels)
+        if problems:
+            raise ReleaseError("release_invalid:" + ",".join(problems))
+        if probes:
+            # R4-FIX (2026-12-21): a release has to *work* — the import,
+            # the model routing, the reject path and the finalize are
+            # probed against the published copies.  A release that fails a
+            # probe is not a usable release: it is marked, so it is never
+            # referenced again.
+            probe_problems = _run_probes(release, timeout=probe_timeout)
+            if probe_problems:
+                invalidate_release(
+                    root,
+                    release.release_id,
+                    "probe_failed:" + ",".join(probe_problems),
+                )
+                raise ReleaseError("release_probe_failed:" + ",".join(probe_problems))
+        return release
     raise ReleaseError(f"release_build_failed:{last}")
 
 
@@ -629,8 +1013,29 @@ def load_release(release_root: str | os.PathLike[str], release_id: str) -> Relea
     )
 
 
-def verify_release(release: Release) -> list[str]:
-    """Check a release against its own manifest.
+def verify_release(
+    release: Release,
+    *,
+    required_labels: Sequence[str] | None = None,
+) -> list[str]:
+    """Check a release against its manifest **and** against the expected set.
+
+    R4-FIX (2026-12-21): the check used to walk the manifest only — a
+    manifest that is consistent with itself was accepted, so a release
+    that lost a file (or a whole dependency) still verified.  A release
+    now has to match the *expected* set:
+
+    * every file of the manifest has to exist inside the release and
+      inside the release directory (no path escape);
+    * every file that is physically present has to be listed;
+    * every label of the build plan (``expected``) has to be present;
+    * every label the caller demands (``required_labels``) has to be
+      present;
+    * an invalidated release is never usable.
+
+    Args:
+        release: The published release.
+        required_labels: The labels the caller needs.
 
     Returns:
         A list of problems; empty means the release may be executed.
@@ -648,10 +1053,17 @@ def verify_release(release: Release) -> list[str]:
         return problems
     if dir_mode & 0o022:
         problems.append(f"release_dir_writable:{oct(dir_mode)}")
+    listed: dict[str, set[str]] = {}
+    all_listed: set[str] = set()
     for item in manifest.get("files") or []:
         relpath = str(item.get("relpath") or "")
         path = release.root / relpath
         label = str(item.get("label") or relpath)
+        listed.setdefault(label, set()).add(relpath)
+        all_listed.add(relpath)
+        if not relpath or relpath.startswith("/") or ".." in Path(relpath).parts:
+            problems.append(f"path_escape:{relpath}")
+            continue
         if not path.is_file():
             problems.append(f"file_missing:{label}")
             continue
@@ -669,6 +1081,43 @@ def verify_release(release: Release) -> list[str]:
             continue
         if digest != str(item.get("sha256")):
             problems.append(f"digest_mismatch:{label}")
+
+    # ── the expected set (the plan of the build) ─────────────────────────
+    expected = manifest.get("expected") or {}
+    expected_relpaths = {
+        str(label): [str(rel) for rel in (relpaths or [])]
+        for label, relpaths in (expected.get("relpaths") or {}).items()
+    }
+    for label in [str(item) for item in expected.get("labels") or []]:
+        if label not in listed:
+            problems.append(f"missing_expected:{label}")
+    for label, relpaths in expected_relpaths.items():
+        for relpath in relpaths:
+            if relpath not in listed.get(label, set()):
+                problems.append(f"missing_expected_file:{label}:{relpath}")
+
+    # ── the set the caller demands ───────────────────────────────────────
+    for label in required_labels or []:
+        if str(label) not in listed:
+            problems.append(f"missing_required:{label}")
+
+    # ── nothing may hide inside the release ──────────────────────────────
+    files_dir = release.root / RELEASE_FILES_DIRNAME
+    if files_dir.is_dir():
+        for path in sorted(files_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            relpath = str(path.relative_to(release.root))
+            if "__pycache__" in Path(relpath).parts:
+                # byte code of an older build is not part of the release
+                continue
+            if relpath not in all_listed:
+                problems.append(f"unlisted_file:{relpath}")
+
+    # ── an invalidated release is never usable ───────────────────────────
+    reason = invalidation_reason(release.root.parent, release.release_id)
+    if reason:
+        problems.append(f"release_invalidated:{reason}")
     return problems
 
 
@@ -694,20 +1143,31 @@ def resolve_release(
     sources: Sequence[ReleaseSource],
     *,
     package: ReleaseSource | None = None,
+    dependencies: Sequence[ReleaseSource] = (),
     rewrite_paths: bool = True,
+    required_labels: Sequence[str] | None = None,
+    probes: bool = False,
+    probe_timeout: float = 180.0,
 ) -> Release:
     """Load the release matching the sources, building it when needed.
 
     The release id is content addressed, so an unchanged live tree maps to
     the already published release (which is verified again before use).
+    An invalidated release is never handed out — the operator has to
+    clear the marker explicitly (R4-FIX 2026-12-21).
     """
     if not sources:
         raise ReleaseError("no_sources")
-    all_sources = list(sources) + ([package] if package is not None else [])
+    all_sources = (
+        list(sources) + list(dependencies) + ([package] if package is not None else [])
+    )
     entry_digests: dict[str, str] = {}
     for index, source, relpath, live in _plan_all(all_sources):
         base = Path(source.path)
-        if source.is_dir:
+        if source.is_group:
+            if not base.is_dir():
+                raise ReleaseError(f"missing_source:{source.label}:{source.path}")
+        elif source.is_dir:
             if not base.is_dir():
                 raise ReleaseError(f"missing_source:{source.label}:{source.path}")
         else:
@@ -716,10 +1176,13 @@ def resolve_release(
         entry_digests[relpath] = sha256_file(live)
     release_id = _release_id(entry_digests)
     root = Path(release_root)
+    reason = invalidation_reason(root, release_id)
+    if reason:
+        raise ReleaseError(f"release_invalidated:{release_id}:{reason}")
     if (root / release_id).is_dir():
         try:
             existing = load_release(root, release_id)
-            problems = verify_release(existing)
+            problems = verify_release(existing, required_labels=required_labels)
             if not problems:
                 return existing
         except (ReleaseError, OSError, ValueError):
@@ -728,8 +1191,50 @@ def resolve_release(
         root,
         sources,
         package=package,
+        dependencies=dependencies,
         rewrite_paths=rewrite_paths,
+        required_labels=required_labels,
+        probes=probes,
+        probe_timeout=probe_timeout,
     )
+
+
+def dependencies_from_mapping(mapping: Any) -> list[ReleaseSource]:
+    """``{label: {live_dir, files, rewrite_dir}}`` → dependency groups.
+
+    A dependency group pins a *few* files of a shared directory (e.g. the
+    verdict terms of the task directory) instead of the whole tree.  The
+    pinned copies are published under ``files/<label>/``; with
+    ``rewrite_dir`` the absolute live directory inside the pinned sources
+    is rewritten to the pinned one, so the pinned code imports the pinned
+    copy.
+    """
+    out: list[ReleaseSource] = []
+    if not isinstance(mapping, dict):
+        return out
+    for label, spec in mapping.items():
+        if isinstance(spec, str):
+            spec = {"live_dir": spec}
+        if not isinstance(spec, dict):
+            continue
+        live_dir = str(spec.get("live_dir") or spec.get("dir") or "").strip()
+        if not live_dir:
+            continue
+        files = spec.get("files") or []
+        if isinstance(files, str):
+            files = [files]
+        names = tuple(str(item) for item in files)
+        out.append(
+            ReleaseSource(
+                label=str(label).strip(),
+                path=live_dir,
+                kind="group",
+                files=names,
+                live_dir=live_dir,
+                rewrite_dir=bool(spec.get("rewrite_dir", False)),
+            )
+        )
+    return out
 
 
 def sources_from_mapping(mapping: Any) -> list[ReleaseSource]:

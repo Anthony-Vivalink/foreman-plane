@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -402,6 +403,8 @@ class ResourceGuard:
         self.stale_after_s = stale_after_s
         # resource key -> lock path (the locks this instance holds)
         self._held: dict[str, Path] = {}
+        # depth of the namespace lock this instance holds (R7-FIX · M5)
+        self._namespace_depth = 0
 
     @property
     def enabled(self) -> bool:
@@ -457,17 +460,106 @@ class ResourceGuard:
             try:
                 payload = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                payload = None
+            if not isinstance(payload, dict):
+                # R7-FIX (M5) — a lock file we cannot read is an unknown
+                # holder, not an absent one: fail closed unless it is
+                # stale.  Skipping it let a half-written lock (or a
+                # corrupt file) be ignored and two instances enter.
+                if not self._is_stale(candidate):
+                    return str(candidate)
                 continue
             other = str(payload.get("resource") or "")
             if not other:
+                if not self._is_stale(candidate):
+                    return str(candidate)
                 continue
             if owner is not None and str(payload.get("owner") or "") == str(owner):
                 # our own lock — the same dispatch may write a directory
                 # and a file inside it
                 continue
+            # R7-FIX (M5) — the staleness has to be checked **before**
+            # the conflict check: a lock of an instance that died keeps
+            # its resource locked for ever otherwise (the old code never
+            # reached ``_is_stale`` from this scan).
+            if self._is_stale(candidate):
+                continue
             if paths_overlap(other, resource):
                 return other
         return None
+
+    @contextmanager
+    def _namespace(self, timeout_s: float = 5.0):
+        """Serialise the scan-and-create of the resource locks.
+
+        Scanning the overlapping locks and creating the lock file with
+        ``O_EXCL`` are two steps; between them another instance can take
+        a parent directory (or a child path) and both instances end up
+        holding a lock for the same production tree (R7-FIX · M5).
+
+        Every instance of the guard takes this short lived namespace lock
+        around the scan **and** the creation, so the two steps happen as
+        one.  The namespace lock is re-entrant inside one guard (the
+        batch acquisition calls the single acquisition).
+        """
+        if not self.enabled:
+            yield False
+            return
+        if self._namespace_depth:
+            # we already hold the namespace — the scan and the creation
+            # of this guard are atomic with respect to the other guards
+            self._namespace_depth += 1
+            try:
+                yield True
+            finally:
+                self._namespace_depth -= 1
+            return
+        lock_dir = Path(str(self.settings.lock_dir))
+        path = lock_dir / ".resource-namespace.lock"
+        deadline = time.monotonic() + timeout_s
+        acquired = False
+        while True:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                raw = None
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    raw = None
+                if self._is_stale(path):
+                    try:
+                        # Only remove the exact bytes we inspected: another
+                        # guard may have replaced the stale lock already.
+                        if raw is not None and path.read_bytes() == raw:
+                            path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+                continue
+            except OSError:
+                break
+            else:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    stream.write(
+                        json.dumps({"pid": os.getpid(), "at": time.time()}, ensure_ascii=False)
+                    )
+                acquired = True
+                break
+        self._namespace_depth = 1
+        try:
+            yield acquired
+        finally:
+            self._namespace_depth = 0
+            if acquired:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     def acquire(self, resource: str, *, owner: str | None = None) -> Path | None:
         """Acquire the lock of one resource.
@@ -484,41 +576,49 @@ class ResourceGuard:
         if not self.enabled or not resource:
             return None
         path = self._lock_path(resource)
-        # R6-FIX (M5) — a directory and a path inside it are the same
-        # production resource: the lock of the parent directory blocks the
-        # file inside it and the other way round.  The old code compared
-        # only the exact key, so two cards could write the same bytes of
-        # the production tree at the same time.
-        overlapping = self._overlapping_lock(resource, own=path, owner=owner)
-        if overlapping is not None:
-            raise GuardError(f"resource_busy:{resource}") from None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {
-                "resource": str(resource),
-                "pid": os.getpid(),
-                "owner": str(owner or ""),
-                "at": time.time(),
-            },
-            ensure_ascii=False,
-        )
-        for _attempt in range(2):
-            try:
-                handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            except FileExistsError:
-                if self._is_stale(path):
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
-                    continue
+        # R7-FIX (M5) — the scan of the overlapping locks and the
+        # ``O_EXCL`` creation of the lock file happen **inside** the
+        # namespace lock: without it another instance can take a parent
+        # directory (or a child path) between the two steps and both
+        # instances end up writing the same production tree.
+        with self._namespace() as namespace_ok:
+            if not namespace_ok:
+                raise GuardError("resource_namespace_busy") from None
+            # R6-FIX (M5) — a directory and a path inside it are the same
+            # production resource: the lock of the parent directory blocks
+            # the file inside it and the other way round.  The old code
+            # compared only the exact key, so two cards could write the
+            # same bytes of the production tree at the same time.
+            overlapping = self._overlapping_lock(resource, own=path, owner=owner)
+            if overlapping is not None:
                 raise GuardError(f"resource_busy:{resource}") from None
-            else:
-                with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                    stream.write(payload)
-                self._held[str(resource)] = path
-                return path
-        raise GuardError(f"resource_busy:{resource}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "resource": str(resource),
+                    "pid": os.getpid(),
+                    "owner": str(owner or ""),
+                    "at": time.time(),
+                },
+                ensure_ascii=False,
+            )
+            for _attempt in range(2):
+                try:
+                    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    if self._is_stale(path):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    raise GuardError(f"resource_busy:{resource}") from None
+                else:
+                    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                        stream.write(payload)
+                    self._held[str(resource)] = path
+                    return path
+            raise GuardError(f"resource_busy:{resource}")
 
     def acquire_many(
         self, resources: Iterable[str], *, owner: str | None = None
@@ -534,20 +634,30 @@ class ResourceGuard:
             GuardError: One of the resources is busy.
         """
         taken: list[Path] = []
-        for resource in resources:
-            if not resource:
-                continue
-            overlap = self._overlapping_lock(resource)
-            if overlap is not None:
-                self.release_paths(taken, owner=owner)
-                raise GuardError(f"resource_busy:{resource}") from None
+        if not self.enabled:
+            return taken
+        resources = [resource for resource in resources if resource]
+        if not resources:
+            return taken
+        # R7-FIX (M5) — the **whole** write set is reserved inside one
+        # namespace critical section.  The previous code scanned outside
+        # the lock and then acquired one by one, so another instance could
+        # slip in between two items of the same batch.  The namespace lock
+        # is re-entrant, so the per-item ``acquire`` below stays cheap.
+        with self._namespace() as namespace_ok:
+            if not namespace_ok:
+                raise GuardError("resource_namespace_busy") from None
             try:
-                path = self.acquire(resource, owner=owner)
-            except GuardError:
+                for resource in resources:
+                    path = self.acquire(resource, owner=owner)
+                    if path is not None:
+                        taken.append(path)
+            except BaseException:
+                # R7-FIX (M5) — an I/O error (not only GuardError) must
+                # not leave the locks of the previous resources behind:
+                # the caller never got the list.
                 self.release_paths(taken, owner=owner)
                 raise
-            if path is not None:
-                taken.append(path)
         return taken
 
     def release_paths(
@@ -568,6 +678,17 @@ class ResourceGuard:
                 payload = {}
             if owner is not None and str(payload.get("owner") or "") != str(owner):
                 # not our lock — leave it alone
+                continue
+            # R7-FIX (M5) — the lock file carries the pid of the instance
+            # that created it: when our lock was taken over (a stale lock
+            # is removed and created again) the file on disk belongs to
+            # somebody else now and must not be unlinked by us.
+            pid = payload.get("pid")
+            try:
+                foreign = pid is not None and int(pid) != os.getpid()
+            except (TypeError, ValueError):
+                foreign = False
+            if foreign:
                 continue
             try:
                 Path(path).unlink()

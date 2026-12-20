@@ -31,6 +31,11 @@ ENV_TIMEOUT = "FOREMAN_TIMEOUT"
 ENV_AGENT = "FOREMAN_AGENT"
 ENV_ACTOR = "FOREMAN_ACTOR"
 ENV_LEASE = "FOREMAN_LEASE"
+#: R4-FIX — how often the lease of a running attempt is renewed.  When it
+#: is not set the plane derives the interval from the lease itself
+#: (``max(30, lease_s // 3)``).  The override exists for short leases and
+#: for tests; it never makes the lease longer.
+ENV_HEARTBEAT = "FOREMAN_HEARTBEAT_S"
 
 AGENTS_FILE = "agents.json"
 #: Step 2b — an optional, additive settings file.  Top-level keys of
@@ -79,6 +84,9 @@ class ForemanConfig:
     #: v0.3.0 — lease length in seconds (a dispatched task holds the plane
     #: for this long unless a heartbeat refreshes it).
     lease_s: int = DEFAULT_LEASE_S
+    #: R4-FIX — heartbeat interval in seconds (``None`` = derive it from
+    #: the lease: ``max(30, lease_s // 3)``).
+    heartbeat_s: float | None = None
     #: step 2b — effective ``max_global`` / ``max_per_agent`` limits.
     concurrency: dict[str, int] = field(
         default_factory=lambda: {key: DEFAULT_CONCURRENCY_LIMIT for key in CONCURRENCY_KEYS}
@@ -189,6 +197,32 @@ def _resolve_lease(env: Mapping[str, str], settings: Mapping[str, Any]) -> int:
     return DEFAULT_LEASE_S
 
 
+def _resolve_heartbeat(env: Mapping[str, str]) -> float | None:
+    """Heartbeat interval: ``FOREMAN_HEARTBEAT_S`` > derived from the lease.
+
+    ``None`` means "not configured": the plane then renews the lease every
+    ``max(30, lease_s // 3)`` seconds (see
+    :meth:`foreman_plane.runner.Dispatcher._heartbeat_interval_s`).  An
+    illegal value is ignored — the derived interval is used instead.
+
+    Args:
+        env: The environment of the plane.
+
+    Returns:
+        The interval in seconds, or ``None`` when it is not configured.
+    """
+    raw = (env.get(ENV_HEARTBEAT) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if value > 0:
+        return value
+    return None
+
+
 def _concurrency_limit(value: Any) -> int:
     """One concurrency limit: a positive integer, or the default 1.
 
@@ -278,6 +312,7 @@ def load_config(
         agents=load_agents(home),
         timeout_s=_resolve_timeout(env),
         lease_s=_resolve_lease(env, settings),
+        heartbeat_s=_resolve_heartbeat(env),
         concurrency=resolve_concurrency(settings),
         enforced=resolve_enforced(settings),
         guards=GuardSettings.from_settings(settings, home),
@@ -314,6 +349,7 @@ def describe(config: ForemanConfig, env: Mapping[str, str] | None = None) -> dic
         "runs_dir": str(config.runs_dir),
         "timeout_s": config.timeout_s,
         "lease_s": config.lease_s,
+        "heartbeat_s": config.heartbeat_s,
         "concurrency": dict(config.concurrency),
         "enforced": dict(config.enforced),
         "guards": {
@@ -342,6 +378,7 @@ __all__ = [
     "ENV_AGENT",
     "ENV_ACTOR",
     "ENV_LEASE",
+    "ENV_HEARTBEAT",
     "BUILTIN_AGENTS",
     "ForemanConfig",
     "resolve_home",

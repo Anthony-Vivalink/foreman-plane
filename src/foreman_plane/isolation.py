@@ -246,10 +246,18 @@ def staged_path_for(
     attempt = Path(attempt_dir)
     if relative:
         staged = attempt / literal
-        if _is_under(_normalise(str(staged)), _normalise(str(attempt))):
+        reserved = {STAGE_DIRNAME, CONTROL_DIRNAME, ".claim"}
+        parts = Path(literal).parts
+        unsafe = (
+            ".." in parts
+            or bool(parts and parts[0] in reserved)
+            or not _is_under(_normalise(str(staged)), _normalise(str(attempt)))
+        )
+        if not unsafe:
             return str(staged)
         # a relative path that escapes the working directory (``../x``)
-        # must not escape the isolation area
+        # or points at a control file (``.claim``, ``_control/...``)
+        # must not escape the isolation area (R7-FIX · M3)
         return str(attempt / STAGE_DIRNAME / "escape" / _sha256_text(final)[:16] / Path(final).name)
     return str(attempt / STAGE_DIRNAME / str(final).lstrip("/"))
 
@@ -349,6 +357,13 @@ class Isolation:
         self.reject_root = self.control_root / REJECT_DIRNAME
         #: The errors of the last publish (a write that failed).
         self.publish_errors: list[dict] = []
+        #: The errors of the last seed (a copy that failed).
+        self.seed_errors: list[dict] = []
+        #: R7-FIX (M4) — the immutable manifest of what was actually
+        #: published (final path -> {"kind", "sha256"/"files"}).  The
+        #: observation after the publish compares the live target with this
+        #: manifest, never with the mutable staged copy.
+        self.published_manifest: dict[str, dict] = {}
 
     # ------------------------------------------------------------------
     # the staged copies
@@ -448,14 +463,69 @@ class Isolation:
     # ------------------------------------------------------------------
     # the snapshot (detection of a write that bypassed the isolation)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _tree_manifest(root: Path) -> dict[str, str]:
+        manifest: dict[str, str] = {}
+        if not root.is_dir():
+            return manifest
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                try:
+                    manifest[str(path.relative_to(root))] = _sha256_bytes(
+                        path.read_bytes()
+                    )
+                except OSError:
+                    manifest[str(path.relative_to(root))] = "<unreadable>"
+        return manifest
+
     def snapshot(self, write_set: WriteSet) -> dict[str, dict]:
-        """The state of every final target **before** the body runs."""
+        """The state of every final target **before** the body runs.
+
+        R7-FIX (M3) — declared directories (``scope``) are snapshotted
+        too.  The old code skipped them, so a body that wrote directly
+        into a declared directory could neither be detected nor rolled
+        back, and a directory write was seeded from nothing.
+        """
         snapshot: dict[str, dict] = {}
         for target in write_set.targets:
-            if target.scope:
-                continue
             final = Path(target.final)
-            entry: dict = {"exists": False, "sha256": None, "size": None, "copy": None}
+            if final.is_dir() or target.scope:
+                entry: dict = {
+                    "exists": final.is_dir(),
+                    "kind": "dir",
+                    "sha256": None,
+                    "size": None,
+                    "copy": None,
+                    "manifest": {},
+                }
+                manifest = self._tree_manifest(final)
+                entry["manifest"] = manifest
+                if final.is_dir():
+                    copy_root = self.snapshot_root / (
+                        "dir-" + _sha256_text(target.final)[:16]
+                    )
+                    try:
+                        if copy_root.exists():
+                            shutil.rmtree(copy_root)
+                        copy_root.mkdir(parents=True, exist_ok=True)
+                        for rel in manifest:
+                            src = final / rel
+                            dst = copy_root / rel
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(src.read_bytes())
+                        entry["copy"] = str(copy_root)
+                    except OSError:
+                        entry["copy"] = None
+                snapshot[target.final] = entry
+                continue
+            entry = {
+                "exists": False,
+                "kind": "file",
+                "sha256": None,
+                "size": None,
+                "copy": None,
+                "manifest": {},
+            }
             if final.is_file():
                 try:
                     data = final.read_bytes()
@@ -480,12 +550,59 @@ class Isolation:
         """The final targets the body changed behind the isolation."""
         changed: list[dict] = []
         for target in write_set.targets:
-            if target.scope:
-                continue
             entry = snapshot.get(target.final)
             if entry is None:
                 continue
             final = Path(target.final)
+            if entry.get("kind") == "dir":
+                if not final.exists():
+                    if entry.get("exists"):
+                        changed.append(
+                            {
+                                "final": target.final,
+                                "kind": "dir_removed",
+                                "sha256": None,
+                                "size": None,
+                                "files": {},
+                                "removed": list(entry.get("manifest") or {}),
+                                "previous_sha256": None,
+                            }
+                        )
+                    continue
+                if not final.is_dir():
+                    changed.append(
+                        {
+                            "final": target.final,
+                            "kind": "dir_replaced",
+                            "sha256": None,
+                            "size": None,
+                            "files": {},
+                            "removed": [],
+                            "previous_sha256": None,
+                        }
+                    )
+                    continue
+                old = entry.get("manifest") or {}
+                current = self._tree_manifest(final)
+                if current != old:
+                    files = {
+                        rel: digest
+                        for rel, digest in current.items()
+                        if old.get(rel) != digest
+                    }
+                    removed = [rel for rel in old if rel not in current]
+                    changed.append(
+                        {
+                            "final": target.final,
+                            "kind": "dir_written",
+                            "sha256": None,
+                            "size": None,
+                            "files": files,
+                            "removed": removed,
+                            "previous_sha256": None,
+                        }
+                    )
+                continue
             if not final.exists():
                 if entry.get("exists"):
                     changed.append(
@@ -499,10 +616,28 @@ class Isolation:
                     )
                 continue
             if not final.is_file():
+                changed.append(
+                    {
+                        "final": target.final,
+                        "kind": "written",
+                        "sha256": None,
+                        "size": None,
+                        "previous_sha256": entry.get("sha256"),
+                    }
+                )
                 continue
             try:
                 data = final.read_bytes()
             except OSError:
+                changed.append(
+                    {
+                        "final": target.final,
+                        "kind": "unreadable",
+                        "sha256": None,
+                        "size": None,
+                        "previous_sha256": entry.get("sha256"),
+                    }
+                )
                 continue
             digest = _sha256_bytes(data)
             if digest != entry.get("sha256"):
@@ -520,51 +655,162 @@ class Isolation:
     # ------------------------------------------------------------------
     # the rollback (an unauthorised generation leaves nothing behind)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _restore_file(copy: Path, final: Path) -> bool:
+        try:
+            data = copy.read_bytes()
+            final.parent.mkdir(parents=True, exist_ok=True)
+            tmp = final.with_name(f".foreman-rollback-{final.name}.{os.getpid()}")
+            tmp.write_bytes(data)
+            os.replace(tmp, final)
+            return True
+        except OSError:
+            return False
+
     def restore(
-        self, write_set: WriteSet, snapshot: dict[str, dict], changes: Iterable[dict]
+        self,
+        write_set: WriteSet,
+        snapshot: dict[str, dict],
+        changes: Iterable[dict],
+        authoritative: dict[str, object] | None = None,
     ) -> list[dict]:
-        """Undo the writes of a generation that is no longer authorised."""
+        """Undo the writes of a generation that is no longer authorised.
+
+        ``authoritative`` maps a final path to the digest of the content
+        that was **published** for it by the winning generation (R7-FIX ·
+        M3).  For a directory target it maps the final path to a
+        ``{relative: sha256}`` dict.  A target whose current digest is
+        the digest the winner published belongs to the winner and is
+        never touched by the rollback of a losing generation.
+        """
+        authoritative = dict(authoritative or {})
         restored: list[dict] = []
         for change in changes:
             final = Path(str(change.get("final") or ""))
             if not str(final):
                 continue
             entry = snapshot.get(str(final)) or {}
-            # R6-FIX (M3) — only undo bytes that are **ours**.  When the
-            # content on disk is not the content this generation wrote,
-            # somebody else (the new winner) wrote it in the meantime:
-            # restoring the old snapshot would destroy the content of the
-            # winner.  The old code restored first and quarantined after,
-            # so the evidence it kept was the *restored* content and not
-            # the rejected bytes.
-            expected = change.get("sha256")
-            if expected is not None and final.is_file():
-                try:
-                    current = _sha256_bytes(final.read_bytes())
-                except OSError:
-                    current = None
-                if current is not None and current != expected:
+            auth = authoritative.get(str(final))
+            kind = change.get("kind")
+            if kind == "dir_removed":
+                if final.exists():
                     restored.append(
                         {"final": str(final), "action": "skipped_unknown_author"}
                     )
                     continue
+                copy = entry.get("copy")
+                try:
+                    if copy and Path(str(copy)).is_dir():
+                        shutil.copytree(Path(str(copy)), final, dirs_exist_ok=True)
+                        restored.append({"final": str(final), "action": "restored"})
+                except OSError:
+                    pass
+                continue
+            if kind == "dir_replaced":
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
+            if kind == "dir_written":
+                old = entry.get("manifest") or {}
+                copy_root = Path(str(entry.get("copy") or ""))
+                auth_files = auth if isinstance(auth, dict) else {}
+                for rel, expected in (change.get("files") or {}).items():
+                    path = final / rel
+                    if not path.is_file():
+                        continue
+                    try:
+                        current = _sha256_bytes(path.read_bytes())
+                    except OSError:
+                        restored.append(
+                            {"final": str(path), "action": "skipped_unreadable"}
+                        )
+                        continue
+                    if auth_files.get(rel) is not None and current == auth_files[rel]:
+                        restored.append(
+                            {"final": str(path), "action": "skipped_unknown_author"}
+                        )
+                        continue
+                    if current != expected:
+                        restored.append(
+                            {"final": str(path), "action": "skipped_unknown_author"}
+                        )
+                        continue
+                    try:
+                        if rel in old and copy_root.is_dir():
+                            if self._restore_file(copy_root / rel, path):
+                                restored.append({"final": str(path), "action": "restored"})
+                        else:
+                            path.unlink()
+                            restored.append({"final": str(path), "action": "removed"})
+                    except OSError:
+                        continue
+                for rel in change.get("removed") or []:
+                    path = final / rel
+                    if path.exists():
+                        restored.append(
+                            {"final": str(path), "action": "skipped_unknown_author"}
+                        )
+                        continue
+                    if rel in old and copy_root.is_dir():
+                        if self._restore_file(copy_root / rel, path):
+                            restored.append({"final": str(path), "action": "restored"})
+                continue
+            if kind == "unreadable":
+                restored.append(
+                    {"final": str(final), "action": "skipped_unreadable"}
+                )
+                continue
+            expected = change.get("sha256")
+            if kind == "removed":
+                if final.exists():
+                    restored.append(
+                        {"final": str(final), "action": "skipped_unknown_author"}
+                    )
+                    continue
+                copy = entry.get("copy")
+                if entry.get("exists") and copy and Path(str(copy)).is_file():
+                    if self._restore_file(Path(str(copy)), final):
+                        restored.append({"final": str(final), "action": "restored"})
+                continue
+            # R6-FIX (M3) — only undo bytes that are **ours**.
+            if not final.is_file():
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
+            try:
+                current = _sha256_bytes(final.read_bytes())
+            except OSError:
+                restored.append(
+                    {"final": str(final), "action": "skipped_unreadable"}
+                )
+                continue
+            # R7-FIX (M3) — the digest read at detection time is not a
+            # proof of authorship.  The only proof that the bytes on disk
+            # belong to the published winner is the digest the commit
+            # endpoint published; the rollback never touches a target
+            # whose current digest equals it.
+            if isinstance(auth, str) and current == auth:
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
+            if expected is None or current != expected:
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
             try:
                 if not entry.get("exists"):
-                    # the target did not exist before the attempt → the
-                    # bytes of the old generation must not survive
-                    if final.is_file():
-                        final.unlink()
-                        restored.append({"final": str(final), "action": "removed"})
+                    final.unlink()
+                    restored.append({"final": str(final), "action": "removed"})
                     continue
                 copy = entry.get("copy")
                 if not copy or not Path(str(copy)).is_file():
                     continue
-                data = Path(str(copy)).read_bytes()
-                final.parent.mkdir(parents=True, exist_ok=True)
-                tmp = final.with_name(f".foreman-rollback-{final.name}.{os.getpid()}")
-                tmp.write_bytes(data)
-                os.replace(tmp, final)
-                restored.append({"final": str(final), "action": "restored"})
+                if self._restore_file(Path(str(copy)), final):
+                    restored.append({"final": str(final), "action": "restored"})
             except OSError:
                 continue
         return restored
@@ -574,7 +820,27 @@ class Isolation:
         kept: list[dict] = []
         for change in changes:
             final = Path(str(change.get("final") or ""))
-            if not str(final) or not final.is_file():
+            if not str(final):
+                continue
+            if change.get("kind") == "dir_written":
+                for rel in (change.get("files") or {}):
+                    path = final / rel
+                    if not path.is_file():
+                        continue
+                    try:
+                        self.reject_root.mkdir(parents=True, exist_ok=True)
+                        copy = (
+                            self.reject_root
+                            / _sha256_text(str(final))[:16]
+                            / rel
+                        )
+                        copy.parent.mkdir(parents=True, exist_ok=True)
+                        copy.write_bytes(path.read_bytes())
+                        kept.append({"final": str(path), "evidence": str(copy)})
+                    except OSError:
+                        continue
+                continue
+            if not final.is_file():
                 continue
             try:
                 self.reject_root.mkdir(parents=True, exist_ok=True)
@@ -604,95 +870,256 @@ class Isolation:
         """
         skipped = {str(item) for item in skip}
         seeded: dict[str, str] = {}
+        # R7-FIX (M4) — a seed that fails is **not** a silent success:
+        # the caller has to know that the body would read an empty file
+        # where the production file used to be.
+        self.seed_errors = []
         for target in write_set.targets:
-            if target.scope or target.final in skipped:
+            if target.final in skipped:
                 continue
             final = Path(target.final)
+            staged = Path(target.staged)
+            if final.is_dir() or target.scope:
+                # R7-FIX (M3): a declared directory is seeded too — the
+                # body must be able to read the current tree.
+                if not final.is_dir():
+                    continue
+                try:
+                    if staged.exists():
+                        if staged.is_dir():
+                            shutil.rmtree(staged)
+                        else:
+                            staged.unlink()
+                    shutil.copytree(final, staged)
+                    manifest = self._tree_manifest(final)
+                    for rel, digest in manifest.items():
+                        seeded[f"{target.staged}::{rel}"] = digest
+                except OSError as exc:
+                    self.seed_errors.append({"final": target.final, "error": str(exc)})
+                continue
             if not final.is_file():
                 continue
-            staged = Path(target.staged)
             try:
                 data = final.read_bytes()
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 staged.write_bytes(data)
                 seeded[target.staged] = _sha256_bytes(data)
-            except OSError:
+            except OSError as exc:
+                self.seed_errors.append({"final": target.final, "error": str(exc)})
                 continue
         return seeded
 
     # ------------------------------------------------------------------
     # the commit endpoint
     # ------------------------------------------------------------------
+    def precheck(
+        self, write_set: WriteSet, seeded: dict[str, str] | None = None
+    ) -> list[dict]:
+        """R7-FIX (M4) — preflight the full deliverable list before a commit.
+
+        Every declared non-scope target needs a readable staged copy; a
+        target inside the attempt's own control area is reserved and can
+        never be published.  The method writes nothing, so a missing
+        deliverable blocks the commit before any final target is touched.
+        """
+        errors: list[dict] = []
+        for target in write_set.targets:
+            final = str(target.final)
+            staged = Path(target.staged)
+            if _is_under(final, str(self.attempt_dir)):
+                errors.append({"final": target.final, "error": "reserved_target"})
+                continue
+            if target.scope:
+                # a declared directory is optional as a deliverable, but
+                # if its staged copy is a plain file the shape is wrong
+                if staged.exists() and staged.is_file():
+                    errors.append(
+                        {"final": target.final, "error": "expected_directory"}
+                    )
+                continue
+            if not staged.exists():
+                # The acceptance artefact is mandatory; a declared writable
+                # path is optional (the body may not need to change it).
+                if not target.declared:
+                    errors.append({"final": target.final, "error": "staged_missing"})
+                continue
+            if staged.is_dir():
+                continue
+            try:
+                staged.read_bytes()
+            except OSError:
+                errors.append({"final": target.final, "error": "staged_unreadable"})
+        return errors
+
     def publish(self, write_set: WriteSet, seeded: dict[str, str] | None = None) -> list[dict]:
-        """Copy the staged files to the final targets.
+        """Copy the staged files to the final targets — as one batch.
 
-        Only a file the body actually wrote is published: a staged file
-        whose content still equals the seeded content was not written by
-        the body (it only read it), and publishing it would overwrite the
-        production file with its own old content.
-
-        Every file is written to a temporary name in the target
-        directory and moved into place with :func:`os.replace`, so a
-        reader never sees a half written artefact.
+        The full deliverable list is preflighted first: a missing staged
+        file, a reserved target or an unreadable stage blocks the commit
+        **before** any final target changes (R7-FIX · M4).  The final
+        writes are backed up in the control area; if a write or the
+        readback fails, every backup is restored, so a half batch is
+        never visible.
         """
         seeded = seeded or {}
-        published: list[dict] = []
-        # R6-FIX (M4) — a write that fails is **not** a success: the
-        # error is collected and the caller turns it into a failed
-        # commit.  The old code swallowed the ``OSError`` and returned a
-        # short list, so a broken publish looked like a good one.
         self.publish_errors = []
-        for target in write_set.targets:
-            staged = Path(target.staged)
-            if not staged.exists():
-                continue
-            if target.staged in seeded:
-                try:
+        self.published_manifest = {}
+        errors = self.precheck(write_set, seeded)
+        if errors:
+            self.publish_errors = errors
+            return []
+        # build the plan first — nothing is written while planning
+        plan: list[tuple[Target, str, list[tuple[Path, bytes, str | None]]]] = []
+        try:
+            for target in write_set.targets:
+                staged = Path(target.staged)
+                final = Path(target.final)
+                if not staged.exists():
+                    continue  # optional scope target
+                if target.staged in seeded and staged.is_file():
                     if _sha256_bytes(staged.read_bytes()) == seeded[target.staged]:
                         continue  # the body only read the file
+                if target.scope or staged.is_dir():
+                    if not staged.is_dir():
+                        errors.append(
+                            {"final": target.final, "error": "expected_directory"}
+                        )
+                        continue
+                    items: list[tuple[Path, bytes, str | None]] = []
+                    for path in sorted(staged.rglob("*")):
+                        if not path.is_file():
+                            continue
+                        rel = str(path.relative_to(staged))
+                        data = path.read_bytes()
+                        digest = _sha256_bytes(data)
+                        if seeded.get(f"{target.staged}::{rel}") == digest:
+                            continue  # seeded content, not written
+                        items.append((final / rel, data, rel))
+                    if items:
+                        plan.append((target, "dir", items))
+                else:
+                    data = staged.read_bytes()
+                    plan.append((target, "file", [(final, data, None)]))
+        except OSError as exc:
+            self.publish_errors.append({"final": "", "error": str(exc)})
+            return []
+        if errors:
+            self.publish_errors = errors
+            return []
+
+        backup_root = self.control_root / "publish-backup"
+        backups: list[dict] = []
+
+        def backup(dst: Path) -> None:
+            record: dict = {"dst": dst, "existed": False, "is_dir": False, "backup": None}
+            if dst.exists():
+                record["existed"] = True
+                record["is_dir"] = dst.is_dir()
+                if dst.is_file():
+                    backup_root.mkdir(parents=True, exist_ok=True)
+                    copy = backup_root / f"{len(backups)}-{dst.name}"
+                    copy.write_bytes(dst.read_bytes())
+                    record["backup"] = copy
+                elif dst.is_dir():
+                    backup_root.mkdir(parents=True, exist_ok=True)
+                    copy = backup_root / f"{len(backups)}-{dst.name}"
+                    shutil.copytree(dst, copy)
+                    record["backup"] = copy
+            backups.append(record)
+
+        def rollback() -> None:
+            for record in reversed(backups):
+                dst = record["dst"]
+                try:
+                    if record["existed"]:
+                        if record["is_dir"]:
+                            shutil.copytree(record["backup"], dst, dirs_exist_ok=True)
+                        else:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(record["backup"].read_bytes())
+                    else:
+                        if dst.is_dir():
+                            shutil.rmtree(dst)
+                        elif dst.exists() or dst.is_symlink():
+                            dst.unlink()
                 except OSError:
                     continue
-            final = Path(target.final)
-            try:
-                final.parent.mkdir(parents=True, exist_ok=True)
-                if staged.is_dir():
-                    shutil.copytree(staged, final, dirs_exist_ok=True)
+
+        published: list[dict] = []
+        try:
+            for target, kind, items in plan:
+                files: list[dict] = []
+                for dst, data, rel in items:
+                    backup(dst)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(f".foreman-publish-{dst.name}.{os.getpid()}")
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dst)
+                    try:
+                        observed = _sha256_bytes(dst.read_bytes())
+                    except OSError:
+                        observed = None
+                    digest = _sha256_bytes(data)
+                    if observed != digest:
+                        raise OSError(f"verify_mismatch:{dst}")
+                    files.append(
+                        {
+                            "rel": rel,
+                            "sha256": digest,
+                            "size": len(data),
+                            "verified": True,
+                        }
+                    )
+                if kind == "file":
+                    item = files[0]
+                    published.append(
+                        {
+                            "final": target.final,
+                            "staged": target.staged,
+                            "kind": "file",
+                            "sha256": item["sha256"],
+                            "size": item["size"],
+                            "verified": True,
+                        }
+                    )
+                elif files:
                     published.append(
                         {
                             "final": target.final,
                             "staged": target.staged,
                             "kind": "dir",
+                            "files": files,
                             "verified": True,
                         }
                     )
-                    continue
-                data = staged.read_bytes()
-                tmp = final.with_name(f".foreman-publish-{final.name}.{os.getpid()}")
-                tmp.write_bytes(data)
-                os.replace(tmp, final)
-                # R6-FIX — observe the final target after the write: the
-                # bytes that are really there must be the bytes we
-                # published.
+        except OSError as exc:
+            self.publish_errors.append({"final": "", "error": str(exc)})
+            rollback()
+            return []
+
+        # the immutable manifest of the final state, captured under the
+        # commit lock: the observation compares against this, not against
+        # a staged file a later writer could change.
+        manifest: dict[str, dict] = {}
+        for target in write_set.targets:
+            final = Path(target.final)
+            if target.scope or final.is_dir():
+                manifest[str(final)] = {
+                    "kind": "dir",
+                    "exists": final.is_dir(),
+                    "files": self._tree_manifest(final),
+                }
+            else:
                 try:
-                    observed = _sha256_bytes(final.read_bytes())
+                    digest: str | None = _sha256_bytes(final.read_bytes())
+                    exists = True
                 except OSError:
-                    observed = None
-                verified = observed == _sha256_bytes(data)
-                if not verified:
-                    self.publish_errors.append(
-                        {"final": target.final, "error": "verify_mismatch"}
-                    )
-                published.append(
-                    {
-                        "final": target.final,
-                        "staged": target.staged,
-                        "kind": "file",
-                        "sha256": _sha256_bytes(data),
-                        "size": len(data),
-                        "verified": verified,
-                    }
-                )
-            except OSError as exc:
-                self.publish_errors.append({"final": target.final, "error": str(exc)})
-                continue
+                    digest = None
+                    exists = False
+                manifest[str(final)] = {
+                    "kind": "file",
+                    "exists": exists,
+                    "sha256": digest,
+                }
+        self.published_manifest = manifest
         return published

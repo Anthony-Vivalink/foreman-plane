@@ -92,7 +92,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -296,6 +296,21 @@ class Ledger:
             "actor": actor,
         }
         record.update(detail)
+        # R7-FIX (M2): a lease event that carries ``lease_s`` but no explicit
+        # deadline gets its deadline derived from the event timestamp, so the
+        # folded state never has a lease whose expiry is unknown.
+        if (
+            event in ("attempt", "dispatch", "running", "heartbeat", "retry", "stale")
+            and not record.get("lease_expires_at")
+            and record.get("lease_s") is not None
+        ):
+            base = parse_timestamp(record.get("ts")) or utcnow()
+            try:
+                expiry = (base + timedelta(seconds=float(record["lease_s"]))).isoformat()
+                record["lease_expires_at"] = expiry
+                detail["lease_expires_at"] = expiry
+            except (TypeError, ValueError):
+                pass
         record["detail"] = detail
         line = json.dumps(record, ensure_ascii=False) + "\n"
         try:
@@ -388,6 +403,9 @@ class Ledger:
                     "attempt_aware": False,
                     "late_receipts": 0,
                     "late_receipt_attempts": [],
+                    # --- R4-FIX: a refusal never folds the winner ---
+                    "rejections": 0,
+                    "rejection_log": [],
                     "acceptance_evidence": None,
                 }
                 folded[task_id] = state
@@ -443,15 +461,27 @@ class Ledger:
                     state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
                     state["lease_s"] = field("lease_s") or state.get("lease_s")
             elif kind == "blocked":
-                state["status"] = "blocked"
-                state["reason"] = field("reason")
-                state["missing"] = list(field("missing") or [])
-                blocked_deps = field("depends_on")
-                if blocked_deps is not None:
-                    state["depends_on"] = list(blocked_deps)
-                blocked_needs = field("needs_api")
-                if blocked_needs is not None:
-                    state["needs_api"] = list(blocked_needs)
+                # A refusal belongs to the **request** that was refused, not
+                # to the task.  When another attempt still holds the task
+                # (running/dispatched with an unexpired lease) the refusal
+                # is recorded as a rejection of the competing request and
+                # the winner keeps the task — the status stays untouched.
+                if self._is_rejection(state, record, field):
+                    self._count_rejection(state, record, field)
+                else:
+                    state["status"] = "blocked"
+                    state["reason"] = field("reason")
+                    state["missing"] = list(field("missing") or [])
+                    blocked_deps = field("depends_on")
+                    if blocked_deps is not None:
+                        state["depends_on"] = list(blocked_deps)
+                    blocked_needs = field("needs_api")
+                    if blocked_needs is not None:
+                        state["needs_api"] = list(blocked_needs)
+            elif kind == "rejected":
+                # a competing request was refused — record only, the state
+                # of the task is never touched by a rejection
+                self._count_rejection(state, record, field)
             elif kind == "done":
                 if self._is_superseded(state, event_epoch):
                     # the receipt belongs to an attempt that was cancelled
@@ -467,6 +497,14 @@ class Ledger:
                     exit_code = field("exit_code")
                     state["exit_code"] = exit_code if exit_code is None else int(exit_code)
                     state["acceptance_evidence"] = self._acceptance_evidence(field, acceptance_ok)
+            elif kind == "superseded":
+                # R4-FIX: the receipt of an attempt that lost the plane
+                # (the epoch moved on, the task was cancelled, the lease
+                # was taken over).  It is **never** the result of the task:
+                # the status is not touched, the receipt is only counted.
+                self._count_late_receipt(state, record, field)
+                state["last_superseded_at"] = record.get("ts")
+                state["last_superseded_reason"] = field("superseded_reason")
             elif kind == "cancelled":
                 state["status"] = "cancelled"
                 state["verdict"] = None
@@ -477,10 +515,30 @@ class Ledger:
             # --- v0.3.0: failure & recovery events -------------------
             elif kind == "heartbeat":
                 # a lease refresh never changes the status, it only moves
-                # the deadline of the running attempt
-                state["last_heartbeat_at"] = record.get("ts")
-                state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
-                state["lease_s"] = field("lease_s") or state.get("lease_s")
+                # the deadline of the running attempt — but only when the
+                # heartbeat belongs to the **current** attempt.  A writer
+                # whose lease was taken over must not push the deadline of
+                # the attempt that took over (R4-FIX): the heartbeat of a
+                # superseded epoch is counted and ignored.
+                if self._is_superseded(state, event_epoch) or str(
+                    state.get("status") or ""
+                ) in ("done", "cancelled", "stale"):
+                    state["ignored_heartbeats"] = int(state.get("ignored_heartbeats") or 0) + 1
+                    log = state.setdefault("ignored_heartbeat_log", [])
+                    log.append(
+                        {
+                            "ts": record.get("ts"),
+                            "attempt_id": field("attempt_id"),
+                            "epoch": event_epoch,
+                            "current_epoch": current_epoch,
+                            "status": state.get("status"),
+                        }
+                    )
+                    del log[:-20]
+                else:
+                    state["last_heartbeat_at"] = record.get("ts")
+                    state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                    state["lease_s"] = field("lease_s") or state.get("lease_s")
             elif kind == "stale":
                 state["status"] = "stale"
                 state["stale_reason"] = field("reason")
@@ -522,7 +580,10 @@ class Ledger:
         * the receipt carries an epoch that is not the current one — a
           newer attempt was started while this one was still running;
         * the task was cancelled in the current epoch — the worker came
-          back after the cancel.
+          back after the cancel;
+        * the task was **reclaimed** (``stale``) — the lease expired and
+          the task was declared re-dispatchable, so the receipt of the
+          dead attempt must not close it.
         """
         current = _as_int(state.get("epoch"))
         if current is None:
@@ -532,7 +593,60 @@ class Ledger:
             return True
         if state.get("status") == "cancelled":
             return True
+        if state.get("status") == "stale":
+            return True
         return False
+
+    @staticmethod
+    def _is_rejection(state: dict, record: dict, field) -> bool:
+        """True when a ``blocked`` event must **not** demote the task.
+
+        A refusal belongs to the request that was refused, never to the
+        task itself.  The status may only change when nobody else holds
+        the task:
+
+        * the task is already ``done`` or ``cancelled`` — a late refusal
+          never rewrites a finished task;
+        * the task is held by a **live** attempt (``running`` /
+          ``dispatched`` with an unexpired lease) — the refusal belongs to
+          a competing request, the winner keeps the task.
+
+        Everything else (an unknown task, a task whose lease expired, a
+        task that was reclaimed) is a normal refusal: the task becomes
+        ``blocked`` and can be dispatched again.
+        """
+        status = str(state.get("status") or "")
+        if status in ("done", "cancelled"):
+            return True
+        if status not in ("running", "dispatched"):
+            return False
+        expiry = state.get("lease_expires_at")
+        if not expiry:
+            # no lease at all (a 0.2.x ledger): the holder keeps the task
+            return True
+        expiry_at = parse_timestamp(expiry)
+        moment = parse_timestamp(record.get("ts")) if record.get("ts") else utcnow()
+        if expiry_at is None or moment is None:
+            return True
+        # the lease is still alive -> the winner keeps the task
+        return moment < expiry_at
+
+    @staticmethod
+    def _count_rejection(state: dict, record: dict, field) -> None:
+        """Remember a refusal that did not change the state of the task."""
+        state["rejections"] = int(state.get("rejections") or 0) + 1
+        entries = state.setdefault("rejection_log", [])
+        entries.append(
+            {
+                "ts": record.get("ts"),
+                "reason": field("reason"),
+                "attempt_id": field("attempt_id") or field("holder_attempt_id"),
+                "epoch": _as_int(field("epoch")) or _as_int(field("holder_epoch")),
+                "agent": field("agent"),
+            }
+        )
+        if len(entries) > 20:
+            del entries[:-20]
 
     @staticmethod
     def _count_late_receipt(state: dict, record: dict, field) -> None:

@@ -312,7 +312,13 @@ class PublishFailureTests(BarrierTestCase):
         self.assertFalse(receipt.get("ok"), receipt)
         errors = receipt.get("publish_errors") or []
         self.assertTrue(errors, "the failure of the second file was not reported")
-        self.assertTrue(good.exists(), "the first file was not published")
+        # R7-FIX (M4): the batch is atomic — when the second target fails,
+        # the first target is rolled back and nothing of the half batch is
+        # visible in production.
+        self.assertFalse(
+            good.exists(),
+            "a half batch was left visible after the second write failed",
+        )
 
     def test_the_final_target_is_observed_after_the_commit(self) -> None:
         body = _Body()

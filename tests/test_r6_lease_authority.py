@@ -233,6 +233,15 @@ class LeaseAuthorityTests(LeaseTestCase):
             lease_expires_at=iso(utcnow()),
             lease_s=900,
         )
+        self.ledger.append(
+            "running",
+            TASK,
+            agent="writer",
+            attempt_id=f"{TASK}-a01",
+            epoch=1,
+            lease_expires_at=iso(utcnow() + timedelta(seconds=900)),
+            lease_s=900,
+        )
         self.assertTrue(dispatcher._renew_lease(TASK, f"{TASK}-a01", 1))
         self.assertEqual(len(self.events("heartbeat")), 1)
 
@@ -246,6 +255,15 @@ class LeaseAuthorityTests(LeaseTestCase):
             epoch=1,
             reason="dispatch",
             attempt_dir=str(self.home / "attempts" / f"{TASK}-a01"),
+            lease_expires_at=iso(utcnow() + timedelta(seconds=900)),
+            lease_s=900,
+        )
+        self.ledger.append(
+            "running",
+            TASK,
+            agent="writer",
+            attempt_id=f"{TASK}-a01",
+            epoch=1,
             lease_expires_at=iso(utcnow() + timedelta(seconds=900)),
             lease_s=900,
         )
