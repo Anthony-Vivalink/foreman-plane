@@ -159,10 +159,10 @@ class BarrierTests(BarrierTestCase):
         seen: dict = {}
         original = Isolation.publish
 
-        def publish(isolation, write_set, seeded=None):
+        def publish(isolation, write_set, seeded=None, **kwargs):
             # the lock of the task must be held **right now**
             seen["lock"] = self.lease_lock_path().exists()
-            return original(isolation, write_set, seeded=seeded)
+            return original(isolation, write_set, seeded=seeded, **kwargs)
 
         Isolation.publish = publish
         self.addCleanup(setattr, Isolation, "publish", original)
@@ -329,9 +329,9 @@ class PublishFailureTests(BarrierTestCase):
         captured: dict = {}
         original = Isolation.publish
 
-        def publish(isolation, write_set, seeded=None):
+        def publish(isolation, write_set, seeded=None, **kwargs):
             captured["write_set"] = write_set
-            return original(isolation, write_set, seeded=seeded)
+            return original(isolation, write_set, seeded=seeded, **kwargs)
 
         Isolation.publish = publish
         self.addCleanup(setattr, Isolation, "publish", original)

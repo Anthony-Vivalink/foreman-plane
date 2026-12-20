@@ -45,6 +45,7 @@ The isolation is two-layered:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -77,6 +78,9 @@ SNAPSHOT_DIRNAME = "snapshot"
 
 #: Sub directory that holds the bytes of a rejected (unauthorised) write.
 REJECT_DIRNAME = "rejected"
+
+#: Sub directory that freezes the accepted bytes before the commit lock.
+FROZEN_DIRNAME = "frozen"
 
 #: A path token of the write set — the same character class the card
 #: contract uses for its paths, with a longer bound (a real path is
@@ -324,7 +328,7 @@ def build_write_set(
             for other in targets:
                 if other is target:
                     continue
-                if other.declared and _is_under(target.final, other.final) and other.final != target.final:
+                if other.declared and _is_under(other.final, target.final) and other.final != target.final:
                     scope = True
                     break
         scoped.append(
@@ -355,6 +359,7 @@ class Isolation:
         self.control_root = self.attempt_dir / CONTROL_DIRNAME
         self.snapshot_root = self.control_root / SNAPSHOT_DIRNAME
         self.reject_root = self.control_root / REJECT_DIRNAME
+        self.frozen_root = self.control_root / FROZEN_DIRNAME
         #: The errors of the last publish (a write that failed).
         self.publish_errors: list[dict] = []
         #: The errors of the last seed (a copy that failed).
@@ -364,6 +369,10 @@ class Isolation:
         #: observation after the publish compares the live target with this
         #: manifest, never with the mutable staged copy.
         self.published_manifest: dict[str, dict] = {}
+        #: R8 — errors of freezing the accepted bytes.
+        self.freeze_errors: list[dict] = []
+        #: R8 — journals recovered by the last publish.
+        self.recovered_journals: list[dict] = []
 
     # ------------------------------------------------------------------
     # the staged copies
@@ -463,6 +472,20 @@ class Isolation:
     # ------------------------------------------------------------------
     # the snapshot (detection of a write that bypassed the isolation)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _stat_fields(path: Path) -> dict | None:
+        """R8 — a cheap ownership credential captured at detection time."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return {
+            "ino": stat.st_ino,
+            "mtime_ns": stat.st_mtime_ns,
+            "ctime_ns": stat.st_ctime_ns,
+            "size": stat.st_size,
+        }
+
     @staticmethod
     def _tree_manifest(root: Path) -> dict[str, str]:
         manifest: dict[str, str] = {}
@@ -566,6 +589,7 @@ class Isolation:
                                 "files": {},
                                 "removed": list(entry.get("manifest") or {}),
                                 "previous_sha256": None,
+                                "owned": True,
                             }
                         )
                     continue
@@ -579,6 +603,7 @@ class Isolation:
                             "files": {},
                             "removed": [],
                             "previous_sha256": None,
+                            "owned": True,
                         }
                     )
                     continue
@@ -591,6 +616,10 @@ class Isolation:
                         if old.get(rel) != digest
                     }
                     removed = [rel for rel in old if rel not in current]
+                    stats = {
+                        rel: self._stat_fields(final / rel)
+                        for rel in files
+                    }
                     changed.append(
                         {
                             "final": target.final,
@@ -600,6 +629,8 @@ class Isolation:
                             "files": files,
                             "removed": removed,
                             "previous_sha256": None,
+                            "owned": True,
+                            "stats": stats,
                         }
                     )
                 continue
@@ -623,6 +654,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                     }
                 )
                 continue
@@ -636,6 +668,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
                     }
                 )
                 continue
@@ -648,6 +681,8 @@ class Isolation:
                         "sha256": digest,
                         "size": len(data),
                         "previous_sha256": entry.get("sha256"),
+                        "owned": True,
+                        "stat": self._stat_fields(final),
                     }
                 )
         return changed
@@ -692,6 +727,14 @@ class Isolation:
             entry = snapshot.get(str(final)) or {}
             auth = authoritative.get(str(final))
             kind = change.get("kind")
+            # R8 — only bytes captured by our own detection carry a
+            # credential.  A change record without it is an unknown author
+            # and must not be rolled back.
+            if change.get("owned") is not True:
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
             if kind == "dir_removed":
                 if final.exists():
                     restored.append(
@@ -724,6 +767,15 @@ class Isolation:
                     except OSError:
                         restored.append(
                             {"final": str(path), "action": "skipped_unreadable"}
+                        )
+                        continue
+                    recorded_stat = (change.get("stats") or {}).get(rel)
+                    if (
+                        not isinstance(recorded_stat, dict)
+                        or self._stat_fields(path) != recorded_stat
+                    ):
+                        restored.append(
+                            {"final": str(path), "action": "skipped_unknown_author"}
                         )
                         continue
                     if auth_files.get(rel) is not None and current == auth_files[rel]:
@@ -784,6 +836,18 @@ class Isolation:
             except OSError:
                 restored.append(
                     {"final": str(final), "action": "skipped_unreadable"}
+                )
+                continue
+            # R8 — the inode/mtime captured by our detection is the
+            # ownership credential.  A later writer, even one that writes
+            # the same digest, replaced the inode and is not rolled back.
+            recorded_stat = change.get("stat")
+            if (
+                not isinstance(recorded_stat, dict)
+                or self._stat_fields(final) != recorded_stat
+            ):
+                restored.append(
+                    {"final": str(final), "action": "skipped_unknown_author"}
                 )
                 continue
             # R7-FIX (M3) — the digest read at detection time is not a
@@ -910,6 +974,166 @@ class Isolation:
         return seeded
 
     # ------------------------------------------------------------------
+    # the frozen accepted bytes (R8 · M1/M2)
+    # ------------------------------------------------------------------
+    def freeze(
+        self, write_set: WriteSet, acceptance: dict | None = None
+    ) -> dict[str, dict]:
+        """Freeze the accepted staged bytes before the commit lock.
+
+        R8 — the body may still be alive while another thread starts the
+        commit.  The commit must publish exactly the bytes that were
+        accepted, not whatever the body happens to leave in the staged
+        area later.  ``freeze`` copies those bytes below ``_control``;
+        ``publish`` reads only from the frozen copies and ``verify_frozen``
+        rejects a commit when the staged bytes changed in the meantime.
+        """
+        self.freeze_errors = []
+        manifest: dict[str, dict] = {}
+        try:
+            if self.frozen_root.exists():
+                shutil.rmtree(self.frozen_root)
+            self.frozen_root.mkdir(parents=True, exist_ok=True)
+            for target in write_set.targets:
+                staged = Path(target.staged)
+                if not staged.exists():
+                    continue
+                if target.scope or staged.is_dir():
+                    if not staged.is_dir():
+                        self.freeze_errors.append(
+                            {"final": target.final, "error": "expected_directory"}
+                        )
+                        continue
+                    copy_root = self.frozen_root / (
+                        "dir-" + _sha256_text(target.final)[:16]
+                    )
+                    copy_root.mkdir(parents=True, exist_ok=True)
+                    files: dict[str, str] = {}
+                    for path in sorted(staged.rglob("*")):
+                        if not path.is_file():
+                            continue
+                        rel = str(path.relative_to(staged))
+                        data = path.read_bytes()
+                        dest = copy_root / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(data)
+                        files[rel] = _sha256_bytes(data)
+                    manifest[target.final] = {
+                        "kind": "dir",
+                        "exists": True,
+                        "files": files,
+                        "copy": str(copy_root),
+                    }
+                else:
+                    data = staged.read_bytes()
+                    copy_path = self.frozen_root / (
+                        "file-" + _sha256_text(target.final)[:16]
+                    )
+                    copy_path.write_bytes(data)
+                    manifest[target.final] = {
+                        "kind": "file",
+                        "exists": True,
+                        "sha256": _sha256_bytes(data),
+                        "size": len(data),
+                        "copy": str(copy_path),
+                    }
+            if acceptance and acceptance.get("path") and acceptance.get("sha256"):
+                acc_path = str(acceptance.get("path"))
+                acc_sha = str(acceptance.get("sha256"))
+                target = next(
+                    (
+                        item
+                        for item in write_set.targets
+                        if item.staged == acc_path or item.final == acc_path
+                    ),
+                    None,
+                )
+                if target is not None:
+                    entry = manifest.get(target.final)
+                    if (
+                        not entry
+                        or entry.get("kind") != "file"
+                        or entry.get("sha256") != acc_sha
+                    ):
+                        self.freeze_errors.append(
+                            {
+                                "final": target.final,
+                                "error": "acceptance_digest_mismatch",
+                                "expected": acc_sha,
+                                "actual": entry.get("sha256") if entry else None,
+                            }
+                        )
+        except OSError as exc:
+            self.freeze_errors.append({"final": "", "error": f"freeze_failed:{exc}"})
+        return manifest
+
+    def verify_frozen(
+        self, write_set: WriteSet, frozen: dict[str, dict] | None
+    ) -> list[dict]:
+        """R8 — compare the current staged bytes with the frozen manifest."""
+        if frozen is None:
+            return []
+        errors: list[dict] = []
+        for target in write_set.targets:
+            staged = Path(target.staged)
+            entry = frozen.get(target.final)
+            if entry is None:
+                if staged.exists():
+                    errors.append(
+                        {
+                            "final": target.final,
+                            "error": "accepted_bytes_changed",
+                            "expected": None,
+                            "actual": "present",
+                        }
+                    )
+                continue
+            if entry.get("kind") == "dir":
+                if not staged.is_dir():
+                    errors.append(
+                        {
+                            "final": target.final,
+                            "error": "accepted_bytes_changed",
+                            "expected": entry.get("files") or {},
+                            "actual": None,
+                        }
+                    )
+                    continue
+                current = self._tree_manifest(staged)
+                expected = entry.get("files") or {}
+                if current != expected:
+                    errors.append(
+                        {
+                            "final": target.final,
+                            "error": "accepted_bytes_changed",
+                            "expected": expected,
+                            "actual": current,
+                        }
+                    )
+                continue
+            try:
+                exists = staged.is_file()
+                data = staged.read_bytes() if exists else b""
+            except OSError:
+                exists = False
+                data = b""
+            actual = _sha256_bytes(data) if exists else None
+            if (
+                not exists
+                or actual != entry.get("sha256")
+                or len(data) != entry.get("size")
+            ):
+                errors.append(
+                    {
+                        "final": target.final,
+                        "error": "accepted_bytes_changed",
+                        "expected": entry.get("sha256"),
+                        "actual": actual,
+                    }
+                )
+        return errors
+
+    # ------------------------------------------------------------------
     # the commit endpoint
     # ------------------------------------------------------------------
     def precheck(
@@ -951,19 +1175,130 @@ class Isolation:
                 errors.append({"final": target.final, "error": "staged_unreadable"})
         return errors
 
-    def publish(self, write_set: WriteSet, seeded: dict[str, str] | None = None) -> list[dict]:
-        """Copy the staged files to the final targets — as one batch.
+    @staticmethod
+    def _journal_payload(
+        meta: dict,
+        ops: list[dict],
+        temps: list[str] | None = None,
+    ) -> dict:
+        return {
+            "meta": dict(meta or {}),
+            "phase": "switching",
+            "ops": ops,
+            "temps": list(temps or []),
+        }
 
-        The full deliverable list is preflighted first: a missing staged
-        file, a reserved target or an unreadable stage blocks the commit
-        **before** any final target changes (R7-FIX · M4).  The final
-        writes are backed up in the control area; if a write or the
-        readback fails, every backup is restored, so a half batch is
-        never visible.
+    def _write_journal(self, path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+
+    def _recover_journal(self, path: Path | None) -> list[dict]:
+        """R8 — finish the rollback of a publish that crashed mid-switch."""
+        recovered: list[dict] = []
+        if path is None or not path.exists():
+            return recovered
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.publish_errors.append(
+                {"final": str(path), "error": f"journal_unreadable:{exc}"}
+            )
+            return recovered
+        ops = payload.get("ops") if isinstance(payload, dict) else None
+        if not isinstance(ops, list):
+            self.publish_errors.append(
+                {"final": str(path), "error": "journal_invalid"}
+            )
+            return recovered
+        failed = False
+        for record in reversed(ops):
+            if not isinstance(record, dict):
+                continue
+            dst = Path(str(record.get("dst") or ""))
+            if not str(dst):
+                continue
+            backup_raw = record.get("backup")
+            backup = Path(str(backup_raw)) if backup_raw else None
+            try:
+                if record.get("existed"):
+                    if record.get("is_dir"):
+                        if not backup or not backup.is_dir():
+                            raise OSError("journal_backup_missing")
+                        if dst.is_symlink() or dst.is_file():
+                            dst.unlink()
+                        elif dst.exists():
+                            shutil.rmtree(dst)
+                        shutil.copytree(backup, dst)
+                        recovered.append({"final": str(dst), "action": "restored"})
+                    else:
+                        if not backup or not backup.is_file():
+                            raise OSError("journal_backup_missing")
+                        data = backup.read_bytes()
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = dst.with_name(
+                            f".foreman-recover-{dst.name}.{os.getpid()}"
+                        )
+                        tmp.write_bytes(data)
+                        os.replace(tmp, dst)
+                        recovered.append({"final": str(dst), "action": "restored"})
+                else:
+                    if dst.is_symlink() or dst.is_file():
+                        dst.unlink()
+                    elif dst.is_dir():
+                        shutil.rmtree(dst)
+                    recovered.append({"final": str(dst), "action": "removed"})
+            except OSError as exc:
+                failed = True
+                self.publish_errors.append(
+                    {
+                        "final": str(dst),
+                        "error": f"journal_recovery_failed:{exc}",
+                    }
+                )
+        for raw in payload.get("temps") or []:
+            try:
+                Path(str(raw)).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not failed:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.publish_errors.append(
+                    {"final": str(path), "error": f"journal_unlink_failed:{exc}"}
+                )
+        return recovered
+
+    def publish(
+        self,
+        write_set: WriteSet,
+        seeded: dict[str, str] | None = None,
+        frozen: dict[str, dict] | None = None,
+        journal_path: str | os.PathLike[str] | None = None,
+        journal_meta: dict | None = None,
+    ) -> list[dict]:
+        """Copy the accepted bytes to the final targets — as one batch.
+
+        R8 — the bytes come from the frozen accepted copies when present,
+        so a still-running body cannot change what is published.  A write
+        journal is written before the first ``os.replace``; a crash leaves
+        it behind and the next publish of the same task rolls the partial
+        batch back before trying again.
         """
         seeded = seeded or {}
+        journal_meta = journal_meta or {}
         self.publish_errors = []
         self.published_manifest = {}
+        self.recovered_journals = []
+        jpath = Path(journal_path) if journal_path else None
+        self.recovered_journals = self._recover_journal(jpath)
+        if self.publish_errors:
+            return []
         errors = self.precheck(write_set, seeded)
         if errors:
             self.publish_errors = errors
@@ -974,6 +1309,36 @@ class Isolation:
             for target in write_set.targets:
                 staged = Path(target.staged)
                 final = Path(target.final)
+                if frozen is not None:
+                    entry = frozen.get(target.final)
+                    if entry is None:
+                        continue  # absent at acceptance time
+                    if target.scope or entry.get("kind") == "dir":
+                        files = entry.get("files") or {}
+                        if not files:
+                            continue
+                        copy_root = Path(str(entry.get("copy") or ""))
+                        items: list[tuple[Path, bytes, str | None]] = []
+                        for rel in sorted(files):
+                            data = (copy_root / rel).read_bytes()
+                            digest = _sha256_bytes(data)
+                            if digest != files[rel]:
+                                raise OSError(f"frozen_verify_mismatch:{rel}")
+                            if seeded.get(f"{target.staged}::{rel}") == digest:
+                                continue
+                            items.append((final / rel, data, rel))
+                        if items:
+                            plan.append((target, "dir", items))
+                    else:
+                        copy_path = Path(str(entry.get("copy") or ""))
+                        data = copy_path.read_bytes()
+                        digest = _sha256_bytes(data)
+                        if entry.get("sha256") and digest != entry.get("sha256"):
+                            raise OSError("frozen_verify_mismatch")
+                        if seeded.get(target.staged) == digest:
+                            continue
+                        plan.append((target, "file", [(final, data, None)]))
+                    continue
                 if not staged.exists():
                     continue  # optional scope target
                 if target.staged in seeded and staged.is_file():
@@ -985,7 +1350,7 @@ class Isolation:
                             {"final": target.final, "error": "expected_directory"}
                         )
                         continue
-                    items: list[tuple[Path, bytes, str | None]] = []
+                    items = []
                     for path in sorted(staged.rglob("*")):
                         if not path.is_file():
                             continue
@@ -1009,13 +1374,21 @@ class Isolation:
 
         backup_root = self.control_root / "publish-backup"
         backups: list[dict] = []
+        all_ops: list[tuple[Path, bytes, str | None]] = [
+            item for _, _, items in plan for item in items
+        ]
 
         def backup(dst: Path) -> None:
-            record: dict = {"dst": dst, "existed": False, "is_dir": False, "backup": None}
-            if dst.exists():
+            record: dict = {
+                "dst": dst,
+                "existed": False,
+                "is_dir": False,
+                "backup": None,
+            }
+            if dst.exists() or dst.is_symlink():
                 record["existed"] = True
                 record["is_dir"] = dst.is_dir()
-                if dst.is_file():
+                if dst.is_file() or dst.is_symlink():
                     backup_root.mkdir(parents=True, exist_ok=True)
                     copy = backup_root / f"{len(backups)}-{dst.name}"
                     copy.write_bytes(dst.read_bytes())
@@ -1027,49 +1400,142 @@ class Isolation:
                     record["backup"] = copy
             backups.append(record)
 
-        def rollback() -> None:
+        def rollback() -> list[dict]:
+            rollback_errors: list[dict] = []
             for record in reversed(backups):
                 dst = record["dst"]
                 try:
                     if record["existed"]:
                         if record["is_dir"]:
-                            shutil.copytree(record["backup"], dst, dirs_exist_ok=True)
+                            if dst.is_symlink() or dst.is_file():
+                                dst.unlink()
+                            elif dst.exists():
+                                shutil.rmtree(dst)
+                            shutil.copytree(record["backup"], dst)
                         else:
                             dst.parent.mkdir(parents=True, exist_ok=True)
-                            dst.write_bytes(record["backup"].read_bytes())
+                            data = record["backup"].read_bytes()
+                            tmp = dst.with_name(
+                                f".foreman-rollback-{dst.name}.{os.getpid()}"
+                            )
+                            tmp.write_bytes(data)
+                            os.replace(tmp, dst)
                     else:
                         if dst.is_dir():
                             shutil.rmtree(dst)
                         elif dst.exists() or dst.is_symlink():
                             dst.unlink()
+                except OSError as exc:
+                    error = {
+                        "final": str(dst),
+                        "error": f"rollback_failed:{exc}",
+                    }
+                    rollback_errors.append(error)
+                    self.publish_errors.append(error)
+            return rollback_errors
+
+        if backup_root.exists():
+            try:
+                shutil.rmtree(backup_root)
+            except OSError as exc:
+                self.publish_errors.append(
+                    {"final": "", "error": f"backup_cleanup_failed:{exc}"}
+                )
+                return []
+        try:
+            for dst, _data, _rel in all_ops:
+                backup(dst)
+        except OSError as exc:
+            self.publish_errors.append({"final": "", "error": f"backup_failed:{exc}"})
+            return []
+
+        journal: dict | None = None
+        journal_ops = [
+            {
+                "dst": str(record["dst"]),
+                "existed": bool(record["existed"]),
+                "is_dir": bool(record["is_dir"]),
+                "backup": str(record["backup"]) if record["backup"] else None,
+            }
+            for record in backups
+        ]
+        if jpath is not None:
+            journal = self._journal_payload(journal_meta, journal_ops)
+            try:
+                self._write_journal(jpath, journal)
+            except OSError as exc:
+                self.publish_errors.append(
+                    {"final": str(jpath), "error": f"journal_write_failed:{exc}"}
+                )
+                return []
+
+        pending: list[tuple[Path, Path, bytes, str | None]] = []
+        try:
+            for index, (dst, data, rel) in enumerate(all_ops):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(
+                    f".foreman-publish-{dst.name}.{os.getpid()}.{index}"
+                )
+                tmp.write_bytes(data)
+                pending.append((tmp, dst, data, rel))
+        except BaseException as exc:
+            for tmp, _dst, _data, _rel in pending:
+                try:
+                    tmp.unlink(missing_ok=True)
                 except OSError:
-                    continue
+                    pass
+            self.publish_errors.append(
+                {"final": "", "error": f"staging_failed:{exc}"}
+            )
+            if jpath is not None:
+                try:
+                    jpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return []
+
+        if journal is not None:
+            journal["temps"] = [str(tmp) for tmp, _d, _b, _r in pending]
+            try:
+                self._write_journal(jpath, journal)
+            except OSError as exc:
+                for tmp, _dst, _data, _rel in pending:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                try:
+                    jpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.publish_errors.append(
+                    {"final": str(jpath), "error": f"journal_write_failed:{exc}"}
+                )
+                return []
 
         published: list[dict] = []
         try:
+            for tmp, dst, data, _rel in pending:
+                os.replace(tmp, dst)
+                try:
+                    observed = _sha256_bytes(dst.read_bytes())
+                except OSError:
+                    observed = None
+                digest = _sha256_bytes(data)
+                if observed != digest:
+                    raise OSError(f"verify_mismatch:{dst}")
             for target, kind, items in plan:
-                files: list[dict] = []
-                for dst, data, rel in items:
-                    backup(dst)
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = dst.with_name(f".foreman-publish-{dst.name}.{os.getpid()}")
-                    tmp.write_bytes(data)
-                    os.replace(tmp, dst)
-                    try:
-                        observed = _sha256_bytes(dst.read_bytes())
-                    except OSError:
-                        observed = None
-                    digest = _sha256_bytes(data)
-                    if observed != digest:
-                        raise OSError(f"verify_mismatch:{dst}")
-                    files.append(
-                        {
-                            "rel": rel,
-                            "sha256": digest,
-                            "size": len(data),
-                            "verified": True,
-                        }
-                    )
+                files = [
+                    {
+                        "rel": rel,
+                        "sha256": _sha256_bytes(data),
+                        "size": len(data),
+                        "verified": True,
+                    }
+                    for _dst, data, rel in items
+                ]
                 if kind == "file":
                     item = files[0]
                     published.append(
@@ -1092,10 +1558,41 @@ class Isolation:
                             "verified": True,
                         }
                     )
-        except OSError as exc:
-            self.publish_errors.append({"final": "", "error": str(exc)})
-            rollback()
+        except BaseException as exc:
+            self.publish_errors.append(
+                {"final": "", "error": f"publish_failed:{exc}"}
+            )
+            rollback_errors = rollback()
+            for tmp, _dst, _data, _rel in pending:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if jpath is not None and not rollback_errors:
+                try:
+                    jpath.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    self.publish_errors.append(
+                        {
+                            "final": str(jpath),
+                            "error": f"journal_unlink_failed:{unlink_exc}",
+                        }
+                    )
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             return []
+
+        # On success the journal must disappear before any later commit:
+        # a stale journal would otherwise roll a good batch back.
+        if jpath is not None:
+            try:
+                jpath.unlink(missing_ok=True)
+            except OSError as exc:
+                self.publish_errors.append(
+                    {"final": str(jpath), "error": f"journal_unlink_failed:{exc}"}
+                )
+                rollback()
+                return []
 
         # the immutable manifest of the final state, captured under the
         # commit lock: the observation compares against this, not against

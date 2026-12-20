@@ -28,6 +28,7 @@ import errno
 import hashlib
 import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -371,6 +372,41 @@ class TaskIdGuard:
         return outcome
 
 
+def _unlink_if_same(path: Path, raw: bytes | None) -> None:
+    """Remove ``path`` only when it still holds the exact stale bytes.
+
+    R8-FIX (M5) — compare-then-unlink was a TOCTOU race: another guard
+    could replace the stale file between ``read_bytes`` and ``unlink``
+    and lose its fresh lock.  Rename the inspected file aside first
+    (atomic on POSIX), verify the bytes, and put it back when it was a
+    successor's lock.
+    """
+    if raw is None:
+        return
+    tmp = path.with_name(f".{path.name}.stale-{os.getpid()}-{threading.get_ident()}")
+    try:
+        os.rename(path, tmp)
+    except OSError:
+        return
+    try:
+        current = tmp.read_bytes()
+    except OSError:
+        current = None
+    if current == raw:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        if not path.exists():
+            os.rename(tmp, path)
+        else:
+            tmp.unlink()
+    except OSError:
+        pass
+
+
 # ----------------------------------------------------------------------
 # resource guard
 # ----------------------------------------------------------------------
@@ -403,8 +439,12 @@ class ResourceGuard:
         self.stale_after_s = stale_after_s
         # resource key -> lock path (the locks this instance holds)
         self._held: dict[str, Path] = {}
-        # depth of the namespace lock this instance holds (R7-FIX · M5)
-        self._namespace_depth = 0
+        # R8-FIX (M5) — the namespace lock is held per **thread**, not per
+        # guard instance.  ``ResourceGuard`` is shared by every dispatch of
+        # the plane; an instance-level depth let a second thread of the
+        # same process believe it already held the namespace and enter
+        # while the first thread was between the scan and the creation.
+        self._local = threading.local()
 
     @property
     def enabled(self) -> bool:
@@ -505,14 +545,15 @@ class ResourceGuard:
         if not self.enabled:
             yield False
             return
-        if self._namespace_depth:
-            # we already hold the namespace — the scan and the creation
-            # of this guard are atomic with respect to the other guards
-            self._namespace_depth += 1
+        depth = getattr(self._local, "namespace_depth", 0)
+        if depth:
+            # this **thread** already holds the namespace — the scan and
+            # the creation are atomic with respect to other guards
+            self._local.namespace_depth = depth + 1
             try:
                 yield True
             finally:
-                self._namespace_depth -= 1
+                self._local.namespace_depth = depth
             return
         lock_dir = Path(str(self.settings.lock_dir))
         path = lock_dir / ".resource-namespace.lock"
@@ -529,13 +570,7 @@ class ResourceGuard:
                 except OSError:
                     raw = None
                 if self._is_stale(path):
-                    try:
-                        # Only remove the exact bytes we inspected: another
-                        # guard may have replaced the stale lock already.
-                        if raw is not None and path.read_bytes() == raw:
-                            path.unlink()
-                    except OSError:
-                        pass
+                    _unlink_if_same(path, raw)
                     continue
                 if time.monotonic() >= deadline:
                     break
@@ -550,15 +585,18 @@ class ResourceGuard:
                     )
                 acquired = True
                 break
-        self._namespace_depth = 1
+        self._local.namespace_depth = 1
         try:
             yield acquired
         finally:
-            self._namespace_depth = 0
+            self._local.namespace_depth = 0
             if acquired:
                 try:
-                    path.unlink()
-                except OSError:
+                    # only remove the namespace lock we wrote
+                    content = json.loads(path.read_text(encoding="utf-8"))
+                    if content.get("pid") == os.getpid():
+                        path.unlink()
+                except (OSError, ValueError):
                     pass
 
     def acquire(self, resource: str, *, owner: str | None = None) -> Path | None:
@@ -608,14 +646,25 @@ class ResourceGuard:
                 except FileExistsError:
                     if self._is_stale(path):
                         try:
-                            path.unlink()
+                            raw = path.read_bytes()
                         except OSError:
-                            pass
+                            raw = None
+                        _unlink_if_same(path, raw)
                         continue
                     raise GuardError(f"resource_busy:{resource}") from None
                 else:
-                    with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                        stream.write(payload)
+                    try:
+                        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                            stream.write(payload)
+                    except BaseException:
+                        # R8-FIX (M5) — a lock we created but whose payload
+                        # could not be written is not a held lock: remove it
+                        # immediately instead of leaving a half-written file.
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                        raise
                     self._held[str(resource)] = path
                     return path
             raise GuardError(f"resource_busy:{resource}")

@@ -139,7 +139,13 @@ class M1FinalisationTests(R7TestCase):
         self.assertEqual(self.events("done"), [])
         self.assertTrue(self.events("superseded"))
 
-    def test_a_cancel_after_the_commit_discards_the_receipt(self) -> None:
+    def test_a_cancel_after_the_commit_cannot_discard_the_receipt(self) -> None:
+        """R8 — commit and receipt share the task lock.
+
+        A cancel that arrives after the commit released its lock can no
+        longer split the publish from its receipt: the done event was
+        written while the lock was still held.
+        """
         body = _Body()
         dispatcher = self.dispatcher(body)
         final = self.production / "late-cancel.md"
@@ -155,9 +161,9 @@ class M1FinalisationTests(R7TestCase):
 
         self.assertEqual(receipt.get("commit"), "published", receipt)
         self.assertTrue(final.exists())
-        self.assertEqual(self.events("done"), [])
-        self.assertTrue(self.events("superseded"))
-        self.assertFalse(receipt.get("ok"), receipt)
+        self.assertTrue(self.events("done"))
+        self.assertFalse(self.events("superseded"))
+        self.assertTrue(receipt.get("ok"), receipt)
 
 
 class M2LeaseTests(R7TestCase):

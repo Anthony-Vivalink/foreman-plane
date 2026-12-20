@@ -738,11 +738,16 @@ class Runner:
         for the leader — a child that ignores ``SIGTERM`` is killed, and
         the pids that survived are returned as evidence.
         """
-        pgid = None
+        # R8 — the leader may already be reaped when this runs (the
+        # normal communicate() path).  It was started with a new session,
+        # so its pid is also its process-group id; never fall back to
+        # None (which silently skipped killpg and /proc enumeration).
         try:
             pgid = os.getpgid(proc.pid)
-        except OSError:  # pragma: no cover - defensive
-            pgid = None
+        except OSError:
+            pgid = proc.pid if proc.pid > 1 else None
+        if pgid is None or pgid <= 1:
+            pgid = proc.pid if proc.pid > 1 else None
         own_group = os.getpgid(0) if hasattr(os, "getpgid") else None
 
         def _signal(sig: int) -> None:
@@ -1388,6 +1393,7 @@ class Dispatcher:
         """Append-only machine readable copy of one emitted alert."""
         payload = {
             "task_id": record.get("task_id"),
+            "attempt_id": record.get("attempt_id"),
             "verdict": record.get("verdict"),
             "acceptance_reason": record.get("acceptance_reason"),
             "acceptance_reason_category": record.get("acceptance_reason_category"),
@@ -1398,12 +1404,27 @@ class Dispatcher:
             "failure_reason": record.get("failure_reason"),
             "stderr_tail": record.get("stderr_tail"),
             "exit_code": record.get("exit_code"),
+            "timed_out": record.get("timed_out"),
+            "commit_reason": record.get("commit_reason"),
         }
         try:
             with open(self.config.home / FAIL_ALERT_QUEUE_FILE, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        except OSError as exc:
+            # R8 — a queue write failure must leave evidence instead of
+            # disappearing silently.  The ledger event still exists, and
+            # this second event records why the machine copy is missing.
+            try:
+                self.ledger.append(
+                    "fail_alert_queue_error",
+                    record.get("task_id"),
+                    error=str(exc),
+                    alert_ts=record.get("ts"),
+                    attempt_id=record.get("attempt_id"),
+                    actor=record.get("actor"),
+                )
+            except Exception:
+                pass
 
     def _fail_alert(
         self,
@@ -1985,80 +2006,21 @@ class Dispatcher:
             ):
                 model_gate_ok = False
 
-            # --- R5-FIX: the commit endpoint --------------------------
-            # The only place that writes a final target of the write set.
-            # R7-FIX (M4): the execution result, the acceptance verdict and
-            # the complete staged deliverable list are passed in; the
-            # endpoint publishes only a fully verified batch.
-            commit_fields = self._commit_isolation(
-                card,
-                attempt_id,
-                epoch,
+            # --- R8: freeze the accepted bytes before the switch ------
+            # The commit reads the frozen copy, never the staged file that
+            # could be changed while the commit is waiting for its lock.
+            frozen_manifest = isolation.freeze(
                 write_set,
-                isolation,
-                isolation_snapshot,
-                utcnow(),
-                actor=who,
-                seeded=seeded_copies,
-                execution=result,
-                acceptance=acceptance,
-                precheck=(
-                    model_gate_ok,
-                    "model_evidence_unverified" if not model_gate_ok else "ok",
-                ),
+                acceptance={"path": acceptance.path, "sha256": acceptance.sha256},
             )
-            guard_fields.update(commit_fields)
-
-            # R7-FIX (M4) — a commit that failed or was refused is **not**
-            # a pass: the receipt closes the task only when the accepted
-            # version was published completely.  A rejected generation is
-            # a superseded late receipt (its done event has no verdict);
-            # everything else is a red done.
+            commit_fields: dict[str, Any] = {}
+            commit_state = ""
             commit_failed_note = ""
             commit_superseded_reason = ""
-            commit_state = commit_fields.get("commit")
-            commit_superseded_reasons = (
-                "lease_lost",
-                "epoch_moved",
-                "not_the_owner",
-                "task_cancelled",
-                "task_done",
-                "task_stale",
-            )
-            if commit_state == "rejected" and commit_fields.get("commit_reason") in commit_superseded_reasons:
-                # A late receipt of a generation that lost the plane is
-                # superseded, not a red result of the current attempt.
-                commit_superseded_reason = commit_fields.get("commit_reason") or ""
-            elif commit_state in ("failed", "rejected"):
-                acceptance_ok = False
-                verdict = "fail"
-                if commit_state == "failed":
-                    commit_failed_note = (
-                        f"the commit failed ({commit_fields.get('commit_reason')}) — "
-                        "the attempt did not write the final target"
-                    )
-                else:
-                    commit_failed_note = (
-                        f"the write was refused ({commit_fields.get('commit_reason')}) — "
-                        "nothing was published"
-                    )
-            # R7-FIX: the alert must be red when the commit did not take
-            # effect, but its category (the acceptance reason) stays the
-            # real one; the commit failure travels as extra evidence.
-            alert_acceptance = acceptance
-            if commit_state in ("failed", "rejected") and not commit_superseded_reason:
-                alert_acceptance = replace(acceptance, ok=False)
-
-            # The race: the task was cancelled (or a newer attempt took over)
-            # while the worker was still running.  R7-FIX (M1): the terminal
-            # event is appended under the same task lock as the cancel and
-            # the commit.  The lock is acquired *after* the commit released
-            # its own, and the state is re-read inside it, so a cancel that
-            # lands between the commit and the receipt can never be
-            # overwritten by a stale ``done``.
             superseded = False
             superseded_reason = None
-            terminal_fields: dict[str, Any] = {}
+            alert_acceptance = acceptance
+            terminal_appended = False
 
             def append_terminal() -> None:
                 self.ledger.append(
@@ -2077,6 +2039,7 @@ class Dispatcher:
                     acceptance_size=alert_acceptance.size_bytes,
                     acceptance_checks=alert_acceptance.checks,
                     stderr_tail=_tail(result.stderr, 500),
+                    residual_pids=list(result.residual_pids),
                     attempts=attempts,
                     completed_steps=list(completed),
                     attempt_id=attempt_id,
@@ -2090,39 +2053,110 @@ class Dispatcher:
                     **guard_fields,
                 )
 
-            with self._lease_lock(card.task_id) as final_locked:
-                if not final_locked:
-                    # Fail closed: without the task lock no receipt may
-                    # close the task.  A late/superseded record is harmless.
-                    superseded = True
-                    superseded_reason = "finalize_lock_busy"
-                else:
-                    superseded, superseded_reason = self._superseded(
-                        card.task_id, epoch
+            def settle_commit(values: dict[str, Any]) -> None:
+                """R8 — close the receipt under the **same** task lock as the commit."""
+                nonlocal acceptance_ok, verdict, alert_acceptance
+                nonlocal commit_state, commit_failed_note, commit_superseded_reason
+                nonlocal superseded, superseded_reason, terminal_appended
+                guard_fields.update(values)
+                commit_state = str(values.get("commit") or "")
+                commit_failed_note = ""
+                commit_superseded_reason = ""
+                commit_superseded_reasons = (
+                    "lease_lost",
+                    "epoch_moved",
+                    "not_the_owner",
+                    "task_cancelled",
+                    "task_done",
+                    "task_stale",
+                )
+                if (
+                    commit_state == "rejected"
+                    and values.get("commit_reason") in commit_superseded_reasons
+                ):
+                    commit_superseded_reason = str(
+                        values.get("commit_reason") or ""
                     )
-                    if lease_lost and not superseded:
-                        superseded = True
-                        superseded_reason = "lease_lost_to_new_attempt"
-                    if commit_superseded_reason and not superseded:
-                        superseded = True
-                        superseded_reason = (
-                            f"commit_refused_{commit_superseded_reason}"
+                elif commit_state in ("failed", "rejected"):
+                    acceptance_ok = False
+                    verdict = "fail"
+                    if commit_state == "failed":
+                        commit_failed_note = (
+                            f"the commit failed ({values.get('commit_reason')}) — "
+                            "the attempt did not write the final target"
                         )
-                    # --- R3-FIX: did the live run package change under us? ---
-                    # The order itself is unaffected (it runs the pinned copies
-                    # and the plane runs the code it imported), so the drift is
-                    # reported as evidence instead of failing the verdict.
-                    release_drift = None
-                    if release_outcome is not None:
-                        release_drift = self.release_guard.check_drift(release_outcome)
-                        if release_drift:
-                            guard_fields["release_drift"] = release_drift
-                    append_terminal()
-
-            # A busy finalize lock is rare (a crash left the lock behind);
-            # write only the superseded receipt, never a done.
-            if superseded_reason == "finalize_lock_busy":
+                    else:
+                        commit_failed_note = (
+                            f"the write was refused ({values.get('commit_reason')}) — "
+                            "nothing was published"
+                        )
+                alert_acceptance = acceptance
+                if commit_state in ("failed", "rejected") and not commit_superseded_reason:
+                    alert_acceptance = replace(acceptance, ok=False)
+                superseded, superseded_reason = self._superseded(
+                    card.task_id, epoch
+                )
+                if lease_lost and not superseded:
+                    superseded = True
+                    superseded_reason = "lease_lost_to_new_attempt"
+                if commit_superseded_reason and not superseded:
+                    superseded = True
+                    superseded_reason = (
+                        f"commit_refused_{commit_superseded_reason}"
+                    )
+                if release_outcome is not None:
+                    release_drift = self.release_guard.check_drift(release_outcome)
+                    if release_drift:
+                        guard_fields["release_drift"] = release_drift
                 append_terminal()
+                terminal_appended = True
+
+            # --- R5-FIX: the commit endpoint --------------------------
+            # The only place that writes a final target of the write set.
+            # R7-FIX (M4): the execution result, the acceptance verdict and
+            # the complete staged deliverable list are passed in; the
+            # endpoint publishes only a fully verified batch.
+            # R8: commit and terminal receipt share one task-lock hold.
+            commit_fields = self._commit_isolation(
+                card,
+                attempt_id,
+                epoch,
+                write_set,
+                isolation,
+                isolation_snapshot,
+                utcnow(),
+                actor=who,
+                seeded=seeded_copies,
+                execution=result,
+                acceptance=acceptance,
+                precheck=(
+                    model_gate_ok and not isolation.freeze_errors,
+                    "freeze_failed"
+                    if isolation.freeze_errors
+                    else (
+                        "model_evidence_unverified"
+                        if not model_gate_ok
+                        else "ok"
+                    ),
+                ),
+                frozen=frozen_manifest,
+                finalize=settle_commit,
+            )
+            guard_fields.update(commit_fields)
+            if (
+                commit_fields.get("commit") == "rejected"
+                and commit_fields.get("commit_reason") == "task_lock_busy"
+            ):
+                # R8 — a busy lock never touches final and is not a lease
+                # loss; it only means this attempt cannot close the task.
+                commit_state = "rejected"
+                superseded = True
+                superseded_reason = "commit_lock_busy"
+                terminal_appended = False
+            elif not terminal_appended:
+                # Defensive: an un-finalized commit must never publish done.
+                superseded = True
+                superseded_reason = "commit_lock_busy"
 
             # --- step 2b: fail_alert right after a red done (24h dedup) ---
             # A receipt of an attempt that lost the plane is not the result
@@ -2170,6 +2204,7 @@ class Dispatcher:
                 "exit_code": result.exit_code,
                 "duration_s": round(result.duration_s, 3),
                 "timed_out": result.timed_out,
+                "residual_pids": list(result.residual_pids),
                 "stderr": _tail(result.stderr),
                 "notes": notes,
                 # --- v0.3.0 ---
@@ -2304,6 +2339,11 @@ class Dispatcher:
             self._mark_lease_lost(task_id, epoch, reason)
         return False, reason
 
+    def _commit_journal_path(self, task_id: str) -> Path:
+        """R8 — the durable write journal of a task's commit."""
+        key = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:24]
+        return Path(self.config.home) / "commits" / f"{key}.json"
+
     def _commit_isolation(
         self,
         card: TaskCard,
@@ -2318,25 +2358,16 @@ class Dispatcher:
         execution: RunResult | None = None,
         acceptance: Any | None = None,
         precheck: tuple[bool, str] | None = None,
+        frozen: dict[str, dict] | None = None,
+        finalize: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Publish the staged files — or refuse and roll back.
+        """Publish the accepted bytes — or refuse and roll back.
 
-        This is the **only** place where a final target of the write set
-        is written.  The staged files are published when the attempt is
-        still allowed to write (see :meth:`_commit_admission`).
-
-        A body that ignored the isolation and wrote a final target
-        directly is detected with the snapshot that was taken before the
-        body started.  When the attempt may not write, that direct write
-        is **rolled back**: the final target carries zero bytes of the
-        old generation.
-
-        R7-FIX (M4) — the endpoint receives the **result of the
-        execution** and the **verdict of the acceptance**: a run that
-        failed or an artefact that does not satisfy the acceptance is
-        never published.  The old code published first and checked the
-        acceptance afterwards, so a failed run could still reach the
-        production tree.
+        R8 — the commit, the terminal receipt and the journal recovery all
+        happen under the task lock.  A busy lock is *not* a lease loss and
+        never touches a final target; it returns immediately.  The bytes
+        are read from the published frozen copy, never from the mutable
+        staged area.
         """
         fields: dict[str, Any] = {
             "commit": "skipped",
@@ -2346,28 +2377,29 @@ class Dispatcher:
             "rolled_back": [],
             "rejected": [],
         }
-        if write_set.empty:
-            return fields
 
-        # R6-FIX (item 3 · M4) — the **barrier**: the admission check and
-        # the publish happen under the **same** task lock.  The old code
-        # released the lock after the check and published afterwards — a
-        # new generation could take over in between and the old writer
-        # published its bytes into a target that belonged to the new one.
-        # With the barrier the check and the write are one atomic step
-        # and the commit is bound to the receipt of this attempt.
+        def finish(values: dict[str, Any]) -> dict[str, Any]:
+            if finalize is not None:
+                finalize(values)
+            return values
+
         with self._lease_lock(card.task_id) as locked:
-            # R7-FIX (M1/M2) — the moment is taken **inside** the lock and
-            # the admission is re-evaluated on the fresh state; a stale
-            # decision taken before waiting for the lock is never used.
             effective_moment = utcnow()
             if not locked:
-                authorised, reason = False, "task_lock_busy"
-                self._mark_lease_lost(card.task_id, epoch, "commit_lock_busy")
-            else:
-                authorised, reason = self._commit_admission_locked(
-                    card.task_id, attempt_id, epoch, effective_moment
+                # R8 — fail closed without touching final, without a
+                # rollback and without marking the lease lost: the lock
+                # might be held by a slow but healthy operation.
+                fields.update(
+                    {
+                        "commit": "rejected",
+                        "commit_reason": "task_lock_busy",
+                        "commit_barrier": False,
+                    }
                 )
+                return fields
+            authorised, reason = self._commit_admission_locked(
+                card.task_id, attempt_id, epoch, effective_moment
+            )
             changes = isolation.detect_changes(write_set, snapshot)
             fields["direct_writes"] = changes
             fields["commit_barrier"] = True
@@ -2375,18 +2407,20 @@ class Dispatcher:
             authoritative: dict[str, object] = dict(auth_files)
             authoritative.update(auth_dirs)
 
-            # R7-FIX (M4) — precheck the execution, the acceptance and the
-            # full staged deliverable list **before** touching a final
-            # target.  A failed run or an incomplete stage is never
-            # published.
             gate_ok, gate_reason = precheck or (True, "ok")
             if execution is not None:
                 if execution.timed_out:
                     gate_ok, gate_reason = False, "execution_timed_out"
-                elif execution.exit_code != 0:
-                    gate_ok, gate_reason = False, "execution_failed"
                 elif execution.residual_pids:
+                    # R8 — surviving processes are the more specific
+                    # evidence; they also prevent any retry.
                     gate_ok, gate_reason = False, "process_tree_residual"
+                elif execution.exit_code != 0 and not (
+                    acceptance is not None
+                    and acceptance.ok is True
+                    and "exit_code=" in str(card.acceptance or "")
+                ):
+                    gate_ok, gate_reason = False, "execution_failed"
             if acceptance is not None and acceptance.ok is not True:
                 gate_ok, gate_reason = False, acceptance.reason or "acceptance_failed"
             stage_errors = (
@@ -2396,12 +2430,11 @@ class Dispatcher:
                 gate_ok, gate_reason = False, "staged_incomplete"
             if isolation.seed_errors:
                 gate_ok, gate_reason = False, "seed_failed"
+            accepted_errors = isolation.verify_frozen(write_set, frozen)
+            if accepted_errors:
+                gate_ok, gate_reason = False, "accepted_bytes_changed"
 
             if not authorised:
-                # R6-FIX (M3) / R7-FIX — quarantine before the rollback;
-                # never touch a target whose current digest is a version
-                # this task actually published (the winner) or whose
-                # author is unknown.
                 evidence = isolation.quarantine(changes)
                 rolled_back = isolation.restore(
                     write_set, snapshot, changes, authoritative=authoritative
@@ -2428,7 +2461,7 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
-                return fields
+                return finish(fields)
 
             if not gate_ok:
                 evidence = isolation.quarantine(changes)
@@ -2444,6 +2477,8 @@ class Dispatcher:
                         "stage_errors": stage_errors,
                     }
                 )
+                if accepted_errors:
+                    fields["accepted_errors"] = accepted_errors
                 if gate_reason != "model_evidence_unverified":
                     self.ledger.append(
                         "write_failed",
@@ -2459,9 +2494,23 @@ class Dispatcher:
                         ],
                         actor=actor,
                     )
-                return fields
+                return finish(fields)
 
-            published = isolation.publish(write_set, seeded=seeded)
+            if write_set.empty:
+                return finish(fields)
+
+            journal_path = self._commit_journal_path(card.task_id)
+            published = isolation.publish(
+                write_set,
+                seeded=seeded,
+                frozen=frozen,
+                journal_path=journal_path,
+                journal_meta={
+                    "task_id": card.task_id,
+                    "attempt_id": attempt_id,
+                    "epoch": epoch,
+                },
+            )
             errors = list(isolation.publish_errors)
             fields.update(
                 {
@@ -2469,19 +2518,18 @@ class Dispatcher:
                     "commit_reason": reason,
                     "published": published,
                     "publish_errors": errors,
+                    "recovered_journals": list(isolation.recovered_journals),
                 }
             )
             if errors:
                 fields["commit"] = "failed"
                 fields["commit_reason"] = "publish_failed"
-                # A failed publish must leave *no* half batch and no direct
-                # write of this generation behind either.  ``publish`` has
-                # already rolled its own backups back; verify the whole
-                # write set once more and restore unknown-byte changes.
                 publish_changes = isolation.detect_changes(write_set, snapshot)
                 evidence = isolation.quarantine(publish_changes)
                 rolled_back = isolation.restore(
-                    write_set, snapshot, publish_changes,
+                    write_set,
+                    snapshot,
+                    publish_changes,
                     authoritative=authoritative,
                 )
                 fields.update(
@@ -2505,11 +2553,8 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
-                return fields
+                return finish(fields)
 
-            # R7-FIX (M4) — the immutable published version is recorded
-            # inside the lock; a later rejected generation can tell a
-            # published winner from an unknown author.
             manifest = dict(isolation.published_manifest)
             version: dict[str, Any] = {"files": {}, "dirs": {}}
             for final, entry in manifest.items():
@@ -2521,7 +2566,6 @@ class Dispatcher:
                         "sha256": entry.get("sha256"),
                     }
             fields["published_version"] = version
-            # observe inside the same lock, against the immutable manifest
             observed = self._observe_targets(write_set, manifest)
             fields["observed"] = observed
             mismatch = [item for item in observed if item.get("mismatch")]
@@ -2541,7 +2585,7 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
-                return fields
+                return finish(fields)
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id
             self._record_published_version(
@@ -2560,7 +2604,7 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
-            return fields
+            return finish(fields)
 
     # ------------------------------------------------------------------
     def _authority_path(self, task_id: str) -> Path:
@@ -3047,17 +3091,65 @@ class Dispatcher:
             return False, "lease_expired", state
         return True, "ok", state
 
+    def _lease_loss_path(self, task_id: str, epoch: int) -> Path:
+        """R8 — durable marker of a lost lease, shared by every instance."""
+        key = hashlib.sha256(
+            f"{task_id}:{int(epoch)}".encode("utf-8")
+        ).hexdigest()[:24]
+        return Path(self.config.home) / "lease_loss" / f"{key}.json"
+
     def _lease_is_lost(self, task_id: str | None, epoch: int | None) -> bool:
         """True when this generation lost its lease (irreversible)."""
         if not task_id or epoch is None:
             return False
-        return (str(task_id), int(epoch)) in self._lease_lost
+        if (str(task_id), int(epoch)) in self._lease_lost:
+            return True
+        path = self._lease_loss_path(str(task_id), int(epoch))
+        try:
+            if not path.exists():
+                return False
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            # A marker we cannot read fails closed: the generation may
+            # not regain authority merely because the disk is unreadable.
+            return path.exists()
+        return (
+            str(raw.get("task_id")) == str(task_id)
+            and raw.get("epoch") == int(epoch)
+        )
 
     def _mark_lease_lost(self, task_id: str | None, epoch: int | None, reason: str) -> None:
-        """Remember the loss of the lease — it can never be taken back."""
+        """Remember the loss of the lease — it can never be taken back.
+
+        R8 — the marker is written under ``${FOREMAN_HOME}/lease_loss``
+        atomically, so another Dispatcher instance reading the same home
+        sees the revocation too.
+        """
         if not task_id or epoch is None:
             return
-        self._lease_lost[(str(task_id), int(epoch))] = str(reason or "lease_lost")
+        key = (str(task_id), int(epoch))
+        self._lease_lost[key] = str(reason or "lease_lost")
+        path = self._lease_loss_path(key[0], key[1])
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(
+                f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}"
+            )
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "task_id": key[0],
+                        "epoch": key[1],
+                        "reason": self._lease_lost[key],
+                        "ts": iso(utcnow()),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def _renew_lease(
         self,
@@ -3193,6 +3285,18 @@ class Dispatcher:
                 # it would work on a task that no longer belongs to this
                 # attempt — and it would write into a target that the new
                 # generation owns.
+                break
+            if result.residual_pids:
+                # R8 — a process tree that left survivors pollutes the
+                # next attempt; residual processes are never retried.
+                self.ledger.append(
+                    "retry_refused",
+                    task_id,
+                    reason="process_tree_residual",
+                    residual_pids=list(result.residual_pids),
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                )
                 break
             if policy is None or attempts >= policy.max_attempts:
                 break
