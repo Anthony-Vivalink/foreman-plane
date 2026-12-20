@@ -2099,6 +2099,19 @@ class Dispatcher:
                             f"the write was refused ({values.get('commit_reason')}) — "
                             "nothing was published"
                         )
+                refused_isolation = (
+                    commit_state == "rejected"
+                    and values.get("commit_reason") == "isolation_violation"
+                )
+                if refused_isolation:
+                    # R12-FIX (§5-1) — the refusal says what happened: the
+                    # body bypassed the isolation, so this batch never
+                    # became the published version of the task.
+                    commit_failed_note = (
+                        "the commit was refused (isolation_violation) — the body "
+                        "wrote a final target directly; no version of this task "
+                        "was accepted"
+                    )
                 alert_acceptance = acceptance
                 if commit_state in ("failed", "rejected") and not commit_superseded_reason:
                     alert_acceptance = replace(acceptance, ok=False)
@@ -2117,6 +2130,14 @@ class Dispatcher:
                     release_drift = self.release_guard.check_drift(release_outcome)
                     if release_drift:
                         guard_fields["release_drift"] = release_drift
+                if refused_isolation:
+                    # R12-FIX (§5-1) — a refused commit never closes the task:
+                    # no done event, no accepted version, no false pass.  The
+                    # refusal itself is recorded by the commit endpoint
+                    # (isolation_violation / write_rejected) and the task
+                    # stays open for an authorised attempt.
+                    terminal_appended = True
+                    return
                 append_terminal()
                 terminal_appended = True
 
@@ -3081,11 +3102,62 @@ class Dispatcher:
                 # recovers it conditionally.  Marking it committed here
                 # would let a later run close a receipt for bytes that were
                 # never verified (E: 观察失败后崩溃).
-                self.publish_errors.append(
+                # R12-FIX (§5-1) — the observation failure belongs to the
+                # isolation object; ``self`` is the dispatcher and has no
+                # ``publish_errors`` (the AttributeError used to abort the
+                # attempt before the receipt was written).
+                isolation.publish_errors.append(
                     {"final": str(journal_path), "error": "observe_mismatch_not_committed"}
                 )
                 fields.setdefault("publish_errors", []).append(
                     {"final": str(journal_path), "error": "observe_mismatch_not_committed"}
+                )
+                return finish(fields)
+            # R12-FIX (§5-1) — an isolation violation is **not** a published
+            # version.  The body wrote a final target directly: the final is
+            # owned by the commit endpoint, so this batch never becomes the
+            # published version of the task.  The bytes that already reached
+            # the final stay as they are (R7 — the control copy is the
+            # result), but the commit itself is refused: no sidecar, no
+            # committed journal, and no done event — an attempt that
+            # bypassed the isolation must never be counted as a success.
+            # The journal stays *prepared*: it is the evidence of the
+            # half-published state and the next authorised attempt
+            # recovers it conditionally.
+            if changes:
+                fields.update(
+                    {
+                        "commit": "rejected",
+                        "commit_reason": "isolation_violation",
+                        "published": [],
+                        "isolation_violation": True,
+                    }
+                )
+                self.ledger.append(
+                    "isolation_violation",
+                    card.task_id,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in changes],
+                    notes=[
+                        "the body wrote a final target directly — the isolation "
+                        "was bypassed; the commit was refused and no version of "
+                        "this task was accepted"
+                    ],
+                    actor=actor,
+                )
+                self.ledger.append(
+                    "write_rejected",
+                    card.task_id,
+                    reason="isolation_violation",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in changes],
+                    notes=[
+                        "the commit was refused — the execution body bypassed "
+                        "the isolation and wrote a final target directly"
+                    ],
+                    actor=actor,
                 )
                 return finish(fields)
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
@@ -3171,19 +3243,9 @@ class Dispatcher:
                         journal_to_clear = None
                 return finish(fields)
             journal_committed = True
-            if changes:
-                self.ledger.append(
-                    "isolation_violation",
-                    card.task_id,
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    targets=[item.get("final") for item in changes],
-                    notes=[
-                        "the body wrote a final target directly — the isolation "
-                        "was bypassed, the published copy is the result"
-                    ],
-                    actor=actor,
-                )
+            # R12-FIX (§5-1) — the isolation violation is judged *before* the
+            # sidecar and the journal commit (see the refusal above): a
+            # bypassing attempt never reaches this point.
             return finish(fields)
 
     # ------------------------------------------------------------------
