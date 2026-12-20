@@ -391,6 +391,14 @@ class Isolation:
         self.freeze_errors: list[dict] = []
         #: R8 — journals recovered by the last publish.
         self.recovered_journals: list[dict] = []
+        #: R11-FIX (§3.4) — the digests this commit endpoint published.  A
+        #: generic restore must never undo the bytes of a batch that this
+        #: attempt already committed: the recovery of one failure may not
+        #: be undone by the next failure (B/F).
+        self._published_digests: dict[str, str] = {}
+        #: R11-FIX (§3.4) — the per-file digests of the published directory
+        #: targets (final directory → {relative path: sha256}).
+        self._published_files: dict[str, dict[str, str]] = {}
 
     # ------------------------------------------------------------------
     # the staged copies
@@ -648,7 +656,13 @@ class Isolation:
                                 "files": {},
                                 "removed": list(entry.get("manifest") or {}),
                                 "previous_sha256": None,
-                            "owned": True,
+                                # R11-FIX (§3.4) — a removal carries the
+                                # inode of the parent directory as its
+                                # credential: only the directory that still
+                                # holds the same inode proves that nobody
+                                # else touched it since the detection.
+                                "parent_stat": self._stat_fields(final.parent),
+                            "owned": False,
                                 }
                         )
                     continue
@@ -662,7 +676,7 @@ class Isolation:
                             "files": {},
                             "removed": [],
                             "previous_sha256": None,
-                            "owned": True,
+                            "owned": False,
                         }
                     )
                     continue
@@ -691,7 +705,7 @@ class Isolation:
                             "files": files,
                             "removed": removed,
                             "previous_sha256": None,
-                            "owned": True,
+                            "owned": False,
                             "stats": stats,
                         }
                     )
@@ -705,7 +719,9 @@ class Isolation:
                             "sha256": None,
                             "size": None,
                             "previous_sha256": entry.get("sha256"),
-                        "owned": True,
+                            # R11-FIX (§3.4) — the credential of a removal.
+                            "parent_stat": self._stat_fields(final.parent),
+                        "owned": False,
                         }
                     )
                 continue
@@ -717,7 +733,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
-                        "owned": True,
+                        "owned": False,
                     }
                 )
                 continue
@@ -731,7 +747,7 @@ class Isolation:
                         "sha256": None,
                         "size": None,
                         "previous_sha256": entry.get("sha256"),
-                        "owned": True,
+                        "owned": False,
                     }
                 )
                 continue
@@ -744,9 +760,9 @@ class Isolation:
                         "sha256": digest,
                         "size": len(data),
                         "previous_sha256": entry.get("sha256"),
-                        "owned": True,
+                        "owned": False,
                         "stat": self._stat_fields(final),
-                        "owned": True,
+                        "owned": False,
                     }
                 )
         return changed
@@ -765,6 +781,81 @@ class Isolation:
             return True
         except OSError:
             return False
+
+    def _credential_matches(self, change: dict) -> bool:
+        """R11-FIX (§3.4) — does the credential of a change still hold?
+
+        A written file is proven by the inode/mtime the detection
+        captured; a removal by the inode of the parent directory (the
+        file itself is gone).  A change without a credential is never
+        owned.
+        """
+        final = Path(str(change.get("final") or ""))
+        if not str(final):
+            return False
+        kind = str(change.get("kind") or "")
+        if kind in ("removed", "dir_removed"):
+            parent = change.get("parent_stat")
+            if not isinstance(parent, dict):
+                return False
+            try:
+                current = final.parent.stat()
+            except OSError:
+                return False
+            return current.st_ino == parent.get("ino")
+        if kind == "dir_written":
+            stats = change.get("stats") or {}
+            if not isinstance(stats, dict) or not stats:
+                return False
+            for rel, recorded in stats.items():
+                if not isinstance(recorded, dict):
+                    return False
+                if self._stat_fields(final / rel) != recorded:
+                    return False
+            return True
+        recorded = change.get("stat")
+        if not isinstance(recorded, dict):
+            return False
+        return self._stat_fields(final) == recorded
+
+    def _target_unchanged(self, record: dict, dst: Path) -> bool:
+        """R11-FIX (§3.4) — does the target still hold the backed-up state?
+
+        The switch of a publish batch is *conditional*: it only happens
+        while the target still carries the bytes (or the absence of
+        bytes) that the batch backed up.  A writer that replaced the
+        target in the meantime is never overwritten.
+        """
+        if record.get("existed"):
+            if record.get("is_dir"):
+                return dst.is_dir()
+            try:
+                if not dst.is_file():
+                    return False
+                return _sha256_bytes(dst.read_bytes()) == record.get("old_sha256")
+            except OSError:
+                return False
+        return not (dst.exists() or dst.is_symlink())
+
+    def claim_changes(self, changes: Iterable[dict]) -> list[dict]:
+        """R11-FIX (§3.4) — grant the ownership of the detected changes.
+
+        R10 granted the ownership to *every* change it could see: the
+        generic rollback then became an authority to undo whatever bytes
+        happened to sit on the final target — including the bytes of a
+        winner that published while this attempt was running (F).
+
+        The ownership is now granted by the commit endpoint, and only for
+        a change whose credential still matches the live file.  The
+        caller must only call this while it still holds the admission
+        (an unauthorised generation owns nothing).
+        """
+        claimed: list[dict] = []
+        for change in changes:
+            item = dict(change)
+            item["owned"] = bool(self._credential_matches(item))
+            claimed.append(item)
+        return claimed
 
     def restore(
         self,
@@ -791,12 +882,21 @@ class Isolation:
             entry = snapshot.get(str(final)) or {}
             auth = authoritative.get(str(final))
             kind = change.get("kind")
-            # R8 — only bytes captured by our own detection carry a
-            # credential.  A change record without it is an unknown author
-            # and must not be rolled back.
-            if change.get("owned") is False:
+            # R11-FIX (§3.4) — the ownership is granted by the **commit
+            # endpoint**, not by the observation.  A change that nobody
+            # claimed is an unknown author and must not be rolled back.
+            if change.get("owned") is not True:
                 restored.append(
                     {"final": str(final), "action": "skipped_unknown_author"}
+                )
+                continue
+            # R11-FIX (§3.4) — a batch this endpoint already published is
+            # never undone by the rollback of a later failure: the recovery
+            # of one attempt may not destroy the bytes of the attempt that
+            # won (F).
+            if str(final) in self._published_digests:
+                restored.append(
+                    {"final": str(final), "action": "skipped_published_batch"}
                 )
                 continue
             # R10-FIX (§3.3) — a legacy/generic change without the explicit
@@ -805,6 +905,26 @@ class Isolation:
             # detection captured.  Missing credentials never authorise a
             # rollback.
             if kind == "dir_removed":
+                # R11-FIX (§3.4) — the credential of a removal is the inode
+                # of the parent directory captured at detection time.
+                parent_stat = change.get("parent_stat")
+                if not isinstance(parent_stat, dict):
+                    restored.append(
+                        {"final": str(final), "action": "skipped_unknown_author"}
+                    )
+                    continue
+                try:
+                    current_parent = final.parent.stat()
+                except OSError:
+                    current_parent = None
+                if (
+                    current_parent is None
+                    or current_parent.st_ino != parent_stat.get("ino")
+                ):
+                    restored.append(
+                        {"final": str(final), "action": "skipped_unknown_author"}
+                    )
+                    continue
                 if final.exists():
                     restored.append(
                         {"final": str(final), "action": "skipped_unknown_author"}
@@ -847,6 +967,17 @@ class Isolation:
                             {"final": str(path), "action": "skipped_unknown_author"}
                         )
                         continue
+                    # R11-FIX (§3.4) — bytes this endpoint already published
+                    # are never undone by a later rollback (F).
+                    published_files = self._published_files.get(str(final)) or {}
+                    if (
+                        published_files.get(rel) is not None
+                        and current == published_files[rel]
+                    ):
+                        restored.append(
+                            {"final": str(path), "action": "skipped_published_batch"}
+                        )
+                        continue
                     if auth_files.get(rel) is not None and current == auth_files[rel]:
                         restored.append(
                             {"final": str(path), "action": "skipped_unknown_author"}
@@ -884,6 +1015,26 @@ class Isolation:
                 continue
             expected = change.get("sha256")
             if kind == "removed":
+                # R11-FIX (§3.4) — the credential of a removal is the inode
+                # of the parent directory captured at detection time.
+                parent_stat = change.get("parent_stat")
+                if not isinstance(parent_stat, dict):
+                    restored.append(
+                        {"final": str(final), "action": "skipped_unknown_author"}
+                    )
+                    continue
+                try:
+                    current_parent = final.parent.stat()
+                except OSError:
+                    current_parent = None
+                if (
+                    current_parent is None
+                    or current_parent.st_ino != parent_stat.get("ino")
+                ):
+                    restored.append(
+                        {"final": str(final), "action": "skipped_unknown_author"}
+                    )
+                    continue
                 if final.exists():
                     restored.append(
                         {"final": str(final), "action": "skipped_unknown_author"}
@@ -1371,9 +1522,16 @@ class Isolation:
 
         Nothing referenced by the journal is touched: the archive is kept
         for an operator to inspect and the next publish fails closed.
+
+        R11-FIX (§3.4) — the original is only removed when the archive
+        exists.  A failed archive must not destroy the evidence.
         """
-        self._archive_journal(path, "journal-quarantine")
-        if not self.discard_journal(path):
+        archived = self._archive_journal(path, "journal-quarantine")
+        if not archived:
+            self.publish_errors.append(
+                {"final": str(path), "error": "journal_archive_failed"}
+            )
+        elif not self.discard_journal(path):
             self.publish_errors.append(
                 {"final": str(path), "error": "journal_unlink_failed"}
             )
@@ -1446,7 +1604,18 @@ class Isolation:
             return recovered
 
         # --- legacy / malformed journal: quarantine, touch nothing ------
+        # R11-FIX (§3.4) — a journal of an unknown shape is evidence, not a
+        # batch: only the immutable format of this endpoint (version 2, a
+        # known phase and a manifest) may drive a recovery.
         legacy_bad = False
+        payload_version = payload.get("version") if isinstance(payload, dict) else None
+        payload_phase = payload.get("phase") if isinstance(payload, dict) else None
+        if payload_version != 2:
+            legacy_bad = True
+        if payload_phase not in ("prepared", "committed"):
+            legacy_bad = True
+        if not isinstance(payload.get("manifest"), dict):
+            legacy_bad = True
         for record in ops:
             if not isinstance(record, dict):
                 legacy_bad = True
@@ -1503,11 +1672,14 @@ class Isolation:
                     Path(str(raw)).unlink(missing_ok=True)
                 except OSError:
                     pass
-            self.discard_journal(path)
+            # R11-FIX (§3.4) — the committed journal is the evidence of the
+            # published batch: it is **not** deleted before the receipt is
+            # closed.  The caller deletes it once the receipt exists.
             recovered.append(
                 {
                     "final": str(path),
                     "action": "committed_recovered",
+                    "journal": str(path),
                     "meta": dict(journal_meta),
                     "ops": ops,
                     "manifest": payload.get("manifest") or {},
@@ -1544,6 +1716,16 @@ class Isolation:
                     if not backup or not backup.is_file():
                         raise OSError("journal_backup_missing")
                     data = backup.read_bytes()
+                    # R11-FIX (§3.4) — the backup must be the bytes the
+                    # journal vouched for; a backup that does not match the
+                    # recorded old digest is not restored (evidence, not a
+                    # batch).
+                    if old_sha is not None and _sha256_bytes(data) != old_sha:
+                        recovered.append(
+                            {"final": str(dst), "action": "skipped_unknown_author"}
+                        )
+                        skipped_author = True
+                        continue
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     tmp = dst.with_name(
                         f".foreman-recover-{dst.name}.{os.getpid()}"
@@ -1616,6 +1798,22 @@ class Isolation:
         self._publish_backups = []
         self._publish_backup_root = self.control_root / "publish-backup"
         jpath = Path(journal_path) if journal_path else None
+        # R11-FIX (§3.4) — the recovery of an old batch **writes** to the
+        # final targets: it needs the same admission as the publish itself.
+        # An attempt that lost its lease may not roll the production tree
+        # back — it keeps the journal as the evidence and fails closed
+        # (§5: 半批恢复后失租 / 先恢复并闭合旧批再建新基线).
+        if authorize is not None and jpath is not None and jpath.exists():
+            try:
+                allowed_now, auth_reason = authorize()
+            except Exception as exc:  # fail closed
+                allowed_now, auth_reason = False, f"authorize_error:{exc}"
+            if not allowed_now:
+                self.publish_errors.append(
+                    {"final": str(jpath), "error": f"authorization_lost:{auth_reason}"}
+                )
+                self.recovered_journals = []
+                return []
         self.recovered_journals = self._recover_journal(
             jpath, write_set=write_set, meta=journal_meta
         )
@@ -1787,22 +1985,11 @@ class Isolation:
                                 "exists": False,
                                 "sha256": None,
                             }
-            # merge every nested target into its parent directory manifest
-            for final_key, entry in expected.items():
-                if entry.get("kind") != "dir":
-                    continue
-                for target in write_set.targets:
-                    if target.final == final_key or not _is_under(target.final, final_key):
-                        continue
-                    nested = expected.get(target.final)
-                    if not nested:
-                        continue
-                    prefix = os.path.relpath(target.final, final_key)
-                    if nested.get("kind") == "dir":
-                        for rel, sha in (nested.get("files") or {}).items():
-                            entry["files"][os.path.join(prefix, rel)] = sha
-                    elif nested.get("exists"):
-                        entry["files"][prefix] = nested.get("sha256")
+            # R11-FIX (§3.4) — one canonical plan per final path: a nested
+            # target is **never** merged back into the manifest of its
+            # parent.  The parent manifest and the nested manifest use the
+            # same exclusion set, so the two can never disagree about who
+            # owns a path (E).
         except OSError as exc:
             self.publish_errors.append({"final": "", "error": f"manifest_failed:{exc}"})
             return []
@@ -1859,6 +2046,18 @@ class Isolation:
                         except OSError:
                             current = None
                         if current != record.get("new_sha256"):
+                            rollback_errors.append(
+                                {
+                                    "final": str(dst),
+                                    "action": "skipped_unknown_author",
+                                }
+                            )
+                            continue
+                        # R11-FIX (§3.4) — the same digest written by
+                        # somebody else is not ours: the inode captured by
+                        # the switch is the second half of the credential.
+                        new_stat = record.get("new_stat")
+                        if isinstance(new_stat, dict) and self._stat_fields(dst) != new_stat:
                             rollback_errors.append(
                                 {
                                     "final": str(dst),
@@ -2005,7 +2204,16 @@ class Isolation:
         published: list[dict] = []
         try:
             for index, (tmp, dst, data, _rel) in enumerate(pending):
+                # R11-FIX (§3.4) — conditional compensation: the switch only
+                # happens while the target still holds the state this batch
+                # backed up.  A writer that replaced the target in the
+                # meantime is never overwritten (F).
+                record = backups[index] if index < len(backups) else None
+                if record is not None and not self._target_unchanged(record, dst):
+                    raise OSError(f"pre_switch_state_changed:{dst}")
                 os.replace(tmp, dst)
+                if record is not None:
+                    record["new_stat"] = self._stat_fields(dst)
                 try:
                     observed = _sha256_bytes(dst.read_bytes())
                 except OSError:
@@ -2074,6 +2282,16 @@ class Isolation:
         # from the live final after publication, so a concurrent writer
         # changing the final cannot make the observation agree with it.
         self.published_manifest = expected
+        # R11-FIX (§3.4) — remember what this endpoint published: a later
+        # rollback of this endpoint must never undo these bytes (F).
+        for final_key, entry in expected.items():
+            if entry.get("kind") == "file":
+                if entry.get("sha256"):
+                    self._published_digests[final_key] = str(entry["sha256"])
+            elif entry.get("kind") == "dir":
+                self._published_files[final_key] = {
+                    str(rel): str(sha) for rel, sha in (entry.get("files") or {}).items()
+                }
         return published
 
     def rollback_publication(self) -> list[dict]:
@@ -2097,6 +2315,21 @@ class Isolation:
                     except OSError:
                         current = None
                     if current != record.get("new_sha256"):
+                        results.append(
+                            {
+                                "final": str(dst),
+                                "action": "skipped_unknown_author",
+                            }
+                        )
+                        continue
+                    # R11-FIX (§3.4) — the inode captured by the switch is
+                    # the second half of the credential: the same digest
+                    # written by somebody else is not ours to undo (F).
+                    new_stat = record.get("new_stat")
+                    if (
+                        isinstance(new_stat, dict)
+                        and self._stat_fields(dst) != new_stat
+                    ):
                         results.append(
                             {
                                 "final": str(dst),

@@ -2150,6 +2150,18 @@ class Dispatcher:
                 ),
                 frozen=frozen_manifest,
                 finalize=settle_commit,
+                # R11-FIX (§3.4) — the evidence of the terminal event is
+                # handed to the commit endpoint: a closure that is replayed
+                # later may only carry a proven verdict (E).
+                terminal_evidence={
+                    "raw_verdict": verdict,
+                    "acceptance_ok": acceptance_ok,
+                    "acceptance_sha256": alert_acceptance.sha256,
+                    "acceptance_reason": alert_acceptance.reason,
+                    "agent": agent_name,
+                    "exit_code": result.exit_code,
+                    "attempt_dir": str(attempt_dir),
+                },
             )
             guard_fields.update(commit_fields)
             if (
@@ -2375,12 +2387,18 @@ class Dispatcher:
         commit_id: str,
         version: dict[str, Any],
         manifest: dict[str, Any] | None = None,
+        evidence: dict[str, Any] | None = None,
     ) -> bool:
         """R10-FIX (§3.2-4) — persist a replayable closure record.
 
         Written before/during the terminal append so a crash or an
         ``OSError`` between the sidecar and ``done`` leaves enough durable
         evidence to close the task on the next commit under the lock.
+
+        R11-FIX (§3.4) — the record carries the **evidence** of the
+        terminal event (the verdict and the acceptance).  A replay may
+        only close a task whose evidence is complete: a record without it
+        is deferred, never turned into a ``pass`` (E).
         """
         path = self._pending_closure_path(task_id)
         payload = {
@@ -2390,6 +2408,7 @@ class Dispatcher:
             "commit_id": commit_id,
             "version": version,
             "manifest": manifest or {},
+            "evidence": dict(evidence or {}),
             "ts": iso(utcnow()),
         }
         try:
@@ -2426,30 +2445,124 @@ class Dispatcher:
         except OSError:
             pass
 
-    def _revoke_published_version(self, task_id: str, commit_id: str | None) -> None:
+    def _revoke_published_version(self, task_id: str, commit_id: str | None) -> bool:
         """Remove a sidecar that matches a commit we had to roll back.
 
         R10-FIX (§3.2-2) — never leave a false authority behind.  A
         sidecar belonging to a *different* commit (a newer winner) is
         never touched.
+
+        R11-FIX (§3.4) — the unlink is **conditional**: the sidecar is
+        only removed while it is still the exact receipt this commit
+        wrote.  A read-then-delete was not a conditional delete: a
+        successor that wrote its own receipt in between lost its
+        authority (D).  A failed unlink is reported, never silent.
         """
         if not task_id or not commit_id:
-            return
+            return False
         path = self._authority_path(task_id)
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            payload = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError):
-            return
-        if isinstance(payload, dict) and payload.get("commit_id") == commit_id:
+            return False
+        if not isinstance(payload, dict) or payload.get("commit_id") != commit_id:
+            return False
+        # the receipt must still be the one we read — a successor's
+        # receipt is never removed by us.
+        try:
+            current = path.read_bytes()
+        except OSError:
+            return False
+        if current != raw:
+            return False
+        try:
+            path.unlink(missing_ok=True)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
             try:
-                path.unlink(missing_ok=True)
-                dir_fd = os.open(str(path.parent), os.O_RDONLY)
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return True
+        except OSError:
+            return False
+
+    def _defer_closure(
+        self,
+        task_id: str,
+        reason: str,
+        actor: str | None = None,
+        record: dict | None = None,
+    ) -> None:
+        """R11-FIX (§3.4) — a closure that cannot be proven is deferred.
+
+        The pending-closure record is **kept**: it is the only evidence of
+        the published version.  It is never dropped, and no terminal
+        ``done`` is fabricated from an incomplete evidence (E).
+        """
+        detail = record if isinstance(record, dict) else {}
+        try:
+            self.ledger.append(
+                "closure_deferred",
+                task_id,
+                reason=reason,
+                attempt_id=detail.get("attempt_id"),
+                epoch=detail.get("epoch"),
+                commit_id=detail.get("commit_id"),
+                retryable=True,
+                notes=[
+                    "the terminal closure was deferred — the pending-closure "
+                    "record is kept as evidence and no terminal event was "
+                    "written"
+                ],
+                actor=actor,
+            )
+        except Exception:
+            pass
+
+    def _verify_published_bytes(self, manifest: dict[str, Any]) -> list[str]:
+        """R11-FIX (§3.4) — do the live bytes still match the manifest?
+
+        A closure may only be written while the production tree still
+        carries the bytes the manifest vouched for.  A target that was
+        replaced in the meantime is reported, not closed.
+        """
+        mismatched: list[str] = []
+        for final, entry in (manifest or {}).items():
+            if not isinstance(entry, dict):
+                mismatched.append(str(final))
+                continue
+            kind = entry.get("kind")
+            path = Path(str(final))
+            if kind == "dir":
+                files = entry.get("files") or {}
+                for rel, digest in files.items():
+                    target = path / str(rel)
+                    try:
+                        current = (
+                            hashlib.sha256(target.read_bytes()).hexdigest()
+                            if target.is_file()
+                            else None
+                        )
+                    except OSError:
+                        current = None
+                    if current != digest:
+                        mismatched.append(str(target))
+                continue
+            if entry.get("exists"):
                 try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
+                    current = (
+                        hashlib.sha256(path.read_bytes()).hexdigest()
+                        if path.is_file()
+                        else None
+                    )
+                except OSError:
+                    current = None
+                if current != entry.get("sha256"):
+                    mismatched.append(str(final))
+            elif path.exists() or path.is_symlink():
+                mismatched.append(str(final))
+        return mismatched
 
     def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> None:
         """Close published versions whose terminal receipt was lost."""
@@ -2461,16 +2574,30 @@ class Dispatcher:
         try:
             record = json.loads(raw)
         except (ValueError, TypeError):
-            self._clear_pending_closure(task_id)
+            # R11-FIX (§3.4) — an unreadable record is still evidence of a
+            # lost receipt: it is kept, never dropped.
+            self._defer_closure(task_id, "pending_closure_unreadable", actor)
             return
         if not isinstance(record, dict) or str(record.get("task_id")) != str(task_id):
+            self._defer_closure(task_id, "pending_closure_foreign", actor)
             return
         attempt_id = record.get("attempt_id")
         epoch = record.get("epoch")
         commit_id = record.get("commit_id")
         version = record.get("version")
         if not isinstance(version, dict) or not commit_id:
-            self._clear_pending_closure(task_id)
+            self._defer_closure(task_id, "pending_closure_incomplete", actor, record)
+            return
+        # R11-FIX (§3.4) — a closure may only be written from a complete
+        # evidence.  A record without the verdict/acceptance of the
+        # terminal event is deferred, never turned into a ``pass`` (E).
+        evidence = record.get("evidence")
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("raw_verdict") is None
+            or "acceptance_ok" not in evidence
+        ):
+            self._defer_closure(task_id, "pending_closure_without_evidence", actor, record)
             return
         already = False
         try:
@@ -2487,6 +2614,12 @@ class Dispatcher:
         if already:
             self._clear_pending_closure(task_id)
             return
+        # R11-FIX (§3.4) — the published bytes must still be the ones the
+        # manifest vouched for; otherwise the closure is deferred.
+        mismatched = self._verify_published_bytes(record.get("manifest") or {})
+        if mismatched:
+            self._defer_closure(task_id, "published_version_changed", actor, record)
+            return
         # sidecar: keep a newer winner's receipt; otherwise restore ours.
         sidecar_path = self._authority_path(task_id)
         sidecar_payload = None
@@ -2496,7 +2629,24 @@ class Dispatcher:
             sidecar_payload = None
         if isinstance(sidecar_payload, dict):
             if sidecar_payload.get("commit_id") != commit_id:
-                self._clear_pending_closure(task_id)
+                # R11-FIX (§3.4) — the record is the only receipt of our
+                # version: it is kept unless a **newer** closure exists.
+                newer_closed = False
+                try:
+                    for event in self.ledger.events(task_id):
+                        if (
+                            event.get("event") in ("done", "superseded")
+                            and event.get("commit_id")
+                            and event.get("commit_id") != commit_id
+                        ):
+                            newer_closed = True
+                            break
+                except Exception:
+                    newer_closed = False
+                if newer_closed:
+                    self._clear_pending_closure(task_id)
+                    return
+                self._defer_closure(task_id, "authority_changed", actor, record)
                 return
         else:
             ok, _err = self._record_published_version(
@@ -2505,6 +2655,8 @@ class Dispatcher:
             if not ok:
                 return  # keep the record for the next replay
         superseded, reason = self._superseded(task_id, epoch) if epoch is not None else (False, None)
+        raw_verdict = str(evidence.get("raw_verdict") or "pass")
+        acceptance_ok = evidence.get("acceptance_ok")
         fields = {
             "commit": "published",
             "commit_reason": "ok",
@@ -2522,8 +2674,8 @@ class Dispatcher:
                     "superseded",
                     task_id,
                     verdict=None,
-                    raw_verdict="pass",
-                    acceptance_ok=True,
+                    raw_verdict=raw_verdict,
+                    acceptance_ok=acceptance_ok,
                     superseded=True,
                     superseded_reason=reason,
                     attempt_id=attempt_id,
@@ -2535,9 +2687,9 @@ class Dispatcher:
                 self.ledger.append(
                     "done",
                     task_id,
-                    verdict="pass",
-                    raw_verdict="pass",
-                    acceptance_ok=True,
+                    verdict=raw_verdict,
+                    raw_verdict=raw_verdict,
+                    acceptance_ok=acceptance_ok,
                     superseded=False,
                     attempt_id=attempt_id,
                     epoch=epoch,
@@ -2567,10 +2719,31 @@ class Dispatcher:
         attempt_id = meta.get("attempt_id")
         epoch = meta.get("epoch")
         commit_id = self._commit_id(task_id, attempt_id, epoch, version)
+        # R11-FIX (§3.4) — the live bytes must still be the ones the
+        # immutable manifest vouched for; a closure is never written from
+        # an unverified batch.
+        mismatched = self._verify_published_bytes(manifest)
+        if mismatched:
+            self._defer_closure(task_id, "recovered_journal_bytes_changed", actor, entry)
+            return
+        evidence = {
+            "raw_verdict": "pass",
+            "acceptance_ok": True,
+            "source": "committed_journal",
+        }
         if self._write_pending_closure(
-            task_id, attempt_id, epoch, commit_id, version, manifest
+            task_id, attempt_id, epoch, commit_id, version, manifest, evidence=evidence
         ):
             self._replay_pending_closures(task_id, actor=actor)
+            # R11-FIX (§3.4) — the evidence is only removed once the
+            # receipt exists: the journal is deleted after the closure.
+            if not self._pending_closure_path(task_id).exists():
+                journal = entry.get("journal")
+                if journal:
+                    try:
+                        Path(str(journal)).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _commit_isolation(
         self,
@@ -2588,6 +2761,7 @@ class Dispatcher:
         precheck: tuple[bool, str] | None = None,
         frozen: dict[str, dict] | None = None,
         finalize: Callable[[dict[str, Any]], None] | None = None,
+        terminal_evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Publish the accepted bytes — or refuse and roll back.
 
@@ -2630,6 +2804,7 @@ class Dispatcher:
                             str(values["commit_id"]),
                             dict(values["published_version"]),
                             dict(isolation.published_manifest or {}),
+                            evidence=dict(terminal_evidence or {}),
                         )
                         values["terminal_deferred"] = True
                         values["terminal_error"] = str(exc)
@@ -2748,9 +2923,23 @@ class Dispatcher:
 
             if not gate_ok:
                 evidence = isolation.quarantine(changes)
-                rolled_back = isolation.restore(
-                    write_set, snapshot, changes, authoritative=authoritative
+                # R11-FIX (§3.4) — the rollback is a write to the final
+                # targets: it needs a **fresh** admission and an ownership
+                # proof.  A generation that lost the lease owns nothing and
+                # may not touch a final target (F).
+                granted, grant_reason = self._commit_admission_locked(
+                    card.task_id, attempt_id, epoch, utcnow()
                 )
+                rolled_back: list[dict[str, Any]] = []
+                if granted:
+                    rolled_back = isolation.restore(
+                        write_set,
+                        snapshot,
+                        isolation.claim_changes(changes),
+                        authoritative=authoritative,
+                    )
+                else:
+                    fields["rollback_skipped"] = grant_reason
                 fields.update(
                     {
                         "commit": "failed",
@@ -2817,12 +3006,22 @@ class Dispatcher:
                 fields["commit_reason"] = "publish_failed"
                 publish_changes = isolation.detect_changes(write_set, snapshot)
                 evidence = isolation.quarantine(publish_changes)
-                rolled_back = isolation.restore(
-                    write_set,
-                    snapshot,
-                    publish_changes,
-                    authoritative=authoritative,
+                # R11-FIX (§3.4) — the rollback needs a fresh admission and
+                # an ownership proof; the observation alone is not a right
+                # to undo the bytes (F).
+                granted, grant_reason = self._commit_admission_locked(
+                    card.task_id, attempt_id, epoch, utcnow()
                 )
+                rolled_back: list[dict[str, Any]] = []
+                if granted:
+                    rolled_back = isolation.restore(
+                        write_set,
+                        snapshot,
+                        isolation.claim_changes(publish_changes),
+                        authoritative=authoritative,
+                    )
+                else:
+                    fields["rollback_skipped"] = grant_reason
                 fields.update(
                     {
                         "rolled_back": rolled_back,
@@ -2876,7 +3075,18 @@ class Dispatcher:
                     ],
                     actor=actor,
                 )
-                journal_committed = isolation.mark_journal_committed(journal_path)
+                # R11-FIX (§3.4) — a batch whose observation failed is **not**
+                # a committed batch: the journal stays as the evidence of the
+                # half-published state and the next authorised attempt
+                # recovers it conditionally.  Marking it committed here
+                # would let a later run close a receipt for bytes that were
+                # never verified (E: 观察失败后崩溃).
+                self.publish_errors.append(
+                    {"final": str(journal_path), "error": "observe_mismatch_not_committed"}
+                )
+                fields.setdefault("publish_errors", []).append(
+                    {"final": str(journal_path), "error": "observe_mismatch_not_committed"}
+                )
                 return finish(fields)
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id

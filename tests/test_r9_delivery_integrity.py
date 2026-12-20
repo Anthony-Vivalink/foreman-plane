@@ -171,15 +171,24 @@ class JournalTests(_Case):
         return Isolation(self.home / "attempts" / "j")
 
     def _write(self, iso: Isolation, ops: list[dict], meta: dict | None = None) -> Path:
+        """R11-FIX — a journal of this endpoint is the immutable v2 format.
+
+        R10-FIX (§3.2-1) made the journal an immutable batch
+        (``version``/``phase``/``manifest``); R11-FIX (§3.4) refuses to
+        recover a journal of an unknown shape (C).  The helper therefore
+        writes the format this endpoint writes.
+        """
         path = iso.control_root / "publish-journal.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(
                 {
+                    "version": 2,
                     "phase": "prepared",
                     "meta": meta if meta is not None else {"task_id": TASK},
-                    "ops": ops,
+                    "ops": [{**op, "switched": True} for op in ops],
                     "temps": [],
+                    "manifest": {},
                 }
             ),
             encoding="utf-8",
