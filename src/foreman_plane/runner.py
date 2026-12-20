@@ -88,7 +88,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .acceptance import AcceptanceResult, verify
+from .acceptance import AcceptanceResult, parse_acceptance, verify
 from .config import (
     ForemanConfig,
     ensure_dirs,
@@ -98,7 +98,21 @@ from .config import (
 )
 from .contract import TaskCard, parse_task_card
 from .errors import UnknownTaskError
+from .exec_snapshot import (
+    HARNESS_RULES_LABEL,
+    ROUTER_LABEL,
+    ExecutorSnapshot,
+    snapshot_executor,
+)
 from .gate import GateDecision, evaluate_gate
+from .guards import (
+    AttemptClaim,
+    GuardError,
+    ReleaseGuard,
+    ResourceGuard,
+    TaskIdGuard,
+    running_package_digest,
+)
 from .ledger import (
     Ledger,
     annotate_state,
@@ -397,6 +411,7 @@ class Runner:
         workdir: str | os.PathLike[str] | None = None,
         completed_steps: list[str] | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
+        token_map: dict[str, str] | None = None,
     ) -> list[str] | None:
         """Split the agent command template into argv, or ``None`` if unusable.
 
@@ -409,6 +424,11 @@ class Runner:
         execution body writes its artefacts there, so two attempts of the
         same task never overwrite each other.  A template without a
         placeholder keeps working exactly as before.
+
+        ``token_map`` (R2-FIX · P0-2) replaces a token of the argv with
+        another path — it is how an attempt runs its **own snapshot** of
+        the executor wrapper instead of the live file that another task
+        may rewrite while this attempt is still running.
         """
         spec = self.config.agents.get(agent)
         if not isinstance(spec, dict):
@@ -438,6 +458,8 @@ class Runner:
             token = token.replace("{completed_steps}", completed_json)
             token = token.replace("{attempt_dir}", attempt_text)
             resolved.append(token)
+        if token_map:
+            resolved = [token_map.get(token, token) for token in resolved]
         return resolved
 
     def timeout_for(self, agent: str, timeout_s: int | None = None) -> int:
@@ -460,6 +482,7 @@ class Runner:
         completed_steps: list[str] | None = None,
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
+        token_map: dict[str, str] | None = None,
     ) -> RunResult:
         """Run one task.  Never raises: failures become exit codes.
 
@@ -467,6 +490,10 @@ class Runner:
         the environment (``FOREMAN_ATTEMPT_ID``, ``FOREMAN_ATTEMPT_DIR``,
         ``FOREMAN_WORKDIR``) and through the ``{attempt_dir}`` placeholder
         of the command template.
+
+        ``token_map`` (R2-FIX · P0-2) points the execution at the
+        **snapshot** of the executor wrapper that belongs to this attempt,
+        so a live rewrite of the wrapper cannot break a running attempt.
         """
         agent_name = agent or self.agent
         spec = self.config.agents.get(agent_name)
@@ -479,7 +506,7 @@ class Runner:
             )
         else:
             tokens = self.command_for(
-                agent_name, task, workdir, completed_steps, attempt_dir
+                agent_name, task, workdir, completed_steps, attempt_dir, token_map
             )
             if tokens is None:
                 problem = (
@@ -602,6 +629,11 @@ class Dispatcher:
         ensure_dirs(self.config)
         self.ledger = ledger or Ledger(self.config.ledger_path)
         self.runner = runner or Runner(self.config, agent=agent)
+        # R3-FIX — the dispatch guards (release pinning, task numbers,
+        # resource locks).  Without configuration every guard is inert.
+        self.release_guard = ReleaseGuard(self.config.guards)
+        self.task_id_guard = TaskIdGuard(self.config.guards)
+        self.resource_guard = ResourceGuard(self.config.guards)
 
     # ------------------------------------------------------------------
     def gate(self, card: TaskCard, workdir: str | os.PathLike[str] | None = None) -> GateDecision:
@@ -1431,6 +1463,95 @@ class Dispatcher:
             attempt_dir = self._attempt_dir(workdir, attempt_id)
             previous_attempt_id = (previous or {}).get("attempt_id")
 
+            # --- R3-FIX · P0-1 / P0-2: the dispatch guards ----------------
+            # The order is admitted only when
+            #   * it owns its task number (reserved slots are exclusive),
+            #   * its final number is registered exactly once,
+            #   * the executor is pinned into a verified release,
+            #   * the attempt is claimed atomically, and
+            #   * the production resource it writes is free.
+            # A refusal writes a ``blocked`` event and **no** dispatch
+            # event — and never falls back to the live files.
+            guard_fields: dict[str, Any] = {}
+            release_outcome = None
+            claim = AttemptClaim(attempt_dir)
+            guard_block: str | None = None
+            try:
+                if self.task_id_guard.enabled:
+                    outcome = self.task_id_guard.admit(
+                        card.task_id, agent_name, attempt_id=attempt_id
+                    )
+                    guard_fields["task_ids"] = outcome.to_dict()
+                if self.release_guard.enabled:
+                    release_outcome = self.release_guard.prepare()
+                    guard_fields["exec_release"] = release_outcome.to_dict()
+                    guard_fields["plane_package_sha256"] = running_package_digest()
+                claim.acquire(card.task_id, agent_name)
+                resource_key = self._resource_key(card, workdir)
+                if resource_key:
+                    self.resource_guard.acquire(resource_key)
+                    guard_fields["resource_key"] = resource_key
+            except GuardError as exc:
+                guard_block = str(exc)
+            if guard_block:
+                claim.release()
+                self.ledger.append(
+                    "blocked",
+                    card.task_id,
+                    reason=guard_block,
+                    notes=[
+                        "the dispatch was refused by a guard — "
+                        "nothing was executed and the live files were not used"
+                    ],
+                    agent=agent_name,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=who,
+                    **guard_fields,
+                )
+                self._fail_alert(
+                    card,
+                    agent_name,
+                    "fail",
+                    AcceptanceResult(ok=False, reason=guard_block),
+                    moment,
+                    who,
+                    attempt_id,
+                    None,
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "dispatched": False,
+                    "reason": guard_block,
+                    "task_id": card.task_id,
+                    "missing": [],
+                    "needs_api_pending": False,
+                    "notes": ["guard refused the dispatch"],
+                    "attempt_id": attempt_id,
+                    "epoch": epoch,
+                    **guard_fields,
+                }
+
+            # --- R2-FIX · P0-2: release isolation -----------------------
+            # The attempt runs its **own copy** of the executor wrapper.
+            # A task that rewrites the live wrapper while this attempt is
+            # running can no longer break it (incident T-916/T-917).
+            exec_snapshot = self._exec_snapshot(agent_name, attempt_dir)
+            exec_fields: dict[str, Any] = {
+                "wrapper_sha256": exec_snapshot.wrapper_sha256,
+                "wrapper_snapshot_path": exec_snapshot.wrapper_snapshot,
+                "router_sha256": exec_snapshot.fingerprint(ROUTER_LABEL),
+                "harness_rules_sha256": exec_snapshot.fingerprint(HARNESS_RULES_LABEL),
+                "exec_snapshot": exec_snapshot.to_dict(),
+            }
+            # The pinned release wins over the per-attempt copy: the
+            # release is immutable and shared by every order of that
+            # version, the attempt copy is only a fallback.
+            token_map = dict(exec_snapshot.token_map)
+            if release_outcome is not None:
+                token_map.update(release_outcome.token_map)
+
             # --- step 2a, layer 2: snapshot hook (still before Runner.run)
             snapshot_fields = self._snapshot_hook(card, attempt_id, moment)
 
@@ -1472,6 +1593,8 @@ class Dispatcher:
                 **snapshot_fields,
                 **concurrency_fields,
                 **model_fields,
+                **exec_fields,
+                **guard_fields,
             )
             self.ledger.append(
                 "running",
@@ -1491,6 +1614,7 @@ class Dispatcher:
                 completed,
                 attempt_id=attempt_id,
                 attempt_dir=attempt_dir,
+                token_map=token_map,
             )
 
             # The acceptance reads the artefact of **this** attempt: a relative
@@ -1521,6 +1645,16 @@ class Dispatcher:
             # taken for the success of the current attempt.
             superseded, superseded_reason = self._superseded(card.task_id, epoch)
 
+            # --- R3-FIX: did the live run package change under us? ------
+            # The order itself is unaffected (it runs the pinned copies
+            # and the plane runs the code it imported), so the drift is
+            # reported as evidence instead of failing the verdict.
+            release_drift = None
+            if release_outcome is not None:
+                release_drift = self.release_guard.check_drift(release_outcome)
+                if release_drift:
+                    guard_fields["release_drift"] = release_drift
+
             self.ledger.append(
                 "done",
                 card.task_id,
@@ -1546,6 +1680,7 @@ class Dispatcher:
                 actor=who,
                 **snapshot_fields,
                 **model_fields_done,
+                **guard_fields,
             )
             # --- step 2b: fail_alert right after a red done (24h dedup) ---
             self._fail_alert(
@@ -1600,6 +1735,9 @@ class Dispatcher:
                 "epoch": epoch,
                 "attempt_dir": str(attempt_dir),
                 "previous_attempt_id": previous_attempt_id,
+                # --- R2-FIX · P0-2: which wrapper really ran ---
+                **exec_fields,
+                **guard_fields,
                 "superseded": superseded,
                 "superseded_reason": superseded_reason,
                 # --- step 2a (only present when the card declares a snapshot) ---
@@ -1616,6 +1754,39 @@ class Dispatcher:
             }
         finally:
             self._release_concurrency_lock(lock_path)
+            # R3-FIX: the production resource is free again.
+            self.resource_guard.release()
+
+    # ------------------------------------------------------------------
+    # R3-FIX — the resource key of a card (the artefact it writes)
+    # ------------------------------------------------------------------
+    def _resource_key(
+        self,
+        card: TaskCard,
+        workdir: str | os.PathLike[str] | None,
+    ) -> str | None:
+        """The production resource a card writes.
+
+        The acceptance artefact of the card is the file the execution
+        body writes.  Two dispatches of the same card compete for the
+        same key, so the second one is refused instead of writing the
+        same file.
+
+        Args:
+            card: The parsed card.
+            workdir: The working directory of the dispatch.
+
+        Returns:
+            The absolute path of the artefact (``None`` when the card has
+            no acceptance path).
+        """
+        path, _checks = parse_acceptance(card.acceptance)
+        if not path:
+            return None
+        if os.path.isabs(path):
+            return os.path.normpath(path)
+        base = Path(workdir) if workdir else Path(self.config.home)
+        return os.path.normpath(str(base / path))
 
     # ------------------------------------------------------------------
     def retry_policy(self, agent: str) -> RetryPolicy | None:
@@ -1651,6 +1822,7 @@ class Dispatcher:
         completed: list[str],
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
+        token_map: dict[str, str] | None = None,
     ) -> RunResult:
         kwargs: dict[str, Any] = {
             "workdir": workdir,
@@ -1663,6 +1835,8 @@ class Dispatcher:
             kwargs["attempt_id"] = attempt_id
         if self._runner_takes("attempt_dir"):
             kwargs["attempt_dir"] = attempt_dir
+        if self._runner_takes("token_map"):
+            kwargs["token_map"] = token_map
         return self.runner.run(task_text, **kwargs)
 
     def _run_with_retries(
@@ -1674,6 +1848,7 @@ class Dispatcher:
         completed: list[str],
         attempt_id: str | None = None,
         attempt_dir: str | os.PathLike[str] | None = None,
+        token_map: dict[str, str] | None = None,
     ) -> tuple[RunResult, int]:
         """Run the execution body, retrying with exponential backoff.
 
@@ -1694,6 +1869,7 @@ class Dispatcher:
                 completed,
                 attempt_id=attempt_id,
                 attempt_dir=attempt_dir,
+                token_map=token_map,
             )
             if policy is None or attempts >= policy.max_attempts:
                 break
@@ -1930,6 +2106,33 @@ class Dispatcher:
         except OSError:
             pass
         return path
+
+    # ------------------------------------------------------------------
+    def _exec_snapshot(
+        self, agent_name: str, attempt_dir: str | os.PathLike[str]
+    ) -> ExecutorSnapshot:
+        """Snapshot the executor of one attempt (R2-FIX · P0-2).
+
+        The wrapper of the agent is found in its command template — no
+        path is hardcoded.  The extra files to fingerprint (router,
+        harness rules, ...) come from the agent registry key
+        ``exec_fingerprint_files`` (``{path: label}`` or a list of
+        paths).  A failure is never fatal: the attempt then runs against
+        the live file and the reason is recorded.
+        """
+        spec = self.config.agents.get(agent_name)
+        if not isinstance(spec, dict):
+            spec = {}
+        template = str(spec.get("command") or "")
+        sources = spec.get("exec_fingerprint_files")
+        try:
+            return snapshot_executor(template, attempt_dir, fingerprint_sources=sources)
+        except Exception as exc:  # pragma: no cover - defensive
+            return ExecutorSnapshot(
+                applied=False,
+                reason=f"snapshot_error:{exc}",
+                package_version=ExecutorSnapshot().package_version,
+            )
 
     def _superseded(self, task_id: str | None, epoch: int) -> tuple[bool, str | None]:
         """Did the task move on while the worker was running?

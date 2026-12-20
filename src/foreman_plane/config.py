@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping
 
+from .guards import GuardSettings
+
 DEFAULT_TIMEOUT_S = 900
 DEFAULT_AGENT = "generic"
 
@@ -86,6 +88,9 @@ class ForemanConfig:
     enforced: dict[str, bool | None] = field(
         default_factory=lambda: {key: None for key in ENFORCED_KEYS}
     )
+    #: R3-FIX — the dispatch guards (release pinning, task numbers,
+    #: resource locks).  Without configuration every guard is inert.
+    guards: GuardSettings = field(default_factory=GuardSettings)
 
 
 def resolve_home(
@@ -275,6 +280,7 @@ def load_config(
         lease_s=_resolve_lease(env, settings),
         concurrency=resolve_concurrency(settings),
         enforced=resolve_enforced(settings),
+        guards=GuardSettings.from_settings(settings, home),
     )
 
 
@@ -310,6 +316,14 @@ def describe(config: ForemanConfig, env: Mapping[str, str] | None = None) -> dic
         "lease_s": config.lease_s,
         "concurrency": dict(config.concurrency),
         "enforced": dict(config.enforced),
+        "guards": {
+            "release_enabled": config.guards.release_enabled,
+            "task_ids_enabled": config.guards.task_ids_enabled,
+            "release_root": config.guards.release_root,
+            "idmap": config.guards.idmap_path,
+            "final_dir": config.guards.final_number_dir,
+            "lock_dir": config.guards.lock_dir,
+        },
         "default_agent": resolve_default_agent(env),
         "agents": sorted(config.agents),
     }
