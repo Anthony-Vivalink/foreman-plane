@@ -52,7 +52,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 __all__ = [
     "Isolation",
@@ -768,6 +768,181 @@ class Isolation:
         return changed
 
     # ------------------------------------------------------------------
+    # R13-FIX — the attribution of a detected change
+    # ------------------------------------------------------------------
+    def classify_changes(
+        self,
+        changes: Iterable[dict],
+        *,
+        window: tuple[float, float] | None = None,
+        authoritative: dict[str, Any] | None = None,
+        snapshot: dict[str, dict] | None = None,
+        tolerance_s: float = 2.0,
+    ) -> list[dict]:
+        """R13-FIX (§5-1) — classify a detected change **before** the switch.
+
+        A change of a final target is not automatically a violation of
+        the isolation: it can also be the work of *another* writer (an
+        external process, a parallel generation, an operator).  The
+        commit endpoint therefore sorts every detected change into one
+        of four classes **before** it touches the final:
+
+        ``confirmed_violation``
+            the change was written inside the execution window of this
+            attempt — the execution body bypassed the isolation.
+        ``external_conflict``
+            the change is provably **not** the body's: the live bytes
+            are a published version of this task, or the target was
+            touched outside the execution window.
+        ``read_error``
+            the final could not be read — nothing can be said about it.
+        ``unknown``
+            nothing can be said: no execution window, no timestamp, no
+            published version to compare with.
+
+        The important class is ``unknown``: the commit endpoint must not
+        guess.  A change it cannot attribute is a conflict, never a
+        violation — it may neither be blamed on the body nor be
+        overwritten (F: 不得覆盖他人字节).
+
+        Args:
+            changes: the detected changes (``detect_changes``).
+            window: ``(start, end)`` of the execution window of this
+                attempt, as POSIX timestamps.
+            authoritative: the published versions of the task
+                (final → sha256 for files, final → manifest for dirs).
+            snapshot: the state of the finals before the body ran.
+            tolerance_s: the slack around the window (a filesystem
+                timestamp is not exact).
+
+        Returns:
+            One record per change: ``final``, ``kind``, ``class``,
+            ``reason`` and the ``evidence`` the class was derived from.
+        """
+        auth = dict(authoritative or {})
+        snap = dict(snapshot or {})
+        classified: list[dict] = []
+        for change in changes or []:
+            final = str(change.get("final") or "")
+            kind = str(change.get("kind") or "")
+            digest = change.get("sha256")
+            entry = snap.get(final) if isinstance(snap.get(final), dict) else {}
+            mtime_ns, source = self._change_mtime(change)
+            evidence: dict[str, Any] = {
+                "final": final,
+                "kind": kind,
+                "live_sha256": digest,
+                "snapshot_sha256": entry.get("sha256"),
+                "authoritative_sha256": None,
+                "mtime_ns": mtime_ns,
+                "mtime_source": source,
+                "window_start": None,
+                "window_end": None,
+            }
+            published = auth.get(final)
+            if isinstance(published, str):
+                evidence["authoritative_sha256"] = published
+            elif isinstance(published, dict):
+                evidence["authoritative_sha256"] = {
+                    str(k): v for k, v in published.items()
+                }
+            if window is not None:
+                try:
+                    evidence["window_start"] = float(window[0])
+                    evidence["window_end"] = float(window[1])
+                except (TypeError, ValueError, IndexError):
+                    evidence["window_start"] = None
+                    evidence["window_end"] = None
+
+            if kind in ("unreadable", "dir_removed"):
+                klass, reason = "read_error", "final_unreadable"
+            elif self._matches_published_version(change, published):
+                klass, reason = "external_conflict", "published_version_present"
+            elif evidence["window_start"] is None:
+                klass, reason = "unknown", "no_execution_window"
+            elif mtime_ns is None:
+                klass, reason = "unknown", "no_timestamp"
+            else:
+                moment = mtime_ns / 1_000_000_000.0
+                start = float(evidence["window_start"]) - float(tolerance_s)
+                end = float(evidence["window_end"]) + float(tolerance_s)
+                if start <= moment <= end:
+                    klass, reason = (
+                        "confirmed_violation",
+                        "written_in_execution_window",
+                    )
+                else:
+                    klass, reason = (
+                        "external_conflict",
+                        "outside_execution_window",
+                    )
+            classified.append(
+                {
+                    "final": final,
+                    "kind": kind,
+                    "class": klass,
+                    "reason": reason,
+                    "evidence": evidence,
+                }
+            )
+        return classified
+
+    @staticmethod
+    def _change_mtime(change: dict) -> tuple[int | None, str | None]:
+        """The mtime that proves when a change was written."""
+        stat = change.get("stat")
+        if isinstance(stat, dict) and stat.get("mtime_ns") is not None:
+            try:
+                return int(stat["mtime_ns"]), "file_stat"
+            except (TypeError, ValueError):
+                pass
+        parent = change.get("parent_stat")
+        if isinstance(parent, dict) and parent.get("mtime_ns") is not None:
+            try:
+                return int(parent["mtime_ns"]), "parent_stat"
+            except (TypeError, ValueError):
+                pass
+        stats = change.get("stats")
+        if isinstance(stats, dict) and stats:
+            stamps: list[int] = []
+            for recorded in stats.values():
+                if isinstance(recorded, dict) and recorded.get("mtime_ns") is not None:
+                    try:
+                        stamps.append(int(recorded["mtime_ns"]))
+                    except (TypeError, ValueError):
+                        continue
+            if stamps:
+                return max(stamps), "child_stats"
+        return None, None
+
+    @staticmethod
+    def _matches_published_version(change: dict, published: Any) -> bool:
+        """Do the live bytes match a published version of the task?
+
+        A final that carries the bytes of the *published version* of the
+        task was written by the commit endpoint itself — an external
+        writer, not the execution body.
+        """
+        if published is None:
+            return False
+        kind = str(change.get("kind") or "")
+        if isinstance(published, str):
+            return kind == "written" and change.get("sha256") == published
+        if isinstance(published, dict):
+            stats = change.get("stats")
+            files = change.get("files")
+            if not isinstance(files, dict) or not files:
+                return False
+            for rel, digest in files.items():
+                if not isinstance(digest, str):
+                    return False
+                if published.get(str(rel)) != digest:
+                    return False
+            if isinstance(stats, dict) and stats:
+                return True
+        return False
+
+    # ------------------------------------------------------------------
     # the rollback (an unauthorised generation leaves nothing behind)
     # ------------------------------------------------------------------
     @staticmethod
@@ -1439,6 +1614,7 @@ class Isolation:
             "version": 2,
             "meta": dict(meta or {}),
             "phase": "prepared",
+            "usable": True,
             "ops": ops,
             "temps": list(temps or []),
             "manifest": dict(manifest or {}),
@@ -1491,6 +1667,49 @@ class Isolation:
             return True
         except (OSError, ValueError):
             return False
+
+    def invalidate_journal(
+        self, path: Path | str | None, reason: str = "refused"
+    ) -> bool:
+        """R13-FIX (§5-2) — mark a journal **unusable**.
+
+        A journal of a batch that was refused — an isolation violation,
+        an external conflict — may never restore bytes again: its
+        backup is the *live* content of the final, and that content may
+        be the bytes the violator wrote behind the isolation.  The
+        journal stays on disk as the evidence of the half-published
+        state; it is only marked unusable, so a later attempt skips it
+        instead of recovering a hostile baseline (F).
+
+        A journal that is already **committed** is a published version
+        of the task and is never invalidated.
+
+        Args:
+            path: the journal file.
+            reason: why the journal is unusable (recorded in it).
+
+        Returns:
+            ``True`` when the journal was marked unusable.
+        """
+        if path is None:
+            return False
+        jpath = Path(str(path))
+        try:
+            payload = json.loads(jpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("phase") == "committed":
+            return False
+        payload["usable"] = False
+        payload["invalidated_reason"] = str(reason or "refused")
+        payload["invalidated_at"] = time.time()
+        try:
+            self._write_journal(jpath, payload)
+        except OSError:
+            return False
+        return True
 
     def discard_journal(self, path: Path | None) -> bool:
         """Remove a journal and make the removal durable."""
@@ -1603,6 +1822,24 @@ class Isolation:
             )
             return recovered
 
+        # --- R13-FIX (§5-2) — an invalidated journal is evidence, not a
+        # batch.  It was written by a refused publish (an isolation
+        # violation or a conflict with an external writer); its backup is
+        # the live content of the final, which may be the bytes of the
+        # violator.  It is never restored — and it must not block the
+        # next authorised attempt either.
+        if isinstance(payload, dict) and payload.get("usable") is False:
+            recovered.append(
+                {
+                    "final": str(path),
+                    "action": "skipped_invalidated_journal",
+                    "reason": payload.get("invalidated_reason") or "refused",
+                }
+            )
+            if write_set is not None:
+                self._archive_journal(path, "journal-invalid")
+            return recovered
+
         # --- legacy / malformed journal: quarantine, touch nothing ------
         # R11-FIX (§3.4) — a journal of an unknown shape is evidence, not a
         # batch: only the immutable format of this endpoint (version 2, a
@@ -1689,6 +1926,7 @@ class Isolation:
 
         failed = False
         skipped_author = False
+        untrusted_baseline = False
         for record in reversed(ops):
             dst = Path(str(record.get("dst") or ""))
             new_sha = record.get("new_sha256")
@@ -1711,16 +1949,46 @@ class Isolation:
                 continue
             backup_raw = record.get("backup")
             backup = Path(str(backup_raw)) if backup_raw else None
+            trusted_sha = record.get("trusted_sha256")
             try:
                 if existed:
                     if not backup or not backup.is_file():
                         raise OSError("journal_backup_missing")
                     data = backup.read_bytes()
-                    # R11-FIX (§3.4) — the backup must be the bytes the
-                    # journal vouched for; a backup that does not match the
-                    # recorded old digest is not restored (evidence, not a
-                    # batch).
-                    if old_sha is not None and _sha256_bytes(data) != old_sha:
+                    data_sha = _sha256_bytes(data)
+                    # R11-FIX (§3.4) / R13-FIX (§5-2) — the restore baseline is
+                    # the **trusted** copy (the state of the final before the
+                    # body ran), never the live bytes; without a trusted
+                    # baseline the backup must still be the bytes the journal
+                    # vouched for (evidence, not a batch).
+                    if trusted_sha is not None:
+                        if data_sha != trusted_sha:
+                            recovered.append(
+                                {
+                                    "final": str(dst),
+                                    "action": "skipped_untrusted_baseline",
+                                    "expected_sha256": trusted_sha,
+                                    "backup_sha256": data_sha,
+                                }
+                            )
+                            untrusted_baseline = True
+                            continue
+                    elif record.get("baseline") == "untrusted":
+                        # R13-FIX (§5-2) — this journal has **no** trusted
+                        # baseline: its backup holds the live bytes, which
+                        # may be the ones the body wrote behind the
+                        # isolation.  They are never restored (F).
+                        recovered.append(
+                            {
+                                "final": str(dst),
+                                "action": "skipped_untrusted_baseline",
+                                "reason": "no_trusted_baseline",
+                                "backup_sha256": data_sha,
+                            }
+                        )
+                        untrusted_baseline = True
+                        continue
+                    elif old_sha is not None and data_sha != old_sha:
                         recovered.append(
                             {"final": str(dst), "action": "skipped_unknown_author"}
                         )
@@ -1762,6 +2030,23 @@ class Isolation:
                 {"final": str(path), "error": "journal_unknown_author"}
             )
             return recovered
+        if untrusted_baseline:
+            # R13-FIX (§5-2) — this journal is not a batch: its baseline is
+            # not the trusted state of the final.  It is archived as the
+            # evidence of the half-published state and removed, so that no
+            # later attempt can restore the suspicious bytes.  The publish
+            # itself is **not** blocked — the next authorised attempt has to
+            # be able to publish.
+            recovered.append(
+                {"final": str(path), "action": "journal_kept_untrusted_baseline"}
+            )
+            if write_set is not None:
+                self._archive_journal(path, "journal-untrusted")
+            if not self.discard_journal(path):
+                self.publish_errors.append(
+                    {"final": str(path), "error": "journal_unlink_failed"}
+                )
+            return recovered
         if not failed:
             if allowed is not None:
                 self._archive_journal(path)
@@ -1780,6 +2065,7 @@ class Isolation:
         journal_meta: dict | None = None,
         keep_journal: bool = False,
         authorize: "Callable[[], tuple[bool, str]] | None" = None,
+        trusted: dict[str, dict] | None = None,
     ) -> list[dict]:
         """Copy the accepted bytes to the final targets — as one batch.
 
@@ -1789,6 +2075,13 @@ class Isolation:
         flags, an authority re-check immediately before the first switch,
         and an **immutable** expected manifest derived from the published
         bytes (never re-read from the live final after the switch).
+
+        R13-FIX (§5-2) — the backup of a final is the **trusted** copy (the
+        state of the final before the execution body ran, given as
+        ``trusted``), never the live bytes: the live bytes may be the ones
+        the body wrote behind the isolation, and a restore baseline must
+        never be taken from them.  The live digest stays the credential of
+        the switch (the target must still hold what this batch backed up).
         """
         seeded = seeded or {}
         journal_meta = journal_meta or {}
@@ -2000,13 +2293,33 @@ class Isolation:
             item for _, _, items in plan for item in items
         ]
 
-        def backup(dst: Path) -> None:
+        # R13-FIX (§5-2) — the trusted copies (the state of the finals before
+        # the body ran) are the restore baseline of the batch.
+        trusted_sources: dict[str, Path] = {}
+        for target in write_set.targets:
+            entry = (trusted or {}).get(target.final)
+            if not isinstance(entry, dict):
+                continue
+            copy_raw = entry.get("copy")
+            if not copy_raw:
+                continue
+            copy_root = Path(str(copy_raw))
+            manifest = entry.get("manifest")
+            if isinstance(manifest, dict) and manifest:
+                for rel in manifest:
+                    trusted_sources[str(Path(target.final) / rel)] = copy_root / rel
+            else:
+                trusted_sources[str(Path(target.final))] = copy_root
+
+        def backup(dst: Path, trusted_copy: Path | None = None) -> None:
             record: dict = {
                 "dst": dst,
                 "existed": False,
                 "is_dir": False,
                 "backup": None,
                 "old_sha256": None,
+                "trusted_sha256": None,
+                "baseline": "live",
                 "new_sha256": None,
             }
             if dst.exists() or dst.is_symlink():
@@ -2015,12 +2328,36 @@ class Isolation:
                 if dst.is_file() or dst.is_symlink():
                     backup_root.mkdir(parents=True, exist_ok=True)
                     copy = backup_root / f"{len(backups)}-{dst.name}"
-                    copy.write_bytes(dst.read_bytes())
-                    record["backup"] = copy
                     try:
-                        record["old_sha256"] = _sha256_bytes(copy.read_bytes())
+                        live = dst.read_bytes()
                     except OSError:
-                        record["old_sha256"] = None
+                        live = None
+                    # the live digest is the credential of the switch
+                    record["old_sha256"] = (
+                        _sha256_bytes(live) if live is not None else None
+                    )
+                    # R13-FIX (§5-2) — the restore baseline is the trusted
+                    # copy, never the live bytes.
+                    trusted_data: bytes | None = None
+                    if trusted_copy is not None:
+                        try:
+                            trusted_data = trusted_copy.read_bytes()
+                        except OSError:
+                            trusted_data = None
+                    if trusted_data is not None:
+                        copy.write_bytes(trusted_data)
+                        record["trusted_sha256"] = _sha256_bytes(trusted_data)
+                        record["baseline"] = "snapshot"
+                    else:
+                        # R13-FIX (§5-2) — no trusted copy: the live bytes
+                        # are kept as the **evidence** of the half-published
+                        # state, but they are **not** a restore baseline —
+                        # they may be the bytes the body wrote behind the
+                        # isolation.  A later recovery must skip them.
+                        copy.write_bytes(live or b"")
+                        record["trusted_sha256"] = None
+                        record["baseline"] = "untrusted"
+                    record["backup"] = copy
                 elif dst.is_dir():
                     backup_root.mkdir(parents=True, exist_ok=True)
                     copy = backup_root / f"{len(backups)}-{dst.name}"
@@ -2105,16 +2442,9 @@ class Isolation:
                 return []
         try:
             for dst, data, _rel in all_ops:
-                backup(dst)
+                backup(dst, trusted_sources.get(str(dst)))
                 digest = _sha256_bytes(data)
                 backups[-1]["new_sha256"] = digest
-                if backups[-1]["existed"] and backups[-1]["is_dir"] is False:
-                    try:
-                        backups[-1]["old_sha256"] = _sha256_bytes(
-                            backups[-1]["backup"].read_bytes()
-                        )
-                    except OSError:
-                        backups[-1]["old_sha256"] = None
         except OSError as exc:
             self.publish_errors.append({"final": "", "error": f"backup_failed:{exc}"})
             return []
@@ -2154,6 +2484,11 @@ class Isolation:
                 "is_dir": bool(record["is_dir"]),
                 "backup": str(record["backup"]) if record["backup"] else None,
                 "old_sha256": record.get("old_sha256"),
+                # R13-FIX (§5-2) — the journal names the trusted baseline of
+                # the restore, so a later recovery never takes the suspicious
+                # live bytes for it.
+                "trusted_sha256": record.get("trusted_sha256"),
+                "baseline": record.get("baseline", "live"),
                 "new_sha256": _sha256_bytes(data),
                 "switched": False,
             }

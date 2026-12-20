@@ -1976,6 +1976,11 @@ class Dispatcher:
             # declared target got the production cwd back and could write
             # relative paths straight into the workspace.
             body_workdir = str(isolation.attempt_dir)
+            # R13-FIX (§5-1) — the **execution window** of this attempt: the
+            # only period in which a change of a final target can be the work
+            # of the execution body.  A change outside the window is an
+            # external conflict, never a violation.
+            window_start = time.time()
             result, attempts, lease_lost = self._run_with_retries(
                 card.task_id,
                 agent_name,
@@ -1987,6 +1992,8 @@ class Dispatcher:
                 token_map=token_map,
                 epoch=epoch,
             )
+            window_end = time.time()
+            execution_window = (window_start, window_end)
 
             # --- R7-FIX (M4): acceptance and model evidence BEFORE commit --
             # The acceptance reads the staged copy of **this** attempt.  It
@@ -2103,14 +2110,20 @@ class Dispatcher:
                     commit_state == "rejected"
                     and values.get("commit_reason") == "isolation_violation"
                 )
-                if refused_isolation:
+                # R13-FIX (§5-1) — **every** refusal ends the attempt without
+                # granting a success: the commit endpoint already wrote the
+                # ``refused`` event (the attempt-termination event that
+                # grants no success), so no ``done`` event may follow.
+                refused_commit = bool(values.get("refused")) or refused_isolation
+                if refused_commit:
                     # R12-FIX (§5-1) — the refusal says what happened: the
                     # body bypassed the isolation, so this batch never
                     # became the published version of the task.
                     commit_failed_note = (
-                        "the commit was refused (isolation_violation) — the body "
-                        "wrote a final target directly; no version of this task "
-                        "was accepted"
+                        f"the commit was refused ({values.get('commit_reason')}) — "
+                        "the attempt ended without publishing anything; the task "
+                        "stays open for an authorised attempt and no version of "
+                        "this task was accepted"
                     )
                 alert_acceptance = acceptance
                 if commit_state in ("failed", "rejected") and not commit_superseded_reason:
@@ -2130,12 +2143,12 @@ class Dispatcher:
                     release_drift = self.release_guard.check_drift(release_outcome)
                     if release_drift:
                         guard_fields["release_drift"] = release_drift
-                if refused_isolation:
+                if refused_commit:
                     # R12-FIX (§5-1) — a refused commit never closes the task:
                     # no done event, no accepted version, no false pass.  The
                     # refusal itself is recorded by the commit endpoint
-                    # (isolation_violation / write_rejected) and the task
-                    # stays open for an authorised attempt.
+                    # (isolation_violation / refused / write_rejected) and the
+                    # task stays open for an authorised attempt.
                     terminal_appended = True
                     return
                 append_terminal()
@@ -2171,6 +2184,10 @@ class Dispatcher:
                 ),
                 frozen=frozen_manifest,
                 finalize=settle_commit,
+                # R13-FIX (§5-1) — the window in which the body ran: the
+                # commit endpoint attributes a change of a final to the body
+                # only inside it.
+                execution_window=execution_window,
                 # R11-FIX (§3.4) — the evidence of the terminal event is
                 # handed to the commit endpoint: a closure that is replayed
                 # later may only carry a proven verdict (E).
@@ -2783,6 +2800,7 @@ class Dispatcher:
         frozen: dict[str, dict] | None = None,
         finalize: Callable[[dict[str, Any]], None] | None = None,
         terminal_evidence: dict[str, Any] | None = None,
+        execution_window: tuple[float, float] | None = None,
     ) -> dict[str, Any]:
         """Publish the accepted bytes — or refuse and roll back.
 
@@ -2791,6 +2809,15 @@ class Dispatcher:
         never touches a final target; it returns immediately.  The bytes
         are read from the published frozen copy, never from the mutable
         staged area.
+
+        R13-FIX (§5-1) — a detected change of a final target is **not**
+        automatically a violation of the isolation.  Every change is
+        classified **before** the switch: a confirmed violation (written
+        inside the execution window of this attempt) is refused after the
+        control copy won; an external conflict, a read error or an
+        unknown state stops the commit **without** touching the final —
+        the bytes of another writer are never overwritten and never
+        blamed on the execution body.
         """
         fields: dict[str, Any] = {
             "commit": "skipped",
@@ -2887,6 +2914,31 @@ class Dispatcher:
             authoritative: dict[str, object] = dict(auth_files)
             authoritative.update(auth_dirs)
 
+            # R13-FIX (§5-1) — a change of a final target is classified
+            # **before** the switch.  Only a change that was written inside
+            # the execution window of this attempt can be the work of the
+            # execution body; an external conflict, a read error and an
+            # unknown state are conflicts — they stop the commit without
+            # touching the final and are never blamed on the body.
+            classification = isolation.classify_changes(
+                changes,
+                window=execution_window,
+                authoritative=authoritative,
+                snapshot=snapshot,
+            )
+            fields["change_classification"] = classification
+            violations = [
+                item
+                for item in classification
+                if item.get("class") == "confirmed_violation"
+            ]
+            conflicts = [
+                item
+                for item in classification
+                if item.get("class")
+                in ("external_conflict", "read_error", "unknown")
+            ]
+
             gate_ok, gate_reason = precheck or (True, "ok")
             if execution is not None:
                 if execution.timed_out:
@@ -2942,6 +2994,77 @@ class Dispatcher:
                 )
                 return finish(fields)
 
+            if conflicts:
+                # R13-FIX (§5-1) — the change of a final target cannot be
+                # attributed to the execution body: it is an external
+                # conflict, a read error or an unknown state.  The commit
+                # stops **here** — the final is not switched, not restored
+                # and not overwritten, and the body is not accused.  The
+                # attempt ends in a refusal that grants no success.
+                klass = str(conflicts[0].get("class") or "unknown")
+                refusal_reason = {
+                    "external_conflict": "external_conflict",
+                    "read_error": "final_unreadable",
+                }.get(klass, "unattributed_change")
+                fields.update(
+                    {
+                        "commit": "rejected",
+                        "commit_reason": refusal_reason,
+                        "published": [],
+                        "rolled_back": [],
+                        "refused": True,
+                        "refused_reason": refusal_reason,
+                        "refused_class": klass,
+                        "rejected": isolation.quarantine(changes),
+                    }
+                )
+                # R13-FIX (§5-1) — a prepared journal of an older
+                # generation may not be used to restore a final whose state
+                # is not proven: it is marked unusable (the file stays as
+                # the evidence of the half-published state).
+                isolation.invalidate_journal(
+                    self._commit_journal_path(card.task_id), refusal_reason
+                )
+                self.ledger.append(
+                    "refused",
+                    card.task_id,
+                    reason=refusal_reason,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    verdict=None,
+                    acceptance_ok=False,
+                    evidence=classification,
+                    notes=[
+                        "the state of a final target could not be attributed to "
+                        "the execution body — the commit stopped without "
+                        "touching the final; nothing was published and no "
+                        "version of this task was accepted"
+                    ],
+                    actor=actor,
+                )
+                self.ledger.append(
+                    "write_rejected",
+                    card.task_id,
+                    reason=refusal_reason,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in conflicts],
+                    rolled_back=[],
+                    notes=[
+                        "the commit was refused — the final target was not "
+                        "overwritten and the execution body was not blamed"
+                    ],
+                    actor=actor,
+                )
+                # R13-FIX (§5-1) — the write authority of this generation
+                # dies with the attempt: the refusal is immediate and
+                # durable, the old generation may not write any more.
+                if attempt_id and epoch is not None:
+                    self._mark_lease_lost(
+                        card.task_id, epoch, f"commit_refused:{refusal_reason}"
+                    )
+                return finish(fields)
+
             if not gate_ok:
                 evidence = isolation.quarantine(changes)
                 # R11-FIX (§3.4) — the rollback is a write to the final
@@ -2994,11 +3117,24 @@ class Dispatcher:
 
             journal_path = self._commit_journal_path(card.task_id)
             journal_to_clear = journal_path
+            # R13-FIX (§5-2) — the restore baseline of the batch is the
+            # **trusted** state of the finals (the snapshot taken before
+            # the body ran), never the live bytes: the live bytes may be
+            # the ones the body wrote behind the isolation.
+            trusted_copies = {
+                final: {
+                    "copy": entry.get("copy"),
+                    "manifest": entry.get("manifest") or {},
+                }
+                for final, entry in (snapshot or {}).items()
+                if isinstance(entry, dict) and entry.get("copy")
+            }
             published = isolation.publish(
                 write_set,
                 seeded=seeded,
                 frozen=frozen,
                 journal_path=journal_path,
+                trusted=trusted_copies,
                 journal_meta={
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
@@ -3121,24 +3257,32 @@ class Dispatcher:
             # result), but the commit itself is refused: no sidecar, no
             # committed journal, and no done event — an attempt that
             # bypassed the isolation must never be counted as a success.
-            # The journal stays *prepared*: it is the evidence of the
-            # half-published state and the next authorised attempt
-            # recovers it conditionally.
-            if changes:
+            # The journal is marked unusable: it must never resurrect the
+            # violating bytes in the next generation, and its restore
+            # baseline is the trusted copy — never the suspicious live
+            # bytes (R13-FIX §5-1).
+            # R13-FIX (§5-1) — only a **confirmed** violation (a change
+            # written inside the execution window of this attempt) ends
+            # here; every other change was already refused before the
+            # switch.
+            if violations:
                 fields.update(
                     {
                         "commit": "rejected",
                         "commit_reason": "isolation_violation",
                         "published": [],
                         "isolation_violation": True,
+                        "refused": True,
+                        "refused_reason": "isolation_violation",
                     }
                 )
+                isolation.invalidate_journal(journal_path, "isolation_violation")
                 self.ledger.append(
                     "isolation_violation",
                     card.task_id,
                     attempt_id=attempt_id,
                     epoch=epoch,
-                    targets=[item.get("final") for item in changes],
+                    targets=[item.get("final") for item in violations],
                     notes=[
                         "the body wrote a final target directly — the isolation "
                         "was bypassed; the commit was refused and no version of "
@@ -3152,13 +3296,37 @@ class Dispatcher:
                     reason="isolation_violation",
                     attempt_id=attempt_id,
                     epoch=epoch,
-                    targets=[item.get("final") for item in changes],
+                    targets=[item.get("final") for item in violations],
                     notes=[
                         "the commit was refused — the execution body bypassed "
                         "the isolation and wrote a final target directly"
                     ],
                     actor=actor,
                 )
+                # R13-FIX (§5-1) — the attempt ends in a refusal: no
+                # success is granted, the task stays open for an authorised
+                # attempt and the write authority of this generation dies
+                # immediately (not after the lease expires).
+                self.ledger.append(
+                    "refused",
+                    card.task_id,
+                    reason="isolation_violation",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    verdict=None,
+                    acceptance_ok=False,
+                    evidence=classification,
+                    notes=[
+                        "the attempt ended in a refused commit — nothing was "
+                        "published, the task stays open and this generation may "
+                        "not write any more"
+                    ],
+                    actor=actor,
+                )
+                if attempt_id and epoch is not None:
+                    self._mark_lease_lost(
+                        card.task_id, epoch, "commit_refused:isolation_violation"
+                    )
                 return finish(fields)
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id

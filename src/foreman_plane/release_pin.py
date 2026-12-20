@@ -576,7 +576,7 @@ def release_holders(events: Iterable[Any], release_id: str) -> list[str]:
         if isinstance(exec_release, Mapping) and attempt_id:
             if str(exec_release.get("release_id") or "") == str(release_id):
                 pinned.add(attempt_id)
-        if kind in ("done", "cancelled") and attempt_id:
+        if kind in ("done", "cancelled", "refused") and attempt_id:
             closed.add(attempt_id)
     return sorted(aid for aid in pinned if aid not in closed)
 

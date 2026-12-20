@@ -117,12 +117,13 @@ __all__ = [
 ]
 
 TERMINAL_STATUSES = ("done", "cancelled")
-NON_TERMINAL_STATUSES = ("dispatched", "running", "blocked")
+NON_TERMINAL_STATUSES = ("dispatched", "running", "blocked", "refused")
 
 #: v0.3.0 — statuses a task can leave again by dispatching it anew.
 #: ``blocked`` never entered the plane (gate refused it), ``stale`` lost its
-#: lease.  Both stay re-dispatchable, otherwise the task graph deadlocks.
-RECOVERABLE_STATUSES = ("blocked", "stale")
+#: lease, ``refused`` ended in a refused commit (R13-FIX).  All three stay
+#: re-dispatchable, otherwise the task graph deadlocks.
+RECOVERABLE_STATUSES = ("blocked", "stale", "refused")
 
 #: statuses that hold a lease while the worker is supposed to be alive.
 LEASE_STATUSES = ("dispatched", "running")
@@ -245,6 +246,10 @@ def infer_attempt_state(state: dict | None, now: datetime | None = None) -> str:
         return "outcome_unknown" if late else "finished"
     if status == "blocked":
         return "not_started"
+    if status == "refused":
+        # R13-FIX — the attempt ended without publishing anything; the
+        # attempt itself is over, the task is open again.
+        return "finished"
     if status == "stale":
         return "interrupted"
     if status in LEASE_STATUSES:
@@ -482,6 +487,22 @@ class Ledger:
                 # a competing request was refused — record only, the state
                 # of the task is never touched by a rejection
                 self._count_rejection(state, record, field)
+            elif kind == "refused":
+                # R13-FIX — the attempt ended in a **refused commit** (an
+                # isolation violation, an external conflict, a read error
+                # or an unknown final state).  The attempt is over, but it
+                # published nothing: the task is *not* done, it is
+                # ``refused`` — re-dispatchable, and no longer holding the
+                # plane (the lease dies with the attempt).
+                if self._is_superseded(state, event_epoch):
+                    self._count_late_receipt(state, record, field)
+                else:
+                    state["status"] = "refused"
+                    state["verdict"] = "fail"
+                    state["acceptance_ok"] = False
+                    state["reason"] = field("reason")
+                    state["refused_at"] = record.get("ts")
+                    state["refused_evidence"] = field("evidence")
             elif kind == "done":
                 if self._is_superseded(state, event_epoch):
                     # the receipt belongs to an attempt that was cancelled
