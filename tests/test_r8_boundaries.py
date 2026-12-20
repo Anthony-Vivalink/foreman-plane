@@ -214,7 +214,11 @@ class ByteFreezeTests(R8TestCase):
 
 
 class HalfBatchTests(R8TestCase):
-    def test_crash_journal_rolls_the_partial_batch_back(self) -> None:
+    def test_crash_journal_of_the_legacy_format_is_quarantined(self) -> None:
+        """R10-FIX (§3.2-2) — a journal without ``new_sha256``/``switched``
+        cannot prove which bytes it switched, so it is quarantined and
+        **nothing** in the production tree is touched."""
+
         attempt = self.home / "attempt-recover"
         isolation = Isolation(attempt)
         a = self.production / "a.txt"
@@ -254,12 +258,17 @@ class HalfBatchTests(R8TestCase):
             encoding="utf-8",
         )
 
-        isolation.publish(WriteSet(), journal_path=journal)
+        isolation.publish(
+            WriteSet(), journal_path=journal, journal_meta={"task_id": TASK}
+        )
 
-        self.assertEqual(a.read_text(encoding="utf-8"), "OLD-A\n")
+        self.assertEqual(a.read_text(encoding="utf-8"), "NEW-A\n")
         self.assertEqual(b.read_text(encoding="utf-8"), "OLD-B\n")
-        self.assertFalse(journal.exists(), "the recovered journal must be consumed")
-        self.assertTrue(isolation.recovered_journals)
+        actions = [item.get("action") for item in isolation.recovered_journals]
+        self.assertIn("quarantined_legacy", actions, isolation.recovered_journals)
+        self.assertTrue(isolation.publish_errors, "the publish must fail closed")
+        archived = list((isolation.control_root / "journal-quarantine").glob("*"))
+        self.assertTrue(archived, "the quarantined journal is kept as evidence")
 
 
 class TerminalSplitTests(R8TestCase):
