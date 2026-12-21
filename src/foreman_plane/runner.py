@@ -2888,18 +2888,21 @@ class Dispatcher:
         ):
             self._defer_closure(task_id, "pending_closure_without_evidence", actor, record)
             return
-        already = False
+        # R19-FIX (R18-EVAL §7 第 1 条「所有闭合决策读错即挂起」) —
+        # 这一条查账在旧实现里是宽松读，读失败被吞成 ``already=False``，
+        # 于是继续往下走、把已有的 fail 重放成 pass（§4.4 的 fail→pass）。
+        # 闭合决策里**任何**读错都必须挂起，不签绿。
         try:
-            for event in self.ledger.events(task_id):
-                if (
-                    event.get("event") in ("done", "superseded")
-                    and str(event.get("attempt_id")) == str(attempt_id)
-                    and event.get("epoch") == epoch
-                ):
-                    already = True
-                    break
+            checked_events = self.ledger.events(task_id, strict=True)
         except Exception:
-            already = False
+            self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
+            return
+        already = any(
+            event.get("event") in ("done", "superseded")
+            and str(event.get("attempt_id")) == str(attempt_id)
+            and event.get("epoch") == epoch
+            for event in checked_events
+        )
         if already:
             # R18-FIX (R17-EVAL §6-1 第 1 条「三条路径共用一套校验集」)
             # — 回执在，但登记可能还没有（旧版恢复路径只补回执）。登记
@@ -2948,18 +2951,21 @@ class Dispatcher:
             if sidecar_payload.get("commit_id") != commit_id:
                 # R11-FIX (§3.4) — the record is the only receipt of our
                 # version: it is kept unless a **newer** closure exists.
-                newer_closed = False
+                # R19-FIX: 闭合决策的这一读同样必须严格 —— 读错即挂起，
+                # 不能吞成 ``newer_closed=False`` 而继续重放成 pass。
                 try:
-                    for event in self.ledger.events(task_id):
-                        if (
-                            event.get("event") in ("done", "superseded")
-                            and event.get("commit_id")
-                            and event.get("commit_id") != commit_id
-                        ):
-                            newer_closed = True
-                            break
+                    newer_events = self.ledger.events(task_id, strict=True)
                 except Exception:
-                    newer_closed = False
+                    self._defer_closure(
+                        task_id, "ledger_unreadable_at_closure", actor, record
+                    )
+                    return
+                newer_closed = any(
+                    event.get("event") in ("done", "superseded")
+                    and event.get("commit_id")
+                    and event.get("commit_id") != commit_id
+                    for event in newer_events
+                )
                 if newer_closed:
                     self._clear_pending_closure(task_id)
                     return
