@@ -100,6 +100,7 @@ from .errors import UnknownTaskError
 
 __all__ = [
     "Ledger",
+    "LedgerUnreadable",
     "TERMINAL_STATUSES",
     "NON_TERMINAL_STATUSES",
     "RECOVERABLE_STATUSES",
@@ -281,6 +282,70 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+class _LedgerPath(str):
+    """The path of a ledger, as a string that also compares to a ``Path``.
+
+    ``LedgerUnreadable.path`` must be usable in both worlds: ``exc.path ==
+    str(path)`` and ``exc.path == Path(...)`` are both true.
+    """
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, os.PathLike):
+            return str(self) == os.fspath(other)
+        return str.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+
+class LedgerUnreadable(RuntimeError):
+    """The ledger could not be read, or it is not intact (R16-EVAL §4.1).
+
+    The lenient reader swallows every read failure and returns ``[]`` — an
+    unreadable ledger is then indistinguishable from an **empty** ledger.
+    Upstream code that folds "which bytes have been proven" sees "no
+    history" and treats the live bytes as a fresh baseline: unproven bytes
+    get signed in and a batch passes.
+
+    The strict reader therefore distinguishes three states at the read
+    boundary:
+
+    ==========================================  =====================
+    state                                      strict reader
+    ==========================================  =====================
+    **empty** — the file does not exist         ``[]`` (never an error)
+    **unreadable** — ``OSError`` / bad UTF-8   :class:`LedgerUnreadable`
+    **corrupt** — a malformed line             :class:`LedgerUnreadable`
+    ==========================================  =====================
+
+    Attributes:
+
+    ``path``
+        the ledger that could not be read.
+    ``reason``
+        ``"unreadable"`` (the read itself failed) or ``"corrupt"`` (the
+        bytes were read but a line is not a JSON object).
+    """
+
+    def __init__(self, path: Any, reason: str = "unreadable", detail: str = "") -> None:
+        self.path = _LedgerPath(path)
+        self.reason = str(reason)
+        self.detail = str(detail or "")
+        message = f"ledger {self.path} is {self.reason}"
+        if self.detail:
+            message = f"{message}: {self.detail}"
+        self.message = message
+        super().__init__(message)
+
+
 class Ledger:
     """Append-only JSONL ledger."""
 
@@ -331,31 +396,86 @@ class Ledger:
     # ------------------------------------------------------------------
     # reading
     # ------------------------------------------------------------------
-    def events(self, task_id: str | None = None) -> list[dict]:
+    def events(self, task_id: str | None = None, strict: bool = False) -> list[dict]:
         """All events (optionally filtered by task id), oldest first.
 
         A truncated or half written line is skipped — a ledger that was cut
         in the middle of a write must never crash a reader.
+
+        With ``strict=True`` the reader stops swallowing failures (R16-EVAL
+        §4.1) and distinguishes the three states of a ledger:
+
+        * **empty** — the file does not exist: an empty ledger is never an
+          error, the reader returns ``[]``;
+        * **unreadable** — the read failed (``OSError``, e.g. the path is a
+          directory, or a broken UTF-8 byte sequence): raises
+          :class:`LedgerUnreadable` with ``reason == "unreadable"``;
+        * **corrupt** — a line is not valid JSON, or valid JSON that is not
+          an object: raises :class:`LedgerUnreadable` with
+          ``reason == "corrupt"``.
+
+        One exception stays tolerated even in strict mode: a malformed
+        **final** line of a file that does not end with a newline is a
+        half-written tail (the writer crashed in the middle of an append),
+        so it is skipped like in the lenient mode.
+
+        The lenient default (``strict=False``) is unchanged: a read failure
+        yields ``[]`` and a malformed line is skipped.
         """
         try:
             raw = self.path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except FileNotFoundError:
+            # a ledger that was never written is an **empty** ledger —
+            # never an error, not even in strict mode.
+            raw = ""
+        except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise LedgerUnreadable(
+                    self.path,
+                    reason="unreadable",
+                    detail=f"{type(exc).__name__}: {exc}",
+                ) from exc
             return []
         out: list[dict] = []
-        for line in raw.splitlines():
+        lines = raw.splitlines()
+        last = len(lines) - 1
+        # the file does not end with a newline -> the last line may be a
+        # half-written tail (a crash during the append) and stays tolerated.
+        tail_is_open = bool(raw) and not raw.endswith(("\n", "\r"))
+        for index, line in enumerate(lines):
             chunk = line.strip()
             if not chunk:
                 continue
+            half_written_tail = index == last and tail_is_open
             try:
                 record = json.loads(chunk)
-            except ValueError:
+            except ValueError as exc:
+                if strict and not half_written_tail:
+                    raise LedgerUnreadable(
+                        self.path,
+                        reason="corrupt",
+                        detail=f"line {index + 1} is not valid JSON: {exc}",
+                    ) from exc
                 continue
             if not isinstance(record, dict):
+                if strict and not half_written_tail:
+                    raise LedgerUnreadable(
+                        self.path,
+                        reason="corrupt",
+                        detail=f"line {index + 1} is not a JSON object",
+                    )
                 continue
             if task_id is not None and record.get("task_id") != task_id:
                 continue
             out.append(record)
         return out
+
+    def read_strict(self) -> list[dict]:
+        """All events, oldest first — a corrupt/unreadable ledger raises.
+
+        Convenience wrapper around ``events(strict=True)``.
+        """
+        return self.events(strict=True)
 
     # ------------------------------------------------------------------
     # folding

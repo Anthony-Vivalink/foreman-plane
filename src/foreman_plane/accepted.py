@@ -22,6 +22,17 @@ R16-FIX（R15-EVAL §6-1「先让来源证明按资源和整批生效，缺证�
    只去掉那一次提交写的版本，更早的一代**回到台面上**（R15 会得到空表）。
 
 登记簿只回答「我们接受过这个资源的什么、来源是谁」，它自己不决定任何事。
+
+R17-FIX（R16-EVAL §4.4 / §4.5 / §5）在 R16 的基础上补三件事：
+
+1. **删除按子项身份记账**（§4.4）：一代的清单是**整版**的 —— 上一代
+   接受过、这一代没有的子项就是**删除**（``exists=False``）。这个判断
+   按**子项身份**（规范化路径）做，不再只看**同一个声明根**：先独立
+   声明子文件、后通过父目录删掉它，也是一次删除。
+2. **消标的合成边界**（§4.5）：消标只认**同一个子项**上的写入，写入
+   必须落在「打标」与「消标」**之间**，而且那个提交**没有被撤销**。
+3. **旧账迁移是显式的**（§5）：旧账里「消标不带 ``mark_seq``」的形状
+   只有在运维**显式**跑一次迁移之后才会被认；新事件一律按新规则判。
 """
 
 from __future__ import annotations
@@ -35,6 +46,7 @@ __all__ = [
     "is_under",
     "AcceptedRegistry",
     "fold_source_proof",
+    "migrate_legacy_events",
 ]
 
 
@@ -219,6 +231,13 @@ class AcceptedRegistry:
         # 明细事件：如果同一提交的完整清单已经落盘，这条明细不重复登记。
         if final in self._covered.get(str(record.get("commit_id") or ""), set()):
             return
+        # R17-FIX (R16-EVAL §5「旧账兼容退化」) — 迁移把「已经被同一提交
+        # 的完整清单覆盖」的旧明细标成 ``covered``：它不再重复登记（清单
+        # 才是权威）。但**写入**仍然记下来 —— 消标要看的是「这个提交写过
+        # 这个资源」，不是「这个资源有几条明细」。
+        if record.get("covered"):
+            self.writes.append((index, final, record.get("commit_id")))
+            return
         rel = str(record.get("rel") or "")
         entry = self._make_entry(final, rel, record, index)
         self._push(final, rel, entry)
@@ -266,9 +285,6 @@ class AcceptedRegistry:
                 for rel, info in spec.items()
                 if rel not in ("kind",)
             }
-        previous_rels: set[str] = set()
-        for generation in self.generations.get(final, []):
-            previous_rels |= set((generation.get("items") or {}).keys())
         written: dict[str, dict[str, Any]] = {}
         for rel in sorted(items):
             info = items[rel] if isinstance(items[rel], dict) else {"sha256": items[rel]}
@@ -286,7 +302,17 @@ class AcceptedRegistry:
         # R16-FIX (§6-1) — **整版替换**：上一代有、这一代没有的子项被记为
         # 「不存在」（删除项进清单）。否则两代各写一部分时，清单会一直留
         # 着上一代的残项（混版）。
-        for rel in sorted(previous_rels - set(written)):
+        #
+        # R17-FIX (R16-EVAL §4.4「跨根删除 + 空树版本」) — 这一步按
+        # **子项身份**（规范化路径）判断，不再只看**同一个声明根**。
+        # 旧实现只统计 ``self.generations[final]``（同一个根下的历代），
+        # 于是「先**独立**声明子文件、后由**父目录**的清单删掉它」这一种
+        # 删除根本没有被记下来：登记簿仍然报着那个子文件的**旧版本**，
+        # 旧字节被当成「已证明」签进清单。
+        for item_path in self._deleted_items(final, kind, index, written):
+            rel = _rel_under(final, item_path)
+            if rel is None:
+                continue
             entry = self._make_entry(
                 final, rel, record, index, sha256=None, exists=False, kind="dir_item"
             )
@@ -301,6 +327,51 @@ class AcceptedRegistry:
             }
         )
         self.writes.append((index, final, record.get("commit_id")))
+
+    def _deleted_items(
+        self,
+        final: str,
+        kind: str,
+        index: int,
+        written: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """The item paths this generation **deletes**.
+
+        A generation is the **complete** manifest of the resource it
+        declares: an item that was accepted before and is not in the
+        manifest any more is **deleted** (``exists=False``).
+
+        R17-FIX (R16-EVAL §4.4) — the deletion is decided on the **item
+        identity** (the canonical path of the item), never on the
+        declaration root.  A child that was accepted **on its own** and
+        is later dropped by the manifest of its **parent directory** is
+        the very same deletion — it must be visible from every
+        declaration root of that item, otherwise the deleted bytes stay
+        in the registry as an accepted version.
+
+        The root itself is a deletion candidate only for a **file**
+        resource (a file is its own item); a directory root is not an
+        item of its own manifest.
+        """
+        candidates: list[str] = []
+        written_paths = {
+            str(entry.get("item_path") or "") for entry in written.values()
+        }
+        prefix = final.rstrip("/") + "/"
+        paths = [path for path in self.item_versions if path.startswith(prefix)]
+        if kind == "file" and final in self.item_versions:
+            paths.append(final)
+        for item_path in sorted(set(paths)):
+            if item_path in written_paths:
+                continue
+            versions = self.item_versions.get(item_path) or []
+            latest = versions[-1] if versions else None
+            if latest is not None and int(latest.get("index") or 0) >= index:
+                # written by **this** event (another final of the same
+                # batch) — that is a write, not a deletion
+                continue
+            candidates.append(item_path)
+        return candidates
 
     def _revoke(self, record: dict) -> None:
         commit_id = record.get("commit_id")
@@ -362,9 +433,18 @@ class AcceptedRegistry:
                 best = entry
         if best is not None:
             return str(best.get("commit_id"))
-        for generation in self.generations.get(normalise_resource(final), []):
-            if generation.get("commit_id"):
-                return str(generation.get("commit_id"))
+        # R17-FIX (R16-EVAL §4.4「空树版本」) — 一个**没有子项**的资源
+        # （空树、空文件）没有子项可查，退回到**代际**记录。旧实现取的是
+        # **最早**一代的提交号，于是两次连续的空树登记（c1 → c2）报出来的
+        # 仍然是 c1 —— 登记簿落后了一代。这里取**最新**（且没有被撤销的）
+        # 一代。
+        for generation in reversed(self.generations.get(normalise_resource(final), [])):
+            commit_id = generation.get("commit_id")
+            if not commit_id:
+                continue
+            if str(commit_id) in self.revoked:
+                continue
+            return str(commit_id)
         return None
 
     def prove_map(self) -> dict[str, str]:
@@ -386,12 +466,28 @@ class AcceptedRegistry:
             out[item_path] = str(digest)
         return out
 
-    def written_after(self, final: Any, commit_id: Any, index: int) -> bool:
-        """Did ``commit_id`` write an accepted version of this resource
-        **after** the event at ``index``?
+    def written_after(
+        self,
+        final: Any,
+        commit_id: Any,
+        index: int,
+        until: int | None = None,
+    ) -> bool:
+        """Did ``commit_id`` write an accepted version of **this** item
+        **after** the event at ``index`` (and **before** ``until``)?
 
         R16-FIX (§6-1) — 消标必须绑定**更新的**同资源提交：旧提交的编号
         重放一次，什么也消不掉。
+
+        R17-FIX (R16-EVAL §4.5「消标的合成边界」) — 三条边界：
+
+        * ``until`` —— 这次写入必须落在**打标**与**消标****之间**。
+          「打标 → 消标 → 未来登记」里的那次登记是**将来**的证据，
+          消不掉**当时**的标记。
+        * **同一个子项** —— 父目录/子文件的**前缀关系不是**同一个子项：
+          子文件上的标记不会被父目录的一次登记消掉（换挡声明粒度
+          绕不过去）。
+        * **没有被撤销** —— 被撤销的提交写的版本不算证据。
         """
         if not commit_id:
             return False
@@ -399,14 +495,15 @@ class AcceptedRegistry:
         for event_index, final_key, written_commit in self.writes:
             if event_index <= index:
                 continue
+            if until is not None and event_index >= int(until):
+                continue
             if str(written_commit or "") != str(commit_id):
                 continue
-            if (
-                final_key == key
-                or final_key.startswith(key.rstrip("/") + "/")
-                or key.startswith(final_key.rstrip("/") + "/")
-            ):
-                return True
+            if str(written_commit or "") in self.revoked:
+                continue
+            if final_key != key:
+                continue
+            return True
         return False
 
     def compare(self, final: Any, live: dict[str, dict]) -> list[dict]:
@@ -488,7 +585,10 @@ class AcceptedRegistry:
         return diffs
 
 
-def fold_source_proof(events: Iterable[dict] | None) -> tuple[AcceptedRegistry, dict[str, dict]]:
+def fold_source_proof(
+    events: Iterable[dict] | None,
+    migrate: bool = False,
+) -> tuple[AcceptedRegistry, dict[str, dict]]:
     """Fold the ledger **once** into the registry and the isolation marks.
 
     R16-FIX (R15-EVAL §6-1) — **一次一致读账**：登记簿和「未证明」标记来自
@@ -501,10 +601,24 @@ def fold_source_proof(events: Iterable[dict] | None) -> tuple[AcceptedRegistry, 
     * it is bound to a ``commit_id`` (a lone,先行 event clears nothing),
     * it carries the ``mark_seq`` of the mark it clears (an old mark's
       number replays nothing), and
-    * that commit really wrote the accepted version of the same resource
-      **after** the mark was written.
+    * that commit really wrote the accepted version of the **same item**
+      **between** the mark and this very event — the write is not
+      revoked, and a parent/child relation is **not** the same item.
+
+    R17-FIX (R16-EVAL §4.5) — the unmark event is the **upper bound**
+    of the write it accepts: a registration that happens **after** the
+    unmark is a *later* fact and cannot clear a mark that was written
+    before it.
+
+    R17-FIX (R16-EVAL §5) — ``migrate=True`` runs the **explicit**
+    legacy migration first (see ``migrate_legacy_events``).  The
+    migration is **never** applied implicitly: a new ledger is folded
+    with the strict rules, and only an operator who upgrades an old
+    ledger asks for the migration.
     """
     records = [rec for rec in (events or []) if isinstance(rec, dict)]
+    if migrate:
+        records = migrate_legacy_events(records)
     registry = AcceptedRegistry.from_events(records)
     marks: dict[str, dict] = {}
     counters: dict[str, int] = {}
@@ -544,7 +658,168 @@ def fold_source_proof(events: Iterable[dict] | None) -> tuple[AcceptedRegistry, 
                 continue
             if int(mark_seq) != int(mark.get("mark_seq") or 0):
                 continue
-            if not registry.written_after(key, commit_id, int(mark.get("index") or 0)):
+            # R17-FIX (R16-EVAL §4.5) — 这次写入必须落在**打标**与**消标**
+            # 之间、写的是**同一个子项**、而且那个提交**没有被撤销**。
+            if not registry.written_after(
+                key,
+                commit_id,
+                int(mark.get("index") or 0),
+                until=index,
+            ):
                 continue
             marks.pop(key, None)
     return registry, marks
+
+
+def migrate_legacy_events(events: Iterable[dict] | None) -> list[dict]:
+    """Migrate a **legacy** ledger into the current shape.
+
+    R17-FIX (R16-EVAL §5「旧账兼容退化」) — R16 之前，消标事件**不**带
+    ``mark_seq``：旧账里合法的形状是「打标 → 同资源的登记 c2 → 带着 c2
+    的消标」。R16 之后这种消标什么也消不掉（缺序号），于是已经**关闭**
+    的资源被重新冻住 —— 升级不能把旧账重新冻上，但新规则对新事件必须
+    一样严。
+
+    所以迁移是**显式**的一步：运维在升级旧账时跑一次它，得到的还是
+    **同样严格**的规则 —— 迁移只补上缺失的 ``mark_seq``，不放松任何
+    判定。它**不会**在 ``fold_source_proof`` 里自动发生。
+
+    迁移做两件事：
+
+    1. 给旧形状的 ``final_proven`` **补上** ``mark_seq``（按账本顺序
+       重算当前标记的序号）。只有在下面三条**全部**成立时才补：
+
+       * 事件带着 ``commit_id``；
+       * 它指的是**当时还开着**的标记；
+       * 标记与消标**之间**有一次**同一个子项**的、**没有被撤销**的
+         写入。
+
+       任何一条不成立，这条事件**原样不动** —— 它什么也消不掉。
+
+    2. 把「同一提交的完整清单已经写过、但这条明细自己不带清单」的旧
+       明细标成 ``covered``：清单才是权威，这条明细不再重复登记。
+
+    迁移是**幂等**的：跑两次和跑一次的结果一样。
+    """
+    records = [rec for rec in (events or []) if isinstance(rec, dict)]
+    out = [dict(rec) for rec in records]
+    registry = AcceptedRegistry.from_events(records)
+    # --- 1. the legacy ``final_proven`` without ``mark_seq`` -----------
+    marks: dict[str, dict] = {}
+    counters: dict[str, int] = {}
+    for index, record in enumerate(records):
+        kind = str(record.get("event") or "")
+        final = record.get("final")
+        if not isinstance(final, str) or not final:
+            continue
+        key = normalise_resource(final)
+        if kind == "final_unproven":
+            counters[key] = counters.get(key, 0) + 1
+            marks[key] = {
+                "final": final,
+                "key": key,
+                "sha256": record.get("sha256"),
+                "reason": record.get("reason") or "unproven_previous_attempt",
+                "mark_seq": counters[key],
+                "index": index,
+            }
+            continue
+        if kind != "final_proven":
+            continue
+        commit_id = record.get("commit_id")
+        if not commit_id:
+            continue
+        mark = marks.get(key)
+        if mark is None:
+            # 没有还开着的标记 —— 这条消标什么也消不掉。
+            continue
+        if record.get("mark_seq") is None:
+            # 旧形状：补上序号 —— 但**只有**在标记与消标**之间**真的有
+            # 一次同一个子项的、没有被撤销的写入时才补。
+            if registry.written_after(
+                key,
+                commit_id,
+                int(mark.get("index") or 0),
+                until=index,
+            ):
+                out[index]["mark_seq"] = int(mark.get("mark_seq") or 0)
+                marks.pop(key, None)
+            continue
+        if int(record.get("mark_seq")) != int(mark.get("mark_seq") or 0):
+            continue
+        if not registry.written_after(
+            key,
+            commit_id,
+            int(mark.get("index") or 0),
+            until=index,
+        ):
+            continue
+        marks.pop(key, None)
+    # --- 2. the legacy detail events that a manifest already covers ----
+    # The **complete manifest** of a commit is the authority: a detail
+    # event of the same commit that describes an item the manifest has
+    # already written is **redundant**.  It is marked ``covered`` (the
+    # registry then skips it) — but only when the manifest really wrote
+    # that **item** with the **same digest**, so the migration can never
+    # lose a version.
+    manifest_items: dict[str, dict[str, str]] = {}
+    for record in records:
+        commit_id = str(record.get("commit_id") or "")
+        if not commit_id:
+            continue
+        finals: Any = None
+        generation = record.get("generation")
+        if isinstance(generation, dict) and isinstance(generation.get("finals"), dict):
+            finals = generation["finals"]
+        elif str(record.get("event") or "") == "accepted_generation":
+            if isinstance(record.get("finals"), dict):
+                finals = record["finals"]
+            elif record.get("final"):
+                finals = {str(record.get("final")): record.get("manifest") or {}}
+        if not finals:
+            continue
+        for key, spec in finals.items():
+            base = normalise_resource(key)
+            if not base:
+                continue
+            items: Any = None
+            if isinstance(spec, dict):
+                items = spec.get("items")
+                if not isinstance(items, dict):
+                    items = {
+                        str(rel): (info if isinstance(info, dict) else {"sha256": info})
+                        for rel, info in spec.items()
+                        if rel not in ("kind", "items")
+                    }
+            if not isinstance(items, dict):
+                continue
+            for rel, info in items.items():
+                info = info if isinstance(info, dict) else {"sha256": info}
+                path = _item_path(base, str(rel))
+                if not path:
+                    continue
+                manifest_items.setdefault(commit_id, {})[path] = str(
+                    info.get("sha256") or ""
+                )
+    for record in out:
+        if str(record.get("event") or "") != "accepted_version":
+            continue
+        if isinstance(record.get("generation"), dict):
+            continue
+        commit_id = str(record.get("commit_id") or "")
+        if not commit_id:
+            continue
+        item = normalise_resource(record.get("final"))
+        if not item:
+            continue
+        path = _item_path(item, str(record.get("rel") or ""))
+        written = manifest_items.get(commit_id, {})
+        if path not in written:
+            continue
+        digest = str(record.get("sha256") or "")
+        if digest and written[path] and written[path] != digest:
+            # the manifest wrote **other** bytes for that item — the detail
+            # is not redundant after all
+            continue
+        record["covered"] = True
+    return out

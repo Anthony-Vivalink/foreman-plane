@@ -59,6 +59,7 @@ __all__ = [
     "Target",
     "WriteSet",
     "build_write_set",
+    "is_managed_rel",
     "parse_acceptance_path",
     "paths_overlap",
     "staged_path_for",
@@ -111,6 +112,65 @@ def _sha256_text(text: str) -> str:
 
 def _normalise(path: str) -> str:
     return os.path.normpath(path)
+
+
+def _canonical(path: str) -> str:
+    """The canonical identity of a resource (the same key the registry uses).
+
+    R17-FIX (R16-EVAL §6-1 第 2 条「首次使用须显式授权或只接收自产」) —
+    the accepted-version list is keyed by the **canonical** path, so the
+    lookup here must build the same key: absolute, symlink-resolved and
+    case-folded.
+    """
+    try:
+        text = os.path.abspath(os.path.expanduser(str(path or "")))
+        return os.path.normcase(os.path.normpath(os.path.realpath(text)))
+    except OSError:  # pragma: no cover - defensive
+        return os.path.normcase(os.path.normpath(str(path or "")))
+
+
+#: R17-FIX (R16-EVAL §1a「9735 门禁误拒：24 个缓存文件被误判
+#: observe_mismatch」) — **受管交付范围**（一个定义，处处使用）。
+#:
+#: 一个目录资源交付的是**受管文件**：源码、配置、文档。那些不是受管
+#: 文件的字节码缓存和备份文件不属于交付物：
+#:
+#: * ``__pycache__/`` —— 解释器的字节码缓存；
+#: * ``.pyc`` / ``.pyo`` —— 生成的字节码；
+#: * ``*.bak-*`` —— 约定的备份文件（上一轮改测试时留下的旧版本）。
+#:
+#: 这个范围被**快照、冻结、发布、观察和恢复**共用：它们看到的是同一
+#: 个受管文件清单。**只**在观察一侧过滤是不够的（那样发布时仍会把
+#: 缓存当成交付物），**全局忽略未知文件**也不行（受管文件增删改仍要
+#: 拒）。
+MANAGED_EXCLUDED_DIRS = frozenset({"__pycache__"})
+MANAGED_EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo"})
+MANAGED_EXCLUDED_NAME_MARKERS = (".bak-",)
+
+
+def is_managed_rel(rel: str) -> bool:
+    """Is this relative path part of the **managed delivery scope**?
+
+    The path is relative to the root of the directory resource (the
+    separator is ``/`` or the platform one).  Everything that is not
+    managed is a build artefact or a backup copy — it is never signed
+    into a manifest, never published and never compared.
+    """
+    text = str(rel or "").replace("\\", "/")
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts:
+        return False
+    for part in parts[:-1]:
+        if part in MANAGED_EXCLUDED_DIRS:
+            return False
+    name = parts[-1]
+    if name in MANAGED_EXCLUDED_DIRS:
+        return False
+    if name.endswith(tuple(MANAGED_EXCLUDED_SUFFIXES)):
+        return False
+    if any(marker in name for marker in MANAGED_EXCLUDED_NAME_MARKERS):
+        return False
+    return True
 
 
 def _real_key(path: str) -> str:
@@ -591,6 +651,11 @@ class Isolation:
             if not path.is_file():
                 continue
             rel = str(path.relative_to(root))
+            # R17-FIX (§1a) — 受管交付范围：缓存和备份不是受管文件，
+            # 它们不进这一代的清单（快照、冻结、发布、观察、恢复共用
+            # 这一个范围）。
+            if not is_managed_rel(rel):
+                continue
             if excluded and final_root is not None:
                 final_path = _normalise(os.path.join(final_root, rel))
                 if any(
@@ -1493,6 +1558,11 @@ class Isolation:
                         ignored: set[str] = set()
                         for name in names:
                             path = base / name
+                            # R17-FIX (§1a) — 受管交付范围：缓存和备份
+                            # 文件不进 stage（也就永远不会被发布）。
+                            if not is_managed_rel(name):
+                                ignored.add(name)
+                                continue
                             rel = str(path.relative_to(final)) if _is_under(str(path), str(final)) else name
                             full = _normalise(os.path.join(target.final, rel))
                             if any(full == item or _is_under(full, item) for item in excluded):
@@ -1601,6 +1671,10 @@ class Isolation:
                         if not path.is_file():
                             continue
                         rel = str(path.relative_to(staged))
+                        # R17-FIX (§1a) — 受管交付范围（与快照、发布、
+                        # 观察、恢复同一个范围）。
+                        if not is_managed_rel(rel):
+                            continue
                         full = _normalise(os.path.join(target.final, rel))
                         if any(full == item or _is_under(full, item) for item in excluded):
                             continue
@@ -2241,6 +2315,9 @@ class Isolation:
         trusted: dict[str, dict] | None = None,
         untrusted: dict[str, str] | None = None,
         expected_live: dict[str, str] | None = None,
+        expected_live_items: dict[str, str] | None = None,
+        proven: dict[str, str] | None = None,
+        first_use_authorized: set[str] | None = None,
     ) -> list[dict]:
         """Copy the accepted bytes to the final targets — as one batch.
 
@@ -2262,6 +2339,20 @@ class Isolation:
         journal_meta = journal_meta or {}
         untrusted_map = dict(untrusted or {})
         expected_live_map = dict(expected_live or {})
+        # R17-FIX (§6-1 第 2 条) — 目录资源的**子项**在切换前的现物摘要：
+        # 用来判断某个子项的字节是「这一批自己产出」还是「沿用现物」。
+        expected_live_items_map = dict(expected_live_items or {})
+        # R17-FIX (R16-EVAL §6-1 第 2 条「首次使用须显式授权或只接收自产」)
+        # — ``proven`` 是**已经证明过**的清单（canonical 路径 -> 摘要）：
+        # 这一批**没有自己产出**的字节，只有落在这份清单里（摘要相同）
+        # 或者被显式授权，才算有来源，可以签进这一代的清单。
+        # ``proven is None`` 表示调用方没有提供这份清单 —— 这时不做
+        # 这道准入（直接调用 ``publish`` 的老用法），但**运行器永远
+        # 提供它**（``runner._source_proof`` 的同一份登记簿）。
+        proven_map = dict(proven) if proven is not None else None
+        authorised_map = {
+            _canonical(str(path)) for path in (first_use_authorized or set())
+        }
         self.publish_errors = []
         self.published_manifest = {}
         self.recovered_journals = []
@@ -2368,6 +2459,10 @@ class Isolation:
                         if not path.is_file():
                             continue
                         rel = str(path.relative_to(staged))
+                        # R17-FIX (§1a) — 受管交付范围（与快照、冻结、
+                        # 观察、恢复同一个范围）。
+                        if not is_managed_rel(rel):
+                            continue
                         dst = final / rel
                         full = _normalise(str(dst))
                         if any(full == item or _is_under(full, item) for item in excluded):
@@ -2398,6 +2493,30 @@ class Isolation:
 
         # ---- immutable expected manifest, computed BEFORE the switch ----
         expected: dict[str, dict] = {}
+
+        def _check_provenance(item_path: str, digest: str, carried_over: bool) -> None:
+            """May this byte be signed into the manifest of this generation?
+
+            R17-FIX (R16-EVAL §6-1 第 2 条「首次使用须显式授权或只接收
+            自产」) — 一个字节要进这一代的清单，必须有来源：
+
+            * 这一批**自己产出**的字节 → 有来源（``carried_over`` 为假）；
+            * **已经证明过**的版本（``proven`` 里的同一摘要）→ 有来源；
+            * 被**显式授权**的首次使用 → 有来源；
+            * 其余（沿用现物、却从来没有任何一代签过它）→ **缺证**，
+              整批冻结（R16-EVAL §3「无历史显式初始化」未销账：首单预置
+              ``STOLEN`` 被签进成功清单并满足依赖）。
+            """
+            if not carried_over:
+                return  # this batch produced the bytes itself
+            if proven_map is None:
+                return  # the caller did not supply the accepted list
+            if str(proven_map.get(item_path) or "") == digest:
+                return  # this exact version was accepted before
+            if item_path in authorised_map:
+                return  # an explicit first-use authorisation
+            raise _UnprovenBaseline(item_path, "first_use_not_proven")
+
         try:
             for target in write_set.targets:
                 final = Path(target.final)
@@ -2443,6 +2562,32 @@ class Isolation:
                         "exists": final.is_dir() or bool(files),
                         "files": files,
                     }
+                    # R17-FIX (§6-1 第 2 条) — 目录资源按**子项**核对来源：
+                    # 这一批没有自己产出、又没有已接受版本的那些子项，
+                    # 不能被签进这一代的清单。
+                    #
+                    # 只有**卡片点名交付的资源**受这道门：一个「整目录」
+                    # 目标（``scope``）的子项是那个目录的**既有内容**，
+                    # 它们随目录一起继承（签的是快照里核对过的那一版），
+                    # 不算「这一批假装交付」。
+                    for rel, sha in (files.items() if not target.scope else ()):
+                        item_raw = os.path.join(target.final, rel)
+                        item_path = _canonical(item_raw)
+                        seed_sha = seeded.get(f"{target.staged}::{rel}")
+                        live_sha = expected_live_items_map.get(
+                            item_raw
+                        ) or expected_live_items_map.get(item_path)
+                        child_staged = Path(target.staged) / rel
+                        # R17-FIX (§6-1 第 2 条) — 「沿用」与「自产」要分
+                        # 清楚：这一批在 stage 里写出了这个子项 → 自产；
+                        # 只是把基线（seed 副本或现物）搬过来 → 沿用。
+                        if seed_sha and seed_sha == sha:
+                            carried = True
+                        elif child_staged.is_file():
+                            carried = False
+                        else:
+                            carried = True
+                        _check_provenance(item_path, str(sha), carried)
                 else:
                     if entry is not None:
                         expected[target.final] = {
@@ -2487,6 +2632,25 @@ class Isolation:
                             "exists": False,
                             "sha256": None,
                         }
+                    # R17-FIX (§6-1 第 2 条) — 这个文件要进清单，它的字节
+                    # 必须有来源：这一批自己产出的，或者**已经证明过**的
+                    # 那一版，或者被显式授权的首次使用。
+                    file_sha = expected[target.final].get("sha256")
+                    if file_sha:
+                        item_path = _canonical(target.final)
+                        staged_path = Path(target.staged)
+                        # R17-FIX (§6-1 第 2 条) — 「沿用」与「自产」要分
+                        # 清楚：stage 里那个文件是**这一批写出来的** → 自产
+                        # （哪怕内容恰好和现物一样）；它只是基线的副本
+                        # （seed）或者根本不在 stage 里（从现物搬来）→
+                        # 沿用，来源要有证明。
+                        if seeded.get(target.staged) == str(file_sha):
+                            carried = True
+                        elif staged_path.is_file():
+                            carried = False
+                        else:
+                            carried = True
+                        _check_provenance(item_path, str(file_sha), carried)
             # R11-FIX (§3.4) — one canonical plan per final path: a nested
             # target is **never** merged back into the manifest of its
             # parent.  The parent manifest and the nested manifest use the

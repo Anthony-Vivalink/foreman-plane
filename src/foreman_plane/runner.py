@@ -95,6 +95,7 @@ from .config import (
     ForemanConfig,
     ensure_dirs,
     load_config,
+    load_settings,
     resolve_actor,
     resolve_default_agent,
 )
@@ -119,6 +120,7 @@ from .guards import (
 )
 from .ledger import (
     Ledger,
+    LedgerUnreadable,
     annotate_state,
     infer_attempt_state,
     iso,
@@ -131,6 +133,7 @@ from .isolation import (
     Isolation,
     WriteSet,
     build_write_set,
+    is_managed_rel,
     parse_acceptance_path,
 )
 from .accepted import (
@@ -1967,6 +1970,81 @@ class Dispatcher:
                         ],
                         **guard_fields,
                     }
+                # R17-FIX (R16-EVAL §6-1 第 1 条「严格读账失败在执行前停」)
+                # — 读账失败 = 不知道基线 = **缺证**。缺证必须在**执行体跑
+                # 之前**停：这一批既不 seed，也不切任何字节，更不能把
+                # 「读不到」当成「没有历史」（R16-EVAL §4.1 实测：底层读失败
+                # 被吞 → 空账 → 未证明的字节被签进成功清单并满足依赖）。
+                # 停在这里的判据和快照失败一样：没跑、没写、任务仍然开着。
+                # R17-FIX (§6-1 第 1 条) — **一次**严格读账：登记簿、隔离
+                # 标记和「已证明的清单」都来自这一份结论。
+                source_proof = self._source_proof()
+                ledger_error = source_proof[2]
+                if ledger_error:
+                    ledger_notes = [
+                        "the ledger could not be read strictly — the baseline "
+                        "is unknown, so this is missing proof, not an empty "
+                        "history; the attempt stopped before the body ran and "
+                        "no final target was touched"
+                    ]
+                    self.ledger.append(
+                        "write_rejected",
+                        card.task_id,
+                        reason=ledger_error,
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        notes=ledger_notes,
+                        actor=who,
+                    )
+                    self.ledger.append(
+                        "refused",
+                        card.task_id,
+                        reason=ledger_error,
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        verdict=None,
+                        acceptance_ok=False,
+                        notes=ledger_notes,
+                        actor=who,
+                    )
+                    if attempt_id and epoch is not None:
+                        self._mark_lease_lost(
+                            card.task_id, epoch, f"commit_refused:{ledger_error}"
+                        )
+                    self._fail_alert(
+                        card,
+                        agent_name,
+                        "fail",
+                        AcceptanceResult(ok=False, reason=ledger_error),
+                        moment,
+                        who,
+                        attempt_id,
+                        None,
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "dispatched": False,
+                        "reason": ledger_error,
+                        "task_id": card.task_id,
+                        "missing": [],
+                        "needs_api_pending": False,
+                        "commit": "rejected",
+                        "commit_reason": ledger_error,
+                        "published": [],
+                        "refused": True,
+                        "refused_reason": ledger_error,
+                        "direct_writes": [],
+                        "attempt_id": attempt_id,
+                        "epoch": epoch,
+                        "attempt_dir": str(attempt_dir),
+                        "notes": [
+                            "the ledger could not be read strictly — the "
+                            "attempt stopped before the body ran; nothing was "
+                            "seeded, nothing was written"
+                        ],
+                        **guard_fields,
+                    }
                 # The body must be able to **read** the current state of the
                 # production files it may touch: their content is copied into
                 # the isolation area before the body starts.  The acceptance
@@ -1978,7 +2056,18 @@ class Dispatcher:
                 # 的 final，它的字节既不能 seed，也不能签进这一代的
                 # 清单：要么由这一批自己产出，要么整批冻结。
                 untrusted = self._unproven_targets(
-                    card.task_id, write_set, isolation_snapshot
+                    card.task_id,
+                    write_set,
+                    isolation_snapshot,
+                    # R17-FIX (§6-1 第 2 条) — 同**一次**读账的两个结论：
+                    # 未证明的目标和已证明的清单。
+                    proof=source_proof,
+                )
+                # R17-FIX (§6-1 第 2 条「首次使用须显式授权或只接收自产」)
+                # — 已经证明过的版本（canonical 路径 -> 摘要）：这一批
+                # **没有自己产出**的字节，只有落在这份清单里才算有来源。
+                proven_versions = (
+                    source_proof[0].prove_map() if not source_proof[2] else {}
                 )
                 seeded_copies = isolation.seed(
                     write_set,
@@ -2299,6 +2388,9 @@ class Dispatcher:
                 # unproven: they are not seeded and they may not enter the
                 # manifest of this generation.
                 untrusted=untrusted,
+                # R17-FIX (§6-1 第 2 条) — 已经证明过的版本：这一批没有
+                # 自己产出的字节，只有落在这份清单里才能签进清单。
+                proven=proven_versions,
                 # R11-FIX (§3.4) — the evidence of the terminal event is
                 # handed to the commit endpoint: a closure that is replayed
                 # later may only carry a proven verdict (E).
@@ -2761,6 +2853,18 @@ class Dispatcher:
         except Exception:
             already = False
         if already:
+            # R17-FIX (§6-1 第 5 条) — 回执在，但登记可能还没有（旧版
+            # 恢复路径只补回执）。登记是幂等的：补一次，让「回执 ⇒ 已
+            # 登记」重新成立。
+            self._close_recovered_commit(
+                task_id,
+                attempt_id,
+                epoch,
+                version,
+                record.get("manifest") or {},
+                str(commit_id),
+                actor=actor,
+            )
             self._clear_pending_closure(task_id)
             return
         # R11-FIX (§3.4) — the published bytes must still be the ones the
@@ -2803,6 +2907,20 @@ class Dispatcher:
             )
             if not ok:
                 return  # keep the record for the next replay
+        # R17-FIX (R16-EVAL §6-1 第 5 条「恢复与正常路径共用登记、消标、
+        # 终态校验」) — 补回执的那条路也要走**同一个**登记步骤：旧实现
+        # 只写 ``done``，登记（``accepted_version``）和消标
+        # （``final_proven``）都丢了 —— 这一批的字节就没有成为已接受的
+        # 版本（R16-EVAL §4.3）。
+        self._close_recovered_commit(
+            task_id,
+            attempt_id,
+            epoch,
+            version,
+            record.get("manifest") or {},
+            str(commit_id),
+            actor=actor,
+        )
         superseded, reason = self._superseded(task_id, epoch) if epoch is not None else (False, None)
         raw_verdict = str(evidence.get("raw_verdict") or "pass")
         acceptance_ok = evidence.get("acceptance_ok")
@@ -2880,6 +2998,18 @@ class Dispatcher:
             "acceptance_ok": True,
             "source": "committed_journal",
         }
+        # R17-FIX (R16-EVAL §6-1 第 5 条) — 恢复路径和正常路径共用
+        # **登记**与**消标**：这一批的字节要成为已接受的版本，隔离标
+        # 记也要被消掉。旧实现只补回执，登记和消标都丢了。
+        self._close_recovered_commit(
+            task_id,
+            attempt_id,
+            epoch,
+            version,
+            manifest,
+            str(commit_id),
+            actor=actor,
+        )
         if self._write_pending_closure(
             task_id, attempt_id, epoch, commit_id, version, manifest, evidence=evidence
         ):
@@ -2913,6 +3043,7 @@ class Dispatcher:
         terminal_evidence: dict[str, Any] | None = None,
         execution_window: tuple[float, float] | None = None,
         untrusted: dict[str, str] | None = None,
+        proven: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Publish the accepted bytes — or refuse and roll back.
 
@@ -3443,6 +3574,23 @@ class Dispatcher:
                     for target in write_set.targets
                     if (snapshot.get(target.final) or {}).get("sha256")
                 },
+                # R17-FIX (§6-1 第 2 条) — 目录资源按**子项**核对：
+                # 现物里每个子项的摘要，让「沿用现物」和「这一批自己
+                # 产出」能分开。
+                expected_live_items={
+                    os.path.join(target.final, rel): str(sha)
+                    for target in write_set.targets
+                    for rel, sha in (
+                        (snapshot.get(target.final) or {}).get("manifest") or {}
+                    ).items()
+                },
+                # R17-FIX (§6-1 第 2 条「首次使用须显式授权或只接收自产」)
+                # — 已经证明过的版本：这一批**没有自己产出**的字节，只有
+                # 落在这份清单里（摘要相同）才能签进这一代的清单。
+                proven=dict(proven or {}) if proven is not None else None,
+                # 运营方显式授权的首次使用（home settings 的
+                # ``first_use_allow``）。
+                first_use_authorized=self._first_use_authorised(),
                 journal_meta={
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
@@ -3935,13 +4083,45 @@ class Dispatcher:
 
         账本读不出来时**不放行**：第三个返回值是错误说明，调用方必须把
         这一批停在这里（缺证即停），不能把「读不到」当成「没有历史」。
+
+        R17-FIX (R16-EVAL §6-1 第 1 条「严格读账失败在执行前停」) —
+        这一读必须是**严格读**：``Ledger.events()`` 的宽松模式会吞掉
+        ``OSError`` 并返回 ``[]``，上层于是把「读不到」当成「没有历史」
+        （R16-EVAL §4.1 实测：读文件失败一次，未证明的 ``STOLEN\\n`` 被签进
+        成功清单，依赖放行）。严格读把三种状态分开：
+
+        * **空账**（文件不存在）→ 空账本，不是错误；
+        * **不可读**（``OSError`` / 坏 UTF-8）→ ``ledger_unreadable``；
+        * **损坏**（坏行）→ ``ledger_corrupt``。
         """
         try:
-            events = self.ledger.events()
+            events = self.ledger.events(strict=True)
+        except LedgerUnreadable as exc:
+            reason = getattr(exc, "reason", "unreadable") or "unreadable"
+            return AcceptedRegistry(), {}, f"ledger_{reason}:{exc.path}"
         except Exception as exc:  # a broken ledger must not invent a baseline
             return AcceptedRegistry(), {}, f"ledger_unreadable:{exc}"
         registry, marks = fold_source_proof(events)
         return registry, marks, None
+
+    def _first_use_authorised(self) -> set[str]:
+        """The resources whose **first use** an operator authorised.
+
+        R17-FIX (R16-EVAL §6-1 第 2 条「首次使用须显式授权或只接收自
+        产」) — 一个**从来没有被接受过**的资源，它的现物字节来源不明：
+        要让它进这一代的清单，运营方必须**显式**授权（home settings 的
+        ``first_use_allow``），否则这一批只能自己产出这些字节。
+
+        没有配置时这个集合是空的：首次使用必须自产。
+        """
+        try:
+            settings = load_settings(self.config.home)
+        except Exception:  # never raise — a missing setting is no authorisation
+            return set()
+        raw = settings.get("first_use_allow")
+        if not isinstance(raw, (list, tuple, set)):
+            return set()
+        return {str(item).strip() for item in raw if str(item).strip()}
 
     def _accepted_registry(self) -> AcceptedRegistry:
         """The registry of the **accepted versions** of every resource.
@@ -4004,6 +4184,7 @@ class Dispatcher:
         task_id: str | None,
         write_set: WriteSet,
         snapshot: dict[str, dict],
+        proof: tuple[AcceptedRegistry, dict[str, dict], str | None] | None = None,
     ) -> dict[str, str]:
         """The finals of this write set whose live bytes are **unproven**.
 
@@ -4026,7 +4207,10 @@ class Dispatcher:
         # R16-FIX (R15-EVAL §6-1「一次一致读账」) — 登记簿和隔离标记来自
         # **同一次**账本读取：两次分开的读账之间账本可能变，两个结论就
         # 可能互相矛盾。
-        registry, unproven, error = self._source_proof()
+        if proof is None:
+            registry, unproven, error = self._source_proof()
+        else:
+            registry, unproven, error = proof
         result: dict[str, str] = {}
         if error:
             # R16-FIX (§6-1「缺证即停」) — 账本读不出来 = 不知道基线。
@@ -4195,6 +4379,28 @@ class Dispatcher:
                     },
                 }
         generation = {"finals": finals} if finals else None
+        # R17-FIX (R16-EVAL §5「账本写放大 27.3 倍」) — 完整清单**只写
+        # 一次**：清单随**第一条** ``accepted_version`` 事件落盘，后面的
+        # 明细事件不再重复携带它（清单才是权威，明细是冗余的）。
+        #
+        # 以前每一条明细都抄了一份**完整清单**：一个 100 子项的提交把
+        # 账本写成 2,223,000 字节 —— 是父提交（81,400 字节）的 27.3 倍。
+        # 现在清单只出现一次，明细只带自己的那一个子项。
+        #
+        # 清单**必须**在第一条明细里（顺序不能换）：清单落盘之后这一代
+        # 才算「登记了」；此前的任何失败都不会留下半批登记。第一条明细
+        # 写失败时 ``generation_written`` 仍是假，下一条会补上清单。
+        generation_written = False
+
+        def _append_accepted(**fields: Any) -> dict:
+            nonlocal generation_written
+            payload = dict(fields)
+            if not generation_written and generation is not None:
+                payload["generation"] = generation
+            record = self.ledger.append("accepted_version", task_id, **payload)
+            generation_written = True
+            return record
+
         for final, entry in (manifest or {}).items():
             key = normalise_resource(final)
             if not key or key in already:
@@ -4204,9 +4410,7 @@ class Dispatcher:
                 if not files:
                     # 空目录也是这一代的一部分：登记它（清单里带着
                     # 存在性），否则它没有版本，下一代看不出它被清空过。
-                    self.ledger.append(
-                        "accepted_version",
-                        task_id,
+                    _append_accepted(
                         final=key,
                         kind="dir",
                         rel="",
@@ -4216,7 +4420,6 @@ class Dispatcher:
                         source="published_commit",
                         attempt_id=attempt_id,
                         epoch=epoch,
-                        generation=generation,
                         notes=[
                             "the empty directory resource was accepted by "
                             "this commit"
@@ -4225,9 +4428,7 @@ class Dispatcher:
                     )
                     continue
                 for rel, sha in files:
-                    self.ledger.append(
-                        "accepted_version",
-                        task_id,
+                    _append_accepted(
                         final=key,
                         kind="dir_item",
                         rel=str(rel),
@@ -4237,7 +4438,6 @@ class Dispatcher:
                         source="published_commit",
                         attempt_id=attempt_id,
                         epoch=epoch,
-                        generation=generation,
                         notes=[
                             "the child item of the directory resource was "
                             "accepted by this commit"
@@ -4245,9 +4445,7 @@ class Dispatcher:
                         actor=actor,
                     )
                 continue
-            self.ledger.append(
-                "accepted_version",
-                task_id,
+            _append_accepted(
                 final=key,
                 kind="file",
                 rel="",
@@ -4257,7 +4455,6 @@ class Dispatcher:
                 source="published_commit",
                 attempt_id=attempt_id,
                 epoch=epoch,
-                generation=generation,
                 notes=["the resource was accepted by this commit"],
                 actor=actor,
             )
@@ -4294,6 +4491,38 @@ class Dispatcher:
                 ],
                 actor=actor,
             )
+
+    def _close_recovered_commit(
+        self,
+        task_id: str,
+        attempt_id: Any,
+        epoch: Any,
+        version: dict[str, Any],
+        manifest: dict[str, Any],
+        commit_id: str,
+        actor: str | None = None,
+    ) -> None:
+        """R17-FIX (R16-EVAL §6-1 第 5 条「恢复与正常路径共用登记、消标、
+        终态校验」) — 恢复路径走**同一个**登记步骤。
+
+        旧实现里，恢复（``_close_recovered_journal`` / 补回执）只补了
+        **回执**：登记（``accepted_version``）和消标（``final_proven``）
+        都没写 —— 于是这一批的字节**没有**成为「最近已接受的不可变
+        版本」，下一代既不能把它当基线（缺证），也不能消掉它的隔离标记
+        （R16-EVAL §4.3「首条登记中断后恢复只补回执」）。
+
+        登记是**幂等**的（``_close_accepted_version`` 内部按 commit 跳过
+        已登记的 final），所以正常路径和恢复路径都调它也不会重复登记。
+        """
+        self._close_accepted_version(
+            task_id,
+            attempt_id,
+            epoch,
+            version,
+            manifest,
+            commit_id=commit_id,
+            actor=actor,
+        )
 
     def _record_unproven_finals(
         self,
@@ -4352,6 +4581,10 @@ class Dispatcher:
                     if not path.is_file():
                         continue
                     rel = str(path.relative_to(staged))
+                    # R17-FIX (§1a) — 受管交付范围（缓存和备份不是受管
+                    # 文件，它们不是这一批产出的字节）。
+                    if not is_managed_rel(rel):
+                        continue
                     try:
                         digest = hashlib.sha256(path.read_bytes()).hexdigest()
                     except OSError:
