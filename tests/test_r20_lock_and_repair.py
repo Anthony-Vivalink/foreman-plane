@@ -8,8 +8,8 @@
 * 旁车持久化后同步父目录，区分未写 / 已写待核实 / 已持久化；
 * 双写者确定性交错、真多进程、旁车次数、补 LF / 截尾 / 追加 / 解锁
   各失败点；
-* §4「恢复仍可在读错后签绿」原例钉为 expectedFailure（属 §6 第 2 条，
-  本轮边界外不修）。
+* §4「恢复仍可在读错后签绿」原例（R21-FIX 已修：authority 读错挂起，
+  不再当不存在签绿）。
 
 只用临时目录，生产账本与 FOREMAN_HOME 从不被触碰。
 """
@@ -314,7 +314,7 @@ class RecoveryReadErrorTests(unittest.TestCase):
         )
         self.dispatcher = Dispatcher(self.config, runner=_Body())
 
-    @unittest.expectedFailure
+    # R21-FIX：§4/§5 原例已修 —— authority 读错挂起而非当不存在签绿。
     def test_unreadable_authority_must_not_sign_green(self) -> None:
         """authority 文件读错应挂起，不得当成不存在后补登、消标、签绿。"""
         dispatcher = self.dispatcher

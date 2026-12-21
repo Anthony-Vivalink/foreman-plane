@@ -2941,12 +2941,30 @@ class Dispatcher:
             self._defer_closure(task_id, "published_version_changed", actor, record)
             return
         # sidecar: keep a newer winner's receipt; otherwise restore ours.
+        # R21-FIX（§7 第 1 条 / §4-§5 原例）：authority 读错**不能当不存在**。
+        # 旧实现把一次 OSError/JSON 错吞成 ``sidecar_payload = None``，走
+        # 下面的 else 分支按旧 epoch 补登、消标、清 pending、签绿，等于用
+        # 读错覆盖真实回执。现在只有“文件确实不存在”才算 absent；读错一律
+        # 挂起（保留 pending，不改 authority，不签绿）。
         sidecar_path = self._authority_path(task_id)
         sidecar_payload = None
         try:
-            sidecar_payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            sidecar_payload = None
+            sidecar_text = sidecar_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            sidecar_text = None  # 真正不存在，才按 absent 处理
+        except OSError:
+            self._defer_closure(
+                task_id, "authority_unreadable_at_recovery", actor, record
+            )
+            return
+        if sidecar_text is not None:
+            try:
+                sidecar_payload = json.loads(sidecar_text)
+            except ValueError:
+                self._defer_closure(
+                    task_id, "authority_unreadable_at_recovery", actor, record
+                )
+                return
         if isinstance(sidecar_payload, dict):
             if sidecar_payload.get("commit_id") != commit_id:
                 # R11-FIX (§3.4) — the record is the only receipt of our
@@ -5977,8 +5995,18 @@ class Dispatcher:
         return {"ok": True, "task_id": task_id, "event": record}
 
     def ready_tasks(self) -> list[dict]:
-        """Tasks that are not finished but whose dependencies are satisfied now."""
-        states = self.ledger.states()
+        """Tasks that are not finished but whose dependencies are satisfied now.
+
+        R21-FIX（§7 第 1 条）：就绪判定走严格读 —— 账本证据有歧义（例如
+        CR 取消原例）时按“遇歧义即停”处理，返回空列表，绝不据宽松读里
+        被吞掉的取消事件把依赖判成满足、把后继放进 ready。
+        """
+        from foreman_plane.ledger import LedgerUnreadable
+
+        try:
+            states = self.ledger.states(strict=True)
+        except LedgerUnreadable:
+            return []
         out: list[dict] = []
         for task_id, state in states.items():
             if state.get("status") not in ("dispatched", "blocked", "stale"):
@@ -5986,7 +6014,7 @@ class Dispatcher:
             missing = [
                 dep
                 for dep in (state.get("depends_on") or [])
-                if not self.ledger.is_dependency_satisfied(dep)
+                if not self.ledger.is_dependency_satisfied(dep, strict=True)
             ]
             if not missing:
                 out.append({"task_id": task_id, "status": state.get("status"), "missing": []})

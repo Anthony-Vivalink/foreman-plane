@@ -381,6 +381,11 @@ class Ledger:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
         self.last_write_outcome: str = WriteOutcome.NOT_WRITTEN
+        # R21-FIX（§7 第 1 条）：按 (操作 ID, 写入阶段) 记录可恢复结果。
+        # fsync 未证明的终态写（部分写）保守按“待核实”留存，不因字节可见
+        # 就放行依赖。成功持久化同一操作时清除该待核实项。
+        self._unverified: set[tuple[str, str]] = set()
+        self._op_seq = 0
 
     # ------------------------------------------------------------------
     # writing
@@ -436,10 +441,14 @@ class Ledger:
                 # 字节可能已可见但未证明持久化 → 已写待核实；一律转成
                 # strict-read 错误族，让上层挂起/核实，不签绿。
                 self.last_write_outcome = outcome
+                if task_id:
+                    self._unverified.add((task_id, event))
                 raise LedgerRepairError(
                     self.path, f"append not verified: {exc}"
                 ) from exc
             self.last_write_outcome = WriteOutcome.PERSISTED
+            if task_id:
+                self._unverified.discard((task_id, event))
         return record
 
     # ------------------------------------------------------------------
@@ -794,10 +803,16 @@ class Ledger:
     # ------------------------------------------------------------------
     # folding
     # ------------------------------------------------------------------
-    def states(self) -> dict[str, dict]:
-        """Fold the event stream into ``task_id -> state``."""
+    def states(self, strict: bool = False) -> dict[str, dict]:
+        """Fold the event stream into ``task_id -> state``.
+
+        R21-FIX（§7 第 1 条）：``strict=True`` 时走严格读 —— 证据有歧义
+        （NBSP、CR 取消、资源超限等）直接抛 :class:`LedgerUnreadable`，
+        不让宽松读把取消/有效标记吞掉后据 ``done`` 放行依赖。默认仍为
+        宽松读，保持既有调用方行为不变。
+        """
         folded: dict[str, dict] = {}
-        for record in self.events():
+        for record in self.events(strict=strict):
             task_id = record.get("task_id")
             if not task_id:
                 continue
@@ -1243,13 +1258,27 @@ class Ledger:
         attempts = self.attempts(task_id)
         return attempts[-1] if attempts else None
 
-    def state_of(self, task_id: str) -> dict | None:
+    def state_of(self, task_id: str, strict: bool = False) -> dict | None:
         """Folded state of one task, or ``None`` when it is unknown."""
-        return self.states().get(task_id)
+        return self.states(strict=strict).get(task_id)
 
-    def is_dependency_satisfied(self, dep_id: str) -> bool:
-        """True when ``dep_id`` is terminal, passed and was accepted."""
-        state = self.state_of(dep_id)
+    def unverified_terminal(self, task_id: str, event: str = "done") -> bool:
+        """R21-FIX：该任务是否有未证明持久化的终态写（部分写保守待核实）。"""
+        return (task_id, event) in self._unverified
+
+    def is_dependency_satisfied(self, dep_id: str, strict: bool = True) -> bool:
+        """True when ``dep_id`` is terminal, passed and was accepted.
+
+        R21-FIX（§7 第 1 条）：
+        * 终态写处于“已写待核实”时一律 **不放行**（字节可见不等于已提交）；
+        * 默认用严格读；读账有歧义时 **挂起**（返回 False），不签绿。
+        """
+        if self.unverified_terminal(dep_id, "done"):
+            return False
+        try:
+            state = self.state_of(dep_id, strict=strict)
+        except LedgerUnreadable:
+            return False
         if not state:
             return False
         if state.get("status") != "done":
