@@ -949,6 +949,11 @@ class Isolation:
         ``direct_writes`` maps a final to the evidence that authorises this
         class.  Without it the behaviour is exactly the old one: a write
         behind the isolation with no positive evidence stays ``unattributed``.
+        R26-FIX: the four-factor authorisation is checked **before** the
+        ``body_bytes_in_final`` positive evidence, so a declared acceptance
+        artefact written straight to its final is not misclassified as a
+        ``confirmed_violation`` just because the body also staged those bytes.
+        A missing factor falls through to the old classes unchanged.
 
         The important classes are ``unattributed`` and ``unknown``: the
         commit endpoint must not guess.  A change it cannot attribute is
@@ -1022,23 +1027,26 @@ class Isolation:
                 klass, reason = "read_error", "final_unreadable"
             elif self._matches_published_version(change, published):
                 klass, reason = "external_conflict", "published_version_present"
-            elif live_digests and live_digests <= body_set:
-                # R14-FIX-B (§5-1) — 正证：final 上的字节就是这一代
-                # 执行体产出的字节 —— 隔离确实被绕过了，而且作者可证。
-                klass, reason = "confirmed_violation", "body_bytes_in_final"
-                evidence["attributed"] = True
-                evidence["author"] = "execution_body"
             elif final in direct_map and self._authorized_direct_write(
                 change, direct_map[final], evidence, tolerance_s
             ):
-                # R24-FIX — 已授权可写路径下的直写 final：权限 + 快照差异
-                # + 窗口内 stat 凭证 + 验收字节匹配，一起构成归属正证。
+                # R26-FIX — 分类优先级：已声明且四证齐全的验收件直写先判。
+                # 执行体也可能在 stage 里产出过同样字节（body_digest_match），
+                # 但那只是「作者可证」的正证之一，不能据此把卡面明确授权的
+                # 直写抢先签成 confirmed_violation。四证由
+                # _authorized_direct_write 逐项核过，缺一即落到下面的旧分类。
                 # 它仍是绕过隔离，单独成类：提交端采纳现物字节，但绝不
                 # 覆盖/回滚，也不签成 isolation_violation。
                 klass, reason = "authorized_direct_write", "authorized_final_written_in_window"
                 evidence["attributed"] = True
                 evidence["author"] = "execution_body"
                 evidence["direct_write_basis"] = dict(direct_map[final])
+            elif live_digests and live_digests <= body_set:
+                # R14-FIX-B (§5-1) — 正证：final 上的字节就是这一代
+                # 执行体产出的字节 —— 隔离确实被绕过了，而且作者可证。
+                klass, reason = "confirmed_violation", "body_bytes_in_final"
+                evidence["attributed"] = True
+                evidence["author"] = "execution_body"
             elif evidence["window_start"] is None:
                 klass, reason = "unknown", "no_execution_window"
             elif mtime_ns is None:
@@ -1087,6 +1095,15 @@ class Isolation:
             return False
         basis = basis or {}
         if not (basis.get("permission_basis") and basis.get("declared")):
+            return False
+        # R26-FIX — 权限依据必须在分类处也逐项可核，而不是只信收集端：
+        # 无 permission_declared、scope 不是 system、权限不是显式声明的
+        # danger-full-access，都不属于「已声明验收件直写」。
+        if (
+            basis.get("permission_declared") is not True
+            or basis.get("scope") != "system"
+            or basis.get("permission") != "danger-full-access"
+        ):
             return False
         if basis.get("snapshot_readable") is not True:
             return False
