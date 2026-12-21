@@ -1584,7 +1584,27 @@ class DecisionSnapshot:
         self._states = ledger._fold(events)
         self._graph = ledger._graph_from_events(events)
         # 冻结未证明写集合：判决期间的新 append 不能改变这次决定。
-        self._unverified = frozenset(ledger._unverified)
+        # R22-FIX（§7 第 1 条 / §4 进程间分叉）：除本实例的 _unverified 外，
+        # 还要并入持久收据里的 written_pending —— 新 Ledger/新进程读同账时，
+        # 字节可见的 done/pass 不能盖掉“fsync 未证明”的收据。只认与该任务
+        # 当前终态同代（attempt/epoch）且同一终态事件的收据，避免旧代残留
+        # 的收据把后来已证明持久化的终态永久挡住。
+        unverified = set(ledger._unverified)
+        for receipt in ledger._read_receipts():
+            if receipt.get("outcome") != WriteOutcome.WRITTEN_PENDING:
+                continue
+            task_id, event = receipt.get("task_id"), receipt.get("event")
+            state = self._states.get(task_id)
+            if (
+                task_id
+                and event
+                and state
+                and state.get("last_event") == event
+                and str(state.get("attempt_id")) == str(receipt.get("attempt_id"))
+                and state.get("epoch") == receipt.get("epoch")
+            ):
+                unverified.add((task_id, event))
+        self._unverified = frozenset(unverified)
 
     @property
     def states(self) -> dict[str, dict]:
