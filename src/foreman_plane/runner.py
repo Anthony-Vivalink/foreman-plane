@@ -133,6 +133,7 @@ from .isolation import (
     build_write_set,
     parse_acceptance_path,
 )
+from .accepted import AcceptedRegistry, is_under, normalise_resource
 
 __all__ = [
     "RunResult",
@@ -1981,6 +1982,10 @@ class Dispatcher:
                         if target.literal == acceptance_literal
                     },
                     untrusted=untrusted,
+                    # R15-FIX (R14-EVAL §6-1) — 只从**验证过的副本** seed：
+                    # 快照里那份已经被提交端校验过的副本，而不是现物上的
+                    # 第二次读取（两次读取之间现物可能已被换掉）。
+                    snapshot=isolation_snapshot,
                 )
                 body_task_text = isolation.rewrite(task_text, write_set)
                 isolation_fields: dict[str, Any] = {
@@ -3256,6 +3261,21 @@ class Dispatcher:
                     )
                 else:
                     fields["rollback_skipped"] = grant_reason
+                # R15-FIX (R14-EVAL §6-1) — 违规对象保持隔离：没有被恢复
+                # 回去的 final（来源不明的现物）不得成为下一代的基线。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [
+                        str(item.get("final") or "")
+                        for item in rolled_back
+                        if str(item.get("final") or "")
+                        and item.get("action") != "restored"
+                    ],
+                    reason="isolation_violation",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 fields.update(
                     {
                         "commit": "rejected",
@@ -3445,6 +3465,22 @@ class Dispatcher:
                     )
                 publish_changes = isolation.detect_changes(write_set, snapshot)
                 evidence = isolation.quarantine(publish_changes)
+                # R15-FIX (R14-EVAL §6-1) — 失败的对象保持隔离：发布失败
+                # 的 final 上的字节没有被证明过（这一批没有闭合），下一代
+                # 不得把它们当基线。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [
+                        str(item.get("final") or "")
+                        for item in errors
+                        if str(item.get("final") or "")
+                        and item.get("error") != "unproven_baseline"
+                    ],
+                    reason="publish_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 # R11-FIX (§3.4) — the rollback needs a fresh admission and
                 # an ownership proof; the observation alone is not a right
                 # to undo the bytes (F).
@@ -3489,6 +3525,17 @@ class Dispatcher:
                     fields["rollback_skipped"] = grant_reason
                 if untouched:
                     fields["rollback_untouched"] = untouched
+                    # R15-FIX (R14-EVAL §6-1) — **跳过的对象保持隔离**：
+                    # 来源不明的现物没有被回滚（也不该由我们回滚），它
+                    # 的字节从此不是基线，必须记进 ledger 传给下一代。
+                    self._record_unproven_finals(
+                        card.task_id,
+                        [str(item.get("final") or "") for item in untouched],
+                        reason="rollback_untouched_unknown_author",
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        actor=actor,
+                    )
                 fields.update(
                     {
                         "rolled_back": rolled_back,
@@ -3513,26 +3560,10 @@ class Dispatcher:
                 return finish(fields)
 
             manifest = dict(isolation.published_manifest)
-            # R14-FIX-B (§5-1) — 这一批自己产出了这些 final 的字节：
-            # 它们的来源重新被证明，上一代留下的「没被证明过」的标记
-            # 可以撤销（ledger 里按事件顺序折叠，最后一条说了算）。
-            # 只给**确实被标过**的 final 记这一条 —— 正常的发布不产生
-            # 额外的账本噪音。
-            unproven_before = self._unproven_finals(card.task_id)
-            for item in published:
-                final = str(item.get("final") or "")
-                if not final or final not in unproven_before:
-                    continue
-                self.ledger.append(
-                    "final_proven",
-                    card.task_id,
-                    final=final,
-                    sha256=item.get("sha256"),
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    notes=["this batch published the bytes of the final target"],
-                    actor=actor,
-                )
+            # R15-FIX (R14-EVAL §6-1) — 「这一批自己产出了这些字节」的
+            # 消标**不再在这里**写：这里离提交闭合还差观察、sidecar 和
+            # journal 三步。消标事件改到提交真正闭合之后写，并且绑定
+            # commit_id（见下面 ``_close_accepted_version``）。
             version: dict[str, Any] = {"files": {}, "dirs": {}}
             for final, entry in manifest.items():
                 if entry.get("kind") == "dir":
@@ -3549,6 +3580,17 @@ class Dispatcher:
             if mismatch:
                 fields["commit"] = "failed"
                 fields["commit_reason"] = "observe_mismatch"
+                # R15-FIX (R14-EVAL §6-1) — 观察失败的对象**保持隔离**：
+                # 现物上的字节既不是我们发布的那份，也不是被证明过的那份，
+                # 下一代不得把它当基线。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [str(item.get("final") or "") for item in mismatch],
+                    reason="observe_mismatch",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 self.ledger.append(
                     "write_failed",
                     card.task_id,
@@ -3598,6 +3640,22 @@ class Dispatcher:
                 self._revoke_published_version(
                     card.task_id, fields.get("commit_id")
                 )
+                # R15-FIX (R14-EVAL §6-1) — 未闭合的提交保持隔离：没有被
+                # 回滚回去的 final，其字节既不是被证明过的旧版本，也不是
+                # 一次成功提交的产物 —— 下一代不得把它当基线。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [
+                        str(item.get("final") or "")
+                        for item in rolled_back
+                        if str(item.get("final") or "")
+                        and item.get("action") != "restored"
+                    ],
+                    reason="sidecar_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 errors = [
                     {
                         "final": str(self._authority_path(card.task_id)),
@@ -3640,6 +3698,22 @@ class Dispatcher:
                 self._revoke_published_version(
                     card.task_id, fields.get("commit_id")
                 )
+                # R15-FIX (R14-EVAL §6-1) — 未闭合的提交保持隔离（与
+                # sidecar_failed 同理）：没有被回滚回去的 final 不得成为
+                # 下一代的基线。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [
+                        str(item.get("final") or "")
+                        for item in rolled_back
+                        if str(item.get("final") or "")
+                        and item.get("action") != "restored"
+                    ],
+                    reason="journal_commit_failed",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 fields.update(
                     {
                         "commit": "failed",
@@ -3671,6 +3745,20 @@ class Dispatcher:
             # R12-FIX (§5-1) — the isolation violation is judged *before* the
             # sidecar and the journal commit (see the refusal above): a
             # bypassing attempt never reaches this point.
+            # R15-FIX (R14-EVAL §6-1) — 提交到这里才真正闭合：字节被
+            # **观察**过（observe_mismatch 不会走到这里）、sidecar 已持久
+            # 化、journal 已标记 committed。只有这一刻，这一批的字节才
+            # 是「最近已接受的不可变版本」，也只有这一刻才可以消掉
+            # 「未证明」的隔离标记。
+            self._close_accepted_version(
+                card.task_id,
+                attempt_id,
+                epoch,
+                version,
+                manifest,
+                commit_id=commit_id,
+                actor=actor,
+            )
             return finish(fields)
 
     # ------------------------------------------------------------------
@@ -3807,6 +3895,20 @@ class Dispatcher:
     # ------------------------------------------------------------------
     # R14-FIX-B (§5-1) — 来源证明：基线、taint、正证
     # ------------------------------------------------------------------
+    def _accepted_registry(self) -> AcceptedRegistry:
+        """The registry of the **accepted versions** of every resource.
+
+        R15-FIX (R14-EVAL §6-1) — the registry is folded from the whole
+        ledger, not from one task: a final target is a resource of the
+        workspace, so the version another task accepted for it is just as
+        binding as the one this task accepted.
+        """
+        try:
+            events = self.ledger.events()
+        except Exception:  # a broken ledger must not invent a baseline
+            events = []
+        return AcceptedRegistry.from_events(events)
+
     def _unproven_finals(self, task_id: str | None) -> dict[str, dict]:
         """The finals whose **live bytes were never proven**.
 
@@ -3814,28 +3916,67 @@ class Dispatcher:
         final target (``final_unproven``) and every batch that published
         its own bytes for such a final (``final_proven``).  The events are
         folded in order — the last one wins.
+
+        R15-FIX (R14-EVAL §6-1):
+
+        * the isolation of a resource belongs to the **resource**, not to
+          one task: a refusal of task A leaves unproven bytes on a final,
+          and task B (another task id, the same path) must not sign them
+          in.  The fold is therefore **global**.
+        * a ``final_proven`` event only clears the mark when it is bound
+          to a commit that really closed — its ``commit_id`` must be the
+          commit that wrote the accepted version of that resource.  A
+          lone (先行) ``final_proven`` event never clears anything.
         """
         state: dict[str, dict] = {}
-        if not task_id:
-            return state
         try:
-            records = self.ledger.events(task_id)
+            records = self.ledger.events()
         except Exception:  # a broken ledger must not invent a baseline
             return state
+        registry = self._accepted_registry()
         for record in records or []:
             kind = str(record.get("event") or "")
             final = record.get("final")
             if not isinstance(final, str) or not final:
                 continue
+            key = normalise_resource(final)
             if kind == "final_unproven":
-                state[final] = {
+                state[key] = {
                     "final": final,
                     "sha256": record.get("sha256"),
                     "reason": record.get("reason") or "unproven_previous_attempt",
                 }
             elif kind == "final_proven":
-                state.pop(final, None)
+                commit_id = record.get("commit_id")
+                if not commit_id:
+                    # R15-FIX (§6-1) — 没有 commit 绑定的消标事件不认：
+                    # 它可能是在提交闭合之前就写下的先行事件。
+                    continue
+                accepted_commit = registry.commit_id(final)
+                if accepted_commit and str(accepted_commit) == str(commit_id):
+                    state.pop(key, None)
         return state
+
+    @staticmethod
+    def _live_items(entry: dict) -> dict[str, dict]:
+        """The verified live state of a resource, item by item.
+
+        A plain file is one item (the key ``""``); a directory is one
+        item per child (the key is the child path relative to the
+        directory).  The digests come from the **snapshot** — the copy the
+        commit endpoint took and verified before the body ran.
+        """
+        if not isinstance(entry, dict):
+            return {}
+        if entry.get("kind") == "dir":
+            manifest = entry.get("manifest") or {}
+            return {
+                str(rel): {"sha256": sha, "exists": True}
+                for rel, sha in manifest.items()
+            }
+        if entry.get("exists"):
+            return {"": {"sha256": entry.get("sha256"), "exists": True}}
+        return {}
 
     def _unproven_targets(
         self,
@@ -3845,35 +3986,183 @@ class Dispatcher:
     ) -> dict[str, str]:
         """The finals of this write set whose live bytes are **unproven**.
 
-        Three reasons make the live bytes unusable as a baseline:
+        Four reasons make the live bytes unusable as a baseline:
 
         * the snapshot could not read them (the state is unknown);
-        * they differ from the **last accepted version** of the task
-          (they are not the bytes we ever signed);
-        * an earlier attempt left unproven bytes on them.
+        * an earlier attempt (of **any** task) left unproven bytes on
+          them;
+        * they differ from the **last accepted version** of the resource
+          (they are not the bytes we ever signed) — for a directory this
+          is decided **per child item**, not per directory;
+        * the resource has no accepted version at all and its live bytes
+          are not a verified copy (nothing ever signed them).
 
         Such a final is not seeded and must not enter the manifest of
         this generation — the batch has to produce the bytes itself or
         the whole batch freezes.
         """
         accepted_files, _accepted_dirs = self._published_authority(task_id)
+        registry = self._accepted_registry()
         unproven = self._unproven_finals(task_id)
         result: dict[str, str] = {}
         for target in write_set.targets:
             entry = snapshot.get(target.final) or {}
+            key = normalise_resource(target.final)
             if entry.get("read_error"):
                 result[target.final] = "snapshot_unreadable"
                 continue
-            if target.final in unproven:
+            if key in unproven:
                 result[target.final] = str(
-                    unproven[target.final].get("reason") or "unproven_previous_attempt"
+                    unproven[key].get("reason") or "unproven_previous_attempt"
                 )
+                continue
+            # R15-FIX (§6-1) — 单位是**资源及其子项**：一个被标成「未
+            # 证明」的子项让**包含它的目录资源**也不再可信（下一代把
+            # 声明从文件改成父目录也逃不掉）；反过来，一个被标过的
+            # 目录让里面的文件也不可信。
+            nested = self._nested_unproven_reason(key, unproven, write_set, target)
+            if nested:
+                result[target.final] = nested
+                continue
+            # R15-FIX (§6-1) — 以**规范化资源及目录子项**为单位核对最近
+            # 已接受的不可变版本：目录里的一个子项被换掉，整个目录资源
+            # 就不再是那份已接受的副本。
+            diffs = registry.compare(target.final, self._live_items(entry))
+            if diffs:
+                result[target.final] = "differs_from_accepted_version"
                 continue
             accepted = accepted_files.get(target.final)
             live = entry.get("sha256")
             if isinstance(accepted, str) and isinstance(live, str) and live != accepted:
                 result[target.final] = "differs_from_accepted_version"
         return result
+
+    @staticmethod
+    def _nested_unproven_reason(
+        key: str,
+        unproven: dict[str, dict],
+        write_set: WriteSet,
+        target: Any,
+    ) -> str | None:
+        """Is this target unproven because of a mark on a **related** path?
+
+        R15-FIX (R14-EVAL §6-1) — the isolation is kept on the resource
+        *and* its child items.  A mark on ``tree/item.txt`` makes the
+        directory resource ``tree`` unproven as well — otherwise the next
+        generation would simply declare the parent directory and walk
+        around the mark.  The other way round holds too: a marked
+        directory makes the files inside it unproven.
+
+        A child that **another target of the same write set owns** (the
+        acceptance artefact, an explicitly declared file) is left to that
+        target: it has its own provenance handling.
+        """
+        owned = {
+            normalise_resource(other.final)
+            for other in write_set.targets
+            if normalise_resource(other.final) != key
+        }
+        for marked_key in unproven:
+            if marked_key == key:
+                continue
+            if is_under(marked_key, key):
+                # the marked path is a child of this directory resource
+                if marked_key in owned:
+                    continue
+                return "contains_unproven_item"
+            if is_under(key, marked_key):
+                # this target lives inside a marked (unproven) resource
+                return "inside_unproven_resource"
+        return None
+
+    def _close_accepted_version(
+        self,
+        task_id: str,
+        attempt_id: str | None,
+        epoch: Any,
+        version: dict[str, Any],
+        manifest: dict[str, dict],
+        *,
+        commit_id: str | None,
+        actor: str | None = None,
+    ) -> None:
+        """Write the **accepted version** of every final of a closed commit.
+
+        R15-FIX (R14-EVAL §6-1) — 只有走到这一步的提交才算「闭合」：
+        字节已经被**观察**过、sidecar 已经持久化、journal 已经标记
+        committed。于是这一批的字节成为这些资源的**最近已接受的不可变
+        版本**，来源是这一次提交（task / attempt / epoch / commit）。
+
+        记录的粒度是**目录子项**：一个目录资源不是一坨摘要，而是它的
+        每一个子项各自一份「存在性 + 摘要 + 来源」。这样后来者只换掉
+        一个子项，也一定看得出来。
+
+        消标（``final_proven``）也在这里写，并且绑定 ``commit_id``：
+        没有 commit 绑定的消标不认（见 ``_unproven_finals``）。
+        """
+        if not commit_id:
+            return
+        for final, entry in (manifest or {}).items():
+            key = normalise_resource(final)
+            if not key:
+                continue
+            if entry.get("kind") == "dir":
+                for rel, sha in sorted((entry.get("files") or {}).items()):
+                    self.ledger.append(
+                        "accepted_version",
+                        task_id,
+                        final=key,
+                        kind="dir_item",
+                        rel=str(rel),
+                        sha256=sha,
+                        exists=True,
+                        commit_id=commit_id,
+                        source="published_commit",
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        notes=[
+                            "the child item of the directory resource was "
+                            "accepted by this commit"
+                        ],
+                        actor=actor,
+                    )
+                continue
+            self.ledger.append(
+                "accepted_version",
+                task_id,
+                final=key,
+                kind="file",
+                rel="",
+                sha256=entry.get("sha256"),
+                exists=bool(entry.get("exists")),
+                commit_id=commit_id,
+                source="published_commit",
+                attempt_id=attempt_id,
+                epoch=epoch,
+                notes=["the resource was accepted by this commit"],
+                actor=actor,
+            )
+        # 只有**确实被标过**的 final 才记消标 —— 正常的发布不产生额外
+        # 的账本噪音。消标绑定 commit_id：单条先行事件消不掉任何东西。
+        unproven_before = self._unproven_finals(task_id)
+        for final, entry in (manifest or {}).items():
+            key = normalise_resource(final)
+            if key not in unproven_before:
+                continue
+            self.ledger.append(
+                "final_proven",
+                task_id,
+                final=key,
+                sha256=entry.get("sha256") if entry.get("kind") != "dir" else None,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                commit_id=commit_id,
+                notes=[
+                    "this batch published the bytes of the final target and "
+                    "the commit closed — the isolation mark is cleared"
+                ],
+                actor=actor,
+            )
 
     def _record_unproven_finals(
         self,

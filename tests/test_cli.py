@@ -151,9 +151,12 @@ class CliTests(unittest.TestCase):
         ]
         # v0.3.0 (batch B): the `attempt` event opens the attempt and is
         # written before the dispatch — the 0.2.x events are unchanged.
+        # R15-FIX (R14-EVAL §6-1): a closed commit records the **accepted
+        # version** of the finals it published — that record is the
+        # baseline the next generation is checked against.
         self.assertEqual(
             [event["event"] for event in events],
-            ["attempt", "dispatch", "running", "done"],
+            ["attempt", "dispatch", "running", "accepted_version", "done"],
         )
 
     def test_acceptance_failure_exits_with_3(self) -> None:

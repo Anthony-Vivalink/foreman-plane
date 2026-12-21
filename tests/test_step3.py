@@ -286,7 +286,13 @@ class Step3EvidenceDispatchTests(Step3TestCase):
         self.assertIsNone(done_evidence["reason"])
         self.assertEqual(receipt["model_evidence"], done_evidence)
         self.assertEqual(receipt["notes"], [])
-        self.assertEqual(self.kinds(dispatcher), ["attempt", "dispatch", "running", "done"])
+        # R15-FIX (R14-EVAL §6-1): a closed commit records the **accepted
+        # version** of the finals it published — that record is the
+        # baseline the next generation is checked against.
+        self.assertEqual(
+            self.kinds(dispatcher),
+            ["attempt", "dispatch", "running", "accepted_version", "done"],
+        )
 
     def test_mismatch_is_recorded_not_failed(self) -> None:
         self.write_artifact({"actual_model": "glm-5.3-flash", "text": "结论"})

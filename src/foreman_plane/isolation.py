@@ -384,6 +384,15 @@ class _UnprovenBaseline(Exception):
         }
 
 
+class _SeedUnverified(Exception):
+    """R15-FIX (R14-EVAL §6-1) — 快照里那份**已验证的副本**不可用。
+
+    触发条件：快照记下了这个 final 的摘要，却没有留下可读的副本，或
+    副本的摘要与快照对不上。这时 seed **不发生**：body 读到的必须是
+    一份被证明过的字节，不能是一份来路不明的现物。
+    """
+
+
 class Isolation:
     """The isolation area of one attempt and its commit endpoint."""
 
@@ -1408,6 +1417,7 @@ class Isolation:
         write_set: WriteSet,
         skip: Iterable[str] = (),
         untrusted: dict[str, str] | None = None,
+        snapshot: dict[str, dict] | None = None,
     ) -> dict[str, str]:
         """Copy the current content of the final targets into the isolation.
 
@@ -1425,6 +1435,13 @@ class Isolation:
         a final has to be produced by this batch itself, or the batch is
         frozen.
 
+        R15-FIX (R14-EVAL §6-1) — **只从验证过的副本 seed**。当调用方
+        给出快照（``snapshot``）时，seed 读的是快照里那份**已经验证过
+        的副本**，不是现物上的第二次读取：两次读取之间现物可能已经被
+        换掉，而被换掉的那份字节从未被证明过。副本的摘要必须与快照
+        记录的摘要一致，否则这份 seed 不可信 —— 不 seed，并把该 final
+        交给提交端（它必须自己产出字节，或者整批冻结）。
+
         Returns:
             The staged path of every seeded file and the hash of its
             content (the publish step only writes a file the body
@@ -1432,6 +1449,7 @@ class Isolation:
         """
         skipped = {str(item) for item in skip}
         untrusted_map = dict(untrusted or {})
+        snapshot_map = dict(snapshot or {})
         seeded: dict[str, str] = {}
         # R7-FIX (M4) — a seed that fails is **not** a silent success:
         # the caller has to know that the body would read an empty file
@@ -1453,6 +1471,7 @@ class Isolation:
             final = Path(target.final)
             staged = Path(target.staged)
             excluded = self._excluded_for(write_set, target)
+            entry = snapshot_map.get(target.final)
             if final.is_dir() or target.scope:
                 # R7-FIX (M3): a declared directory is seeded too — the
                 # body must be able to read the current tree.
@@ -1480,10 +1499,33 @@ class Isolation:
                                 ignored.add(name)
                         return ignored
 
-                    shutil.copytree(final, staged, ignore=_ignore)
+                    # R15-FIX (§6-1) — 优先用**快照里那份已验证的副本**。
+                    source = Path(str(entry.get("copy"))) if entry and entry.get("copy") else final
+                    shutil.copytree(source, staged, ignore=_ignore)
                     manifest = self._tree_manifest(
                         staged, final_root=target.final, excluded=excluded
                     )
+                    if entry is not None:
+                        expected = {
+                            str(rel): sha
+                            for rel, sha in (entry.get("manifest") or {}).items()
+                        }
+                        if expected and manifest != expected:
+                            # 副本与快照对不上：这份 seed 不可信。
+                            shutil.rmtree(staged, ignore_errors=True)
+                            self.seed_skipped.append(
+                                {
+                                    "final": target.final,
+                                    "reason": "snapshot_copy_mismatch",
+                                }
+                            )
+                            self.seed_errors.append(
+                                {
+                                    "final": target.final,
+                                    "error": "snapshot_copy_mismatch",
+                                }
+                            )
+                            continue
                     for rel, digest in manifest.items():
                         seeded[f"{target.staged}::{rel}"] = digest
                 except OSError as exc:
@@ -1492,10 +1534,27 @@ class Isolation:
             if not final.is_file():
                 continue
             try:
-                data = final.read_bytes()
+                # R15-FIX (§6-1) — 只从验证过的副本 seed。
+                if entry is not None:
+                    copy = entry.get("copy")
+                    if not copy:
+                        raise _SeedUnverified("snapshot_copy_missing")
+                    data = Path(str(copy)).read_bytes()
+                    if entry.get("sha256") and _sha256_bytes(data) != entry["sha256"]:
+                        raise _SeedUnverified("snapshot_copy_mismatch")
+                else:
+                    data = final.read_bytes()
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 staged.write_bytes(data)
                 seeded[target.staged] = _sha256_bytes(data)
+            except _SeedUnverified as exc:
+                self.seed_skipped.append(
+                    {"final": target.final, "reason": str(exc)}
+                )
+                self.seed_errors.append(
+                    {"final": target.final, "error": str(exc)}
+                )
+                continue
             except OSError as exc:
                 self.seed_errors.append({"final": target.final, "error": str(exc)})
                 continue
@@ -2293,6 +2352,13 @@ class Isolation:
                         continue  # the body only read the file
                 if target.scope or staged.is_dir():
                     if not staged.is_dir():
+                        # R15-FIX (§6-1) — 一个被标成「未证明」的目录资源
+                        # 没有被 seed（它的子项里有来源不明的字节）：这一
+                        # 批必须自己产出这些字节，否则**整批冻结**。
+                        if target.final in untrusted_map:
+                            raise _UnprovenBaseline(
+                                target.final, untrusted_map[target.final]
+                            )
                         errors.append(
                             {"final": target.final, "error": "expected_directory"}
                         )
