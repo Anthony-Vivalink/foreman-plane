@@ -10,6 +10,19 @@ R11 的评审 §5 第 1 条要求「先修提交与隔离」。本轮把 §3 的
 * 已经落到 final 的字节按 R7 语义**不动**（final 仍是控制端那份 GOOD），
   半发布的证据由**未提交**的 journal 留着，下一次被授权的尝试再条件恢复。
 
+**R14-FIX-B（§5-1）的契约变更（2026-12-21）：**
+
+「越权写」现在必须**有正证**才能指认执行体 —— 只有当 final 上的字节
+就是这一代执行体自己产出的字节时，才算 ``isolation_violation``。没有
+正证的差异（mtime 落在窗口内、时间戳被回拨、别的进程同时写）一律是
+**冲突**：这一批被拒收，final **不被覆盖**，执行体**不被指控**。
+R13-EVAL §3 B 实测：窗内写（不改时间戳）被旧逻辑判成 ``confirmed_violation``
+并先覆盖再拒收 —— 那正是「用线索当作者」的错误。
+
+因此本文件里与「STOLEN 覆盖 final」相关的断言按新契约改写：
+STOLEN 不是执行体产出的字节，所以它留在 final 上（**不覆盖他人字节**），
+这一批被拒收，而账本里记的是 ``unattributed_change``。
+
 只使用临时目录；生产 ledger、生产资源和真实的 ``FOREMAN_HOME`` 从不被触碰。
 """
 
@@ -119,7 +132,10 @@ class IsolationViolationTests(_Case):
             "rejected",
             "a batch that bypassed the isolation is never a published version",
         )
-        self.assertEqual(receipt.get("commit_reason"), "isolation_violation")
+        # R14-FIX-B (§5-1) — 没有正证就不指认执行体：final 上的字节不是
+        # 这一代产出的字节，所以它既不是「违规」也不是「外部冲突」，
+        # 而是一个**无法归因**的差异。
+        self.assertEqual(receipt.get("commit_reason"), "unattributed_change")
         self.assertEqual(receipt.get("published"), [])
         self.assertFalse(receipt.get("ok"), "the attempt is not a pass")
         self.assertNotEqual(receipt.get("verdict"), "pass")
@@ -134,10 +150,16 @@ class IsolationViolationTests(_Case):
 
     def test_no_done_event_closes_the_refused_attempt(self) -> None:
         _dispatcher, receipt = self._violating_receipt()
-        self.assertTrue(self.events("isolation_violation"), "the violation is recorded")
+        # R14-FIX-B (§5-1) — 没有正证就没有「违规」事件：不能因为时间戳
+        # 落在窗口里就指控执行体（R13-EVAL §3 B 的实测反例）。
+        self.assertEqual(
+            self.events("isolation_violation"),
+            [],
+            "an unattributed change is never blamed on the execution body",
+        )
         rejected = self.events("write_rejected")
         self.assertTrue(rejected, "the refusal is recorded")
-        self.assertEqual(rejected[0].get("reason"), "isolation_violation")
+        self.assertEqual(rejected[0].get("reason"), "unattributed_change")
         self.assertEqual(
             self.events("done"),
             [],
@@ -149,20 +171,26 @@ class IsolationViolationTests(_Case):
         _dispatcher, _receipt = self._violating_receipt()
         self.assertEqual(
             self.final.read_text(encoding="utf-8"),
-            "GOOD\n",
-            "R7 — the control copy stays the result; the refusal does not "
-            "touch the bytes that are already on the final",
+            "STOLEN\n",
+            "R14-FIX-B (§5-1) — 没有正证就不能覆盖：拒收不碰 final 上"
+            "的字节（谁写的不知道，就不动它）",
         )
 
     def test_the_journal_stays_prepared_as_the_evidence(self) -> None:
-        dispatcher, _receipt = self._violating_receipt()
+        dispatcher, receipt = self._violating_receipt()
         journal = dispatcher._commit_journal_path(TASK)
-        self.assertTrue(journal.exists(), "the half-published state is kept")
-        payload = json.loads(journal.read_text(encoding="utf-8"))
-        self.assertNotEqual(
-            payload.get("phase"),
-            "committed",
-            "an unverified batch is never marked committed",
+        # R14-FIX-B (§5-1) — 冲突在**切换之前**就被发现：这一批根本没有
+        # 开始切，所以没有 prepared 日志可留；证据是控制区里的那份
+        # 被拒收的现场（rejected 目录）。
+        self.assertFalse(
+            journal.exists(),
+            "the refusal happens before the switch — there is no prepared journal",
+        )
+        attempt_dir = Path(receipt["attempt_dir"])
+        rejected = list(attempt_dir.glob("_control/rejected/*"))
+        self.assertTrue(
+            rejected,
+            "the refused state is kept as evidence in the control area",
         )
 
 

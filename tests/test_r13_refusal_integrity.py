@@ -137,14 +137,16 @@ class TwoGenerationsTests(_Case):
     def test_the_refused_journal_is_marked_unusable(self) -> None:
         dispatcher1, receipt1, _aux = self._dispatch_first()
         self.assertEqual(receipt1.get("commit"), "rejected")
-        self.assertEqual(receipt1.get("commit_reason"), "isolation_violation")
+        # R14-FIX-B (§5-1) — 没有正证就没有「违规」：final 上的 STOLEN
+        # 不是这一代执行体产出的字节，只能记成无法归因的差异。
+        self.assertEqual(receipt1.get("commit_reason"), "unattributed_change")
         journal = dispatcher1._commit_journal_path(TASK)
-        self.assertTrue(journal.exists(), "the evidence stays where it is")
-        payload = json.loads(journal.read_text(encoding="utf-8"))
-        self.assertNotEqual(payload.get("phase"), "committed")
+        # R14-FIX-B (§5-1) — 冲突在切换之前就被拦下：这一批根本没有开始
+        # 切，所以没有 prepared 日志 —— 也就没有「准备好的违规字节」
+        # 可以被下一代复活。
         self.assertFalse(
-            payload.get("usable", True),
-            "the journal of a refused batch must not be usable as a recovery base",
+            journal.exists(),
+            "the refused batch never opened a journal — there is nothing to revive",
         )
 
     def test_the_next_generation_does_not_resurrect_the_violating_bytes(self) -> None:
@@ -161,19 +163,19 @@ class TwoGenerationsTests(_Case):
             "the violating bytes must not come back through the old journal",
         )
         self.assertEqual(self.final.read_text(encoding="utf-8"), "GOOD\n")
-        recovered = [
-            r
-            for r in (receipt2.get("recovered_journals") or [])
-            if r.get("action") == "skipped_invalidated_journal"
-        ]
-        self.assertTrue(
-            recovered,
-            "the next generation skips the journal of the refused batch",
+        # R14-FIX-B (§5-1) — 下一代必须**自己产出**那个辅件的字节：
+        # 来源无法证明的现物既不能 seed，也不能签进这一代的清单。
+        self.assertIn(
+            str(aux),
+            receipt2.get("untrusted_targets") or {},
+            "the unproven aux is not a baseline of the next generation",
         )
 
     def test_the_refused_attempt_never_closes_the_task(self) -> None:
         dispatcher1, receipt1, _aux = self._dispatch_first()
-        self.assertTrue(self.events("isolation_violation"))
+        # R14-FIX-B (§5-1) — 没有正证就不指控执行体：这里的事件是
+        # 「拒收」，不是「违规」。
+        self.assertEqual(self.events("isolation_violation"), [])
         self.assertTrue(self.events("write_rejected"))
         self.assertTrue(
             self.events("refused"),

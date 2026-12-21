@@ -625,12 +625,24 @@ class IsolationGateTests(_Case):
             receipt.get("direct_writes"),
             "the body wrote a final target directly",
         )
-        violations = self.events("isolation_violation")
-        self.assertTrue(violations, "the violation is recorded")
+        # R14-FIX-B (§5-1) — 指认执行体需要**正证**：final 上的字节必须
+        # 就是这一代执行体产出的字节。STOLEN 不是（stage 里是 GOOD），
+        # 所以这一次差异**无法归因**：既不覆盖 final，也不指控执行体。
+        self.assertEqual(
+            receipt.get("commit_reason"),
+            "unattributed_change",
+            "without positive evidence the change is not blamed on the body",
+        )
+        self.assertEqual(
+            self.events("isolation_violation"),
+            [],
+            "a change without positive evidence is never a violation",
+        )
+        self.assertTrue(self.events("write_rejected"), "the batch is refused")
         self.assertEqual(
             final.read_text(encoding="utf-8"),
-            "GOOD\n",
-            "the published copy is the result — the body owns no final byte",
+            "STOLEN\n",
+            "R14-FIX-B (§5-1) — 没有正证就不覆盖：谁的字节不知道，就不动",
         )
 
     def test_the_control_area_is_owned_by_the_commit_endpoint(self) -> None:
