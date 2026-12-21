@@ -122,6 +122,7 @@ from .ledger import (
     DecisionSnapshot,
     Ledger,
     LedgerUnreadable,
+    ReceiptState,
     annotate_state,
     infer_attempt_state,
     iso,
@@ -2607,6 +2608,20 @@ class Dispatcher:
             require_live_lease=True,
         )
         if granted:
+            # R23-FIX（§7 第 1 条）：提交锁内**重验**版本与租约，不拿长
+            # 任务开始时那份旧快照盲判。新判决快照同源取证（含收据域）：
+            # 读不清、收据未知、代次/所有者变了或租约已过期，一律不授权。
+            snapshot = self.ledger.decision_snapshot()
+            if snapshot.unreadable is not None or snapshot.receipt_state == ReceiptState.UNKNOWN:
+                return False, "decision_snapshot_unreadable"
+            current = snapshot.state_of(task_id)
+            if (
+                not current
+                or str(current.get("attempt_id")) != str(attempt_id)
+                or current.get("epoch") != epoch
+                or lease_expired(current, moment)
+            ):
+                return False, "lease_recheck_failed"
             return True, "ok"
         if reason == "unknown_state":
             # no state at all → the attempt may not write
@@ -2886,9 +2901,15 @@ class Dispatcher:
                 task_id, "pending_closure_commit_mismatch", actor, record
             )
             return False
+        # R23-FIX：核同步证明时把 commit 一起带进去 —— 同代另一提交的
+        # 持久化收据不得给本提交借证（R22-EVAL §4.1）。
         if not (
-            self.ledger.write_is_proven(task_id, "done", attempt_id, epoch)
-            or self.ledger.write_is_proven(task_id, "superseded", attempt_id, epoch)
+            self.ledger.write_is_proven(
+                task_id, "done", attempt_id, epoch, commit_id=str(commit_id)
+            )
+            or self.ledger.write_is_proven(
+                task_id, "superseded", attempt_id, epoch, commit_id=str(commit_id)
+            )
         ):
             self._defer_closure(task_id, "terminal_write_unverified", actor, record)
             return False
@@ -3034,10 +3055,19 @@ class Dispatcher:
                         task_id, "ledger_unreadable_at_closure", actor, record
                     )
                     return
+                # R23-FIX（§4.2）：newer_closed 必须同代、且该终态写本身
+                # 有同提交的持久证明；不再凭一条无收据的异提交 done/fail
+                # 就清掉本提交的 pending。
                 newer_closed = any(
                     event.get("event") in ("done", "superseded")
                     and event.get("commit_id")
                     and event.get("commit_id") != commit_id
+                    and str(event.get("attempt_id")) == str(attempt_id)
+                    and event.get("epoch") == epoch
+                    and self.ledger.write_is_proven(
+                        task_id, str(event.get("event")), attempt_id, epoch,
+                        commit_id=str(event.get("commit_id")),
+                    )
                     for event in newer_events
                 )
                 if newer_closed:
@@ -3060,6 +3090,12 @@ class Dispatcher:
             ):
                 self._defer_closure(task_id, "authority_changed", actor, record)
                 return
+        # R23-FIX（§4.3 先签后验）：任何有副作用的动作（补 authority、
+        # 登记、消标、签 done/pass）之前先核提交绑定；错提交直接挂起，
+        # 不能先签绿再记 mismatch 让下游已经放行。
+        if self._commit_id(task_id, attempt_id, epoch, version) != str(commit_id):
+            self._defer_closure(task_id, "pending_closure_commit_mismatch", actor, record)
+            return
         else:
             ok, _err = self._record_published_version(
                 task_id, attempt_id, epoch, version, commit_id
@@ -5167,8 +5203,13 @@ class Dispatcher:
             return True, "no_task_id", {}
         # R22-FIX（§7 第 1 条）—— 租约放行与 gate/ready/失权/恢复共用严格读；
         # 读错账（歧义/坏账）fail-closed，绝不授予写入权。
+        # R23-FIX：改用同一个 DecisionSnapshot（含收据域）取证，避免租约
+        # 点与 gate 点各读各的；收据域未知时同样不授权。
         try:
-            state = self.ledger.state_of(task_id, strict=True)
+            snapshot = self.ledger.decision_snapshot()
+            if snapshot.unreadable is not None or snapshot.receipt_state == ReceiptState.UNKNOWN:
+                return False, "unknown_state", {}
+            state = snapshot.state_of(task_id)
         except LedgerUnreadable:
             return False, "unknown_state", {}
         if not state:
