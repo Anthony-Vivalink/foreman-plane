@@ -3451,16 +3451,44 @@ class Dispatcher:
                 granted, grant_reason = self._commit_admission_locked(
                     card.task_id, attempt_id, epoch, utcnow()
                 )
+                # R14-FIX-B (§5-1) — 回滚只能撤**这一代自己**写上去的字节。
+                # 检测之后才落进来的外部写、来源不明的现物：它们不是我们
+                # 写的，用控制副本盖掉它们同样等于「覆盖外写」（R13-EVAL
+                # §3 B 第 3 条）。归属不明的差异只留证，不回滚。
+                publish_classes = isolation.classify_changes(
+                    publish_changes,
+                    window=execution_window,
+                    authoritative=authoritative,
+                    snapshot=snapshot,
+                    body_digests=body_digests,
+                )
+                ours: list[dict[str, Any]] = []
+                untouched: list[dict[str, Any]] = []
+                for change, item in zip(publish_changes, publish_classes):
+                    if item.get("class") == "confirmed_violation":
+                        ours.append(change)
+                    else:
+                        untouched.append(
+                            {
+                                "final": change.get("final"),
+                                "kind": change.get("kind"),
+                                "class": item.get("class"),
+                                "reason": item.get("reason"),
+                                "action": "skipped_unknown_author",
+                            }
+                        )
                 rolled_back: list[dict[str, Any]] = []
                 if granted:
                     rolled_back = isolation.restore(
                         write_set,
                         snapshot,
-                        isolation.claim_changes(publish_changes),
+                        isolation.claim_changes(ours),
                         authoritative=authoritative,
                     )
                 else:
                     fields["rollback_skipped"] = grant_reason
+                if untouched:
+                    fields["rollback_untouched"] = untouched
                 fields.update(
                     {
                         "rolled_back": rolled_back,

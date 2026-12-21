@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ SRC = ROOT / "src"
 sys.path.insert(0, str(SRC))
 
 from foreman_plane.config import load_config  # noqa: E402
+from foreman_plane.isolation import Isolation  # noqa: E402
 from foreman_plane.ledger import Ledger  # noqa: E402
 from foreman_plane.runner import Dispatcher, RunResult  # noqa: E402
 
@@ -416,6 +418,49 @@ class CleanPathTests(_Case):
         self.assertEqual(self.final.read_text(encoding="utf-8"), "GOOD\n")
         self.assertEqual(self.events("isolation_violation"), [])
         self.assertEqual(self.events("refused"), [])
+
+
+class PostCheckWriteTests(_Case):
+    """R13-EVAL §3 B — 检测之后、切换之前插进来的写：不能被盖掉。
+
+    旧逻辑比较的是**备份那一刻**的现物：检测完到切换之间的写入会被
+    当成「备份时的现物」而被控制副本盖掉（R13-EVAL §3 B 第 3 条）。
+    新契约：切换时核对**被检查过的那一版**，对不上就不切。
+    """
+
+    def test_a_write_that_lands_after_the_check_is_not_overwritten(self) -> None:
+        card = self.card(f"{self.final}::contains=GOOD")
+        body = _Body(content="GOOD\n")
+        final = self.final
+        original = Isolation.detect_changes
+        state = {"injected": False}
+
+        def _detect_then_write(iso, *args, **kwargs):
+            result = original(iso, *args, **kwargs)
+            if not state["injected"]:
+                state["injected"] = True
+                # 检测刚做完，别人在切换之前动了 final。
+                final.write_text("OTHER\n", encoding="utf-8")
+            return result
+
+        with unittest.mock.patch.object(
+            Isolation, "detect_changes", _detect_then_write
+        ):
+            receipt = self.dispatcher(body).dispatch(
+                card, agent="writer", workdir=str(self.home)
+            )
+
+        self.assertTrue(state["injected"], "the race was really injected")
+        self.assertNotEqual(
+            receipt.get("commit"),
+            "published",
+            "a batch that cannot switch onto the checked version is not published",
+        )
+        self.assertEqual(
+            final.read_text(encoding="utf-8"),
+            "OTHER\n",
+            "the bytes that landed after the check are not overwritten",
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
