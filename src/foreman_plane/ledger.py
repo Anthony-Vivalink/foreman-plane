@@ -90,8 +90,10 @@ plane writer.  Reading a bypass row must never turn it into an authoritative
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -346,6 +348,19 @@ class LedgerUnreadable(RuntimeError):
         super().__init__(message)
 
 
+class LedgerRepairError(LedgerUnreadable):
+    """R19-FIX: the open tail could not be safely repaired at append time.
+
+    The append is **refused**: the bad tail is deliberately left in the
+    ledger so the next strict read surfaces it (never sign green), and no
+    valid prefix is ever rewritten.  Carrying ``reason="repair_failed"``
+    keeps it inside the strict-reader error family.
+    """
+
+    def __init__(self, path: Any, detail: str = "") -> None:
+        super().__init__(path, reason="repair_failed", detail=detail)
+
+
 class Ledger:
     """Append-only JSONL ledger."""
 
@@ -387,16 +402,17 @@ class Ledger:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
-        # R18-FIX (R17-EVAL §6-1 第 1 条「坏尾先隔离修复再追加」) —
-        # 追加之前先处理**半写的尾行**：一次崩掉的 append 留下的尾巴
-        # 没有换行，直接往后追加会把新记录粘在那条坏尾巴后面，把一个
-        # 「可容忍的坏尾」变成一条「损坏的行」。尾巴先**隔离**（挪进
-        # 旁挂的 quarantine 文件），账本被修到只剩完整的记录，再追加。
-        self._isolate_open_tail()
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
+        # R19-FIX (R18-EVAL §7 第 1 条) —
+        # 读尾 → 分类 → 隔离 → 追加，四步在**同一把跨写者锁**内完成。
+        # 两个写者不能各自读到同一条无 LF 的尾巴后都去修、也不能把新
+        # 记录粘到对方半写的尾巴上。锁由内核 flock 持有，进程崩溃自动
+        # 释放，不会把账本冻死。
+        with self._writer_lock():
+            self._isolate_open_tail()
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
         return record
 
     # ------------------------------------------------------------------
@@ -406,53 +422,127 @@ class Ledger:
         """The sidecar that keeps the isolated half written tails."""
         return self.path.with_name(self.path.name + ".quarantine")
 
+    def _lock_path(self) -> Path:
+        """R19-FIX: the per-ledger cross-writer lock file."""
+        return self.path.with_name(self.path.name + ".lock")
+
+    @contextmanager
+    def _writer_lock(self):
+        """R19-FIX: an exclusive OS lock spanning the whole append sequence.
+
+        ``flock`` is owned by the kernel and released automatically when a
+        process dies, so a crashed writer never freezes the ledger.  Every
+        writer of this ledger — any process, any thread — serialises here,
+        so no two writers can both classify the same open tail, and no new
+        record can be glued to a half written line.
+        """
+        path = self._lock_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(path, "a+b")
+        except OSError:
+            # Cannot create the lock file (e.g. read-only dir): keep the
+            # best-effort single-process behaviour rather than refusing
+            # every append outright.
+            yield
+            return
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
     def _isolate_open_tail(self) -> str | None:
-        """Move a half written tail out of the ledger, then truncate it.
+        """Classify the open tail and repair it, under the caller's lock.
 
         A ledger whose last line has **no** newline is the tail of an
-        append that was interrupted (the writer died between the write
-        and the fsync, or the machine went down).  Such a tail is not a
-        record: it must never be glued to the next record.
+        interrupted append.  There are two very different cases, and they
+        must not be confused (R18-EVAL §4 regression A):
 
-        The tail is **isolated**: it is appended to the quarantine
-        sidecar (evidence, never a record) and the ledger is truncated to
-        its last complete line.  Returns the quarantine path when a tail
-        was isolated, ``None`` when there was nothing to repair.
+        * the tail is a **complete JSON object** that merely lost its
+          trailing LF — this is a valid record (e.g. a ``final_unproven``
+          marker).  It is **kept**: the missing LF is restored, never
+          quarantined or discarded.
+        * the tail is genuinely **bad** (truncated JSON, valid JSON that is
+          not an object, or whitespace only) — it is quarantined to the
+          sidecar; only after that sidecar has been fsynced is the tail
+          removed from the ledger.
+
+        Truncation uses ``r+b`` + ``truncate()`` and **never** ``wb``: the
+        valid prefix is never rewritten, so a failed write cannot erase
+        already-effective history.  Any repair failure raises
+        :class:`LedgerRepairError` — the append is refused and the bad tail
+        stays visible to a strict read (never sign green, never lose data).
+
+        Returns the quarantine path when a bad tail was isolated, ``None``
+        when there was nothing to repair or the LF of a complete record was
+        restored.
         """
         try:
-            if not self.path.exists():
-                return None
-            if self.path.stat().st_size == 0:
+            if not self.path.exists() or self.path.stat().st_size == 0:
                 return None
             with open(self.path, "rb") as handle:
                 handle.seek(-1, os.SEEK_END)
-                last = handle.read(1)
-            if last == b"\n":
-                return None
+                if handle.read(1) == b"\n":
+                    return None
             data = self.path.read_bytes()
-        except OSError:
-            return None
+        except OSError as exc:
+            raise LedgerRepairError(self.path, f"cannot read tail: {exc}") from exc
+
         cut = data.rfind(b"\n")
         tail = data[cut + 1:] if cut >= 0 else data
-        head = data[: cut + 1] if cut >= 0 else b""
-        if not tail.strip():
-            # a tail of whitespace only — nothing worth keeping, but the
-            # ledger still has to be repaired.
-            tail = b""
+        head_len = cut + 1 if cut >= 0 else 0
+
+        # Classify: only a complete JSON *object* counts as a valid record
+        # whose LF was lost.  Anything else is a bad tail.
+        kind = "bad"
+        if tail.strip():
+            try:
+                obj = json.loads(tail.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                obj = None
+            if isinstance(obj, dict):
+                kind = "complete"
+
+        if kind == "complete":
+            # Restore the missing LF so the complete record stays a record.
+            try:
+                with open(self.path, "ab") as handle:
+                    handle.write(b"\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise LedgerRepairError(self.path, f"cannot restore LF: {exc}") from exc
+            return None
+
+        # A genuinely bad tail: quarantine first, truncate only after the
+        # sidecar is durable.  Whitespace-only tails have no evidence value
+        # but are still recorded so nothing is silently lost.
         quarantine = self.quarantine_path()
         try:
             quarantine.parent.mkdir(parents=True, exist_ok=True)
-            if tail:
-                with open(quarantine, "ab") as handle:
-                    handle.write(tail if tail.endswith(b"\n") else tail + b"\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            with open(self.path, "wb") as handle:
-                handle.write(head)
+            with open(quarantine, "ab") as handle:
+                handle.write(tail if tail.endswith(b"\n") else tail + b"\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-        except OSError:
-            return None
+        except OSError as exc:
+            # Sidecar not durable: DO NOT truncate (no data loss) and refuse
+            # the append so the bad tail stays visible to a strict read.
+            raise LedgerRepairError(self.path, f"cannot quarantine tail: {exc}") from exc
+
+        # Only now that the sidecar holds the evidence: remove the bad tail
+        # by truncating to the last complete line.  r+b keeps the valid
+        # prefix byte-for-byte; wb is never used.
+        try:
+            with open(self.path, "r+b") as handle:
+                handle.truncate(head_len)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise LedgerRepairError(self.path, f"cannot truncate tail: {exc}") from exc
         return str(quarantine)
 
     # ------------------------------------------------------------------
