@@ -94,8 +94,17 @@ def verify(
     exit_code: int | None = None,
     base_dir: str | os.PathLike[str] | None = None,
     attempt_dir: str | os.PathLike[str] | None = None,
+    direct_final_path: str | os.PathLike[str] | None = None,
+    direct_final_authorized: bool = False,
 ) -> AcceptanceResult:
-    """Verify an artefact against an acceptance string."""
+    """Verify an artefact against an acceptance string.
+
+    ``direct_final_path`` is the *final* (production) path of the artefact.
+    When the staged copy is missing but the caller proved (``direct_final_authorized``)
+    that a write to that final belongs to this attempt, the acceptance reads
+    the final bytes instead.  A missing staged copy **and** a missing final
+    is the only ``artifact_missing``.
+    """
     if acceptance is None or not str(acceptance).strip():
         return AcceptanceResult(ok=True, path=None, checks=[], reason=None)
 
@@ -109,6 +118,18 @@ def verify(
         )
 
     target = resolve_target(raw_path, base_dir=base_dir, attempt_dir=attempt_dir)
+
+    # A declared, authorised direct write to the final target leaves the
+    # staged copy absent.  Verify those bytes instead of calling the
+    # artefact missing; the caller's authorisation is evidence-based and
+    # never applies to an undeclared (unauthorised) final.
+    if (
+        not target.exists()
+        and direct_final_authorized
+        and direct_final_path
+        and Path(direct_final_path).expanduser().is_file()
+    ):
+        target = Path(direct_final_path).expanduser()
 
     checks: list[dict] = []
     if not target.exists():
