@@ -939,11 +939,12 @@ class Isolation:
             the write bypassed the isolation but landed on a final that the
             card explicitly authorised (declared writable path under an
             explicitly declared high-risk permission), the snapshot proves
-            the difference, the stat credential puts the write inside this
-            attempt's execution window, and the accepted artefact bytes are
-            the live bytes.  It is attributed, but it is **not** a
-            ``confirmed_violation``: the commit endpoint adopts the bytes
-            without overwriting the final.
+            the difference, and the stat credential puts the write inside this
+            attempt's execution window.  A file also matches the accepted
+            artefact bytes; a directory revalidates every changed item's live
+            digest, snapshot delta and own in-window stat under the task lock.
+            It is attributed, but it is **not** a ``confirmed_violation``: the
+            commit endpoint adopts the bytes without overwriting the final.
 
         ``direct_writes`` maps a final to the evidence that authorises this
         class.  Without it the behaviour is exactly the old one: a write
@@ -1081,17 +1082,62 @@ class Isolation:
         of them leaves the change in the old classes (conflict/violation),
         so no isolation constraint is relaxed.
         """
-        if str(change.get("kind") or "") != "written":
+        kind = str(change.get("kind") or "")
+        if kind not in ("written", "dir_written"):
             return False
         basis = basis or {}
         if not (basis.get("permission_basis") and basis.get("declared")):
             return False
         if basis.get("snapshot_readable") is not True:
             return False
-        if basis.get("acceptance_sha256") != change.get("sha256"):
-            return False
-        if not isinstance(change.get("stat"), dict):
-            return False
+        if kind == "written":
+            if basis.get("acceptance_sha256") != change.get("sha256"):
+                return False
+            if not isinstance(change.get("stat"), dict):
+                return False
+        else:
+            files = change.get("files")
+            stats = change.get("stats")
+            snapshot_files = basis.get("snapshot_files")
+            if not isinstance(files, dict) or not files:
+                return False
+            if basis.get("target_kind") != "dir" or basis.get("live_files") != files:
+                return False
+            # A deletion has no child stat of its own.  Never authorise it
+            # using the mtime of another changed file in the same directory.
+            if change.get("removed") or basis.get("removed"):
+                return False
+            if not isinstance(snapshot_files, dict) or any(
+                snapshot_files.get(rel) == digest for rel, digest in files.items()
+            ):
+                return False
+            if not isinstance(stats, dict) or basis.get("file_stats") != stats:
+                return False
+            if set(stats) != set(files) or any(
+                not isinstance(stat, dict) or stat.get("mtime_ns") is None
+                for stat in stats.values()
+            ):
+                return False
+            if evidence.get("mtime_source") != "child_stats":
+                return False
+            start = evidence.get("window_start")
+            end = evidence.get("window_end")
+            if start is None or end is None:
+                return False
+            start_f = float(start) - float(tolerance_s)
+            end_f = float(end) + float(tolerance_s)
+            # Per-item verification: one current mtime cannot cover a stale
+            # sibling.  This is also what makes child_stats an actual check,
+            # rather than merely relabelling an unattributed directory delta.
+            if any(
+                not (
+                    start_f
+                    <= int(stat["mtime_ns"]) / 1_000_000_000.0
+                    <= end_f
+                )
+                for stat in stats.values()
+            ):
+                return False
         start = evidence.get("window_start")
         end = evidence.get("window_end")
         mtime_ns = evidence.get("mtime_ns")
@@ -2634,6 +2680,11 @@ class Isolation:
                 staged = Path(target.staged)
                 final = Path(target.final)
                 excluded = self._excluded_for(write_set, target)
+                if _normalise(target.final) in direct_final_set:
+                    # The attributed bytes are already live.  In particular,
+                    # never publish the directory's stale seeded/frozen copy
+                    # over the direct writes that were just authorised.
+                    continue
                 if frozen is not None:
                     entry = frozen.get(target.final)
                     if entry is None:
@@ -2761,8 +2812,18 @@ class Isolation:
                 final = Path(target.final)
                 excluded = self._excluded_for(write_set, target)
                 entry = frozen.get(target.final) if frozen is not None else None
+                direct_dir = (
+                    _normalise(target.final) in direct_final_set and final.is_dir()
+                )
                 if target.scope or (entry is not None and entry.get("kind") == "dir") or final.is_dir():
-                    if entry is not None and entry.get("kind") == "dir":
+                    if direct_dir:
+                        # Adopt the exact live directory manifest.  The commit
+                        # classifier has already checked every changed item
+                        # against the snapshot and the execution window.
+                        files = self._tree_manifest(
+                            final, final_root=target.final, excluded=excluded
+                        )
+                    elif entry is not None and entry.get("kind") == "dir":
                         files = dict(entry.get("files") or {})
                     elif staged_is_dir := Path(target.staged).is_dir():
                         files = self._tree_manifest(
@@ -2831,6 +2892,10 @@ class Isolation:
                         # 只是把基线（seed 副本或现物）搬过来 → 沿用。
                         if seed_sha and seed_sha == sha:
                             carried = True
+                        elif direct_dir:
+                            # The digest differs from the trusted seed and was
+                            # authorised item-by-item by classify_changes.
+                            carried = False
                         elif child_staged.is_file():
                             carried = False
                         else:

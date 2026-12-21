@@ -3409,17 +3409,21 @@ class Dispatcher:
             # 字节时，作者才可以被指认。mtime 只是线索：窗内不说明
             # 「是谁写的」，没有正证就不指认执行体、也不覆盖 final。
             body_digests = self._body_digests(write_set, seeded)
-            # R24-FIX — an authorised direct write is attributed only when
-            # the acceptance actually verified the bytes on that final.
-            # Candidates without a green acceptance stay unattributed.
+            # R24-FIX/R25-FIX — direct writes require a green acceptance.
+            # A file must be the accepted artefact itself; a declared directory
+            # instead carries per-item evidence revalidated immediately below.
             direct_writes: dict[str, dict] = {}
             if acceptance is not None and acceptance.ok is True:
                 for final, basis in (direct_write_candidates or {}).items():
-                    if str(acceptance.path) != final:
-                        continue
-                    direct_writes[final] = dict(
-                        basis, acceptance_sha256=acceptance.sha256
-                    )
+                    if basis.get("target_kind") == "dir":
+                        # A directory has no single acceptance digest.  Its
+                        # per-item live digests, snapshot delta and stat
+                        # credentials are revalidated under the task lock.
+                        direct_writes[final] = dict(basis)
+                    elif str(acceptance.path) == final:
+                        direct_writes[final] = dict(
+                            basis, acceptance_sha256=acceptance.sha256
+                        )
             classification = isolation.classify_changes(
                 changes,
                 window=execution_window,
@@ -3448,8 +3452,9 @@ class Dispatcher:
                     notes=[
                         "the body wrote a final that the card explicitly "
                         "authorised as a writable path under a declared "
-                        "high-risk permission; snapshot difference, in-window "
-                        "stat credential and matching acceptance bytes "
+                        "high-risk permission; snapshot difference and in-window "
+                        "stat credentials, plus matching acceptance bytes for "
+                        "a file or per-item digest/stat checks for a directory, "
                         "attribute the write to this attempt — the commit "
                         "endpoint adopts the bytes without overwriting the "
                         "final and without publishing staged copies"
@@ -4951,9 +4956,15 @@ class Dispatcher:
         * the final is a **declared** writable path of the write set;
         * the pre-run snapshot of that final is readable (no unknown state);
         * the live bytes differ from the snapshot (the body changed it);
-        * the staged copy is absent (so this really is a direct write);
-        * the file's stat credential puts the write inside the execution
-          window of this attempt.
+        * a file's staged copy is absent; a directory's staged manifest is
+          unchanged (so this really is a direct write);
+        * the file's stat credential, or every changed directory item's own
+          stat credential, puts the write inside this execution window.
+
+        Directory candidates carry the changed relative paths, their old and
+        live digests, and their individual stat records.  The commit endpoint
+        compares that complete set with a fresh ``detect_changes`` result under
+        the task lock; removals and stale/unreadable children stay unauthorised.
 
         Nothing here relaxes the isolation: undeclared finals, unreadable
         snapshots, writes outside the window and writes with staged bytes
@@ -4971,15 +4982,83 @@ class Dispatcher:
         candidates: dict[str, dict] = {}
         start, end = float(window[0]) - tolerance_s, float(window[1]) + tolerance_s
         for target in write_set.targets:
-            if not target.declared or target.scope:
+            if not target.declared:
                 continue
             staged, final = Path(target.staged), Path(target.final)
             entry = snapshot.get(target.final)
             if not isinstance(entry, dict) or entry.get("read_error"):
                 continue
+            basis = {
+                "permission_basis": "declared_high_risk",
+                "scope": card.scope,
+                "permission": card.permission,
+                "permission_declared": bool(card.permission_declared),
+                "declared": True,
+                "snapshot_readable": True,
+                "snapshot_exists": bool(entry.get("exists")),
+                "staged": str(staged),
+                "window_start": float(window[0]),
+                "window_end": float(window[1]),
+            }
             if entry.get("kind") == "dir":
+                if not final.is_dir():
+                    continue
+                old = entry.get("manifest")
+                if not isinstance(old, dict) or "<unreadable>" in old.values():
+                    continue
+                excluded = isolation._excluded_for(write_set, target)
+                current = isolation._tree_manifest(
+                    final, final_root=target.final, excluded=excluded
+                )
+                if "<unreadable>" in current.values():
+                    continue
+                # A changed staged tree is a normal isolated deliverable,
+                # not evidence that the final delta was a direct write.
+                if staged.exists():
+                    if not staged.is_dir():
+                        continue
+                    staged_files = isolation._tree_manifest(
+                        staged, final_root=target.final, excluded=excluded
+                    )
+                    if staged_files != old:
+                        continue
+                files = {
+                    rel: digest
+                    for rel, digest in current.items()
+                    if old.get(rel) != digest
+                }
+                removed = [rel for rel in old if rel not in current]
+                # Removals have no child stat credential.  Keep them in the
+                # old conflict classes instead of borrowing a sibling mtime.
+                if not files or removed:
+                    continue
+                stats = {rel: isolation._stat_fields(final / rel) for rel in files}
+                if any(
+                    not isinstance(stat, dict) or stat.get("mtime_ns") is None
+                    for stat in stats.values()
+                ):
+                    continue
+                # Every changed item must independently be inside the window;
+                # the newest child must not lend its timestamp to a stale one.
+                if any(
+                    not (
+                        start
+                        <= int(stat["mtime_ns"]) / 1_000_000_000.0
+                        <= end
+                    )
+                    for stat in stats.values()
+                ):
+                    continue
+                candidates[target.final] = dict(
+                    basis,
+                    target_kind="dir",
+                    snapshot_files={rel: old.get(rel) for rel in files},
+                    live_files=files,
+                    file_stats=stats,
+                    mtime_ns=max(int(stat["mtime_ns"]) for stat in stats.values()),
+                )
                 continue
-            if staged.exists() or not final.is_file():
+            if target.scope or staged.exists() or not final.is_file():
                 continue
             stat = isolation._stat_fields(final)
             if not isinstance(stat, dict) or stat.get("mtime_ns") is None:
@@ -4993,21 +5072,13 @@ class Dispatcher:
                 continue
             if entry.get("exists") and entry.get("sha256") == digest:
                 continue  # no difference — not a direct write of this attempt
-            candidates[target.final] = {
-                "permission_basis": "declared_high_risk",
-                "scope": card.scope,
-                "permission": card.permission,
-                "permission_declared": bool(card.permission_declared),
-                "declared": True,
-                "snapshot_readable": True,
-                "snapshot_sha256": entry.get("sha256"),
-                "snapshot_exists": bool(entry.get("exists")),
-                "live_sha256": digest,
-                "staged": str(staged),
-                "mtime_ns": stat.get("mtime_ns"),
-                "window_start": float(window[0]),
-                "window_end": float(window[1]),
-            }
+            candidates[target.final] = dict(
+                basis,
+                target_kind="file",
+                snapshot_sha256=entry.get("sha256"),
+                live_sha256=digest,
+                mtime_ns=stat.get("mtime_ns"),
+            )
         return candidates
 
     @staticmethod
