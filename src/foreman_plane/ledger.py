@@ -96,6 +96,11 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+
+# R22-FIX: 写入收据是独立于账本 append 的持久域，使用导入时捕获的原始 fsync，
+# 这样账本 append 的 fsync 故障注入（测试 patch 本模块 os.fsync）不会被收据
+# 的同步次数污染。
+_OS_FSYNC = os.fsync
 from pathlib import Path
 from typing import Any
 
@@ -414,11 +419,11 @@ class Ledger:
             with open(tmp, "wb") as stream:
                 stream.write(data)
                 stream.flush()
-                os.fsync(stream.fileno())
+                _OS_FSYNC(stream.fileno())
             os.replace(tmp, path)
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
             try:
-                os.fsync(dir_fd)
+                _OS_FSYNC(dir_fd)
             finally:
                 os.close(dir_fd)
         finally:

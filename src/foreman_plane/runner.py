@@ -119,6 +119,7 @@ from .guards import (
     running_package_digest,
 )
 from .ledger import (
+    DecisionSnapshot,
     Ledger,
     LedgerUnreadable,
     annotate_state,
@@ -872,8 +873,13 @@ class Dispatcher:
         self._lease_lost: dict[tuple[str, int], str] = {}
 
     # ------------------------------------------------------------------
-    def gate(self, card: TaskCard, workdir: str | os.PathLike[str] | None = None) -> GateDecision:
-        return evaluate_gate(card, self.ledger, base_dir=workdir)
+    def gate(
+        self,
+        card: TaskCard,
+        workdir: str | os.PathLike[str] | None = None,
+        snapshot: DecisionSnapshot | None = None,
+    ) -> GateDecision:
+        return evaluate_gate(card, self.ledger, base_dir=workdir, snapshot=snapshot)
 
     # ------------------------------------------------------------------
     # M4 — the four grey switches: configuration driven + audited
@@ -2853,6 +2859,41 @@ class Dispatcher:
         """
         return self._validate_published_manifest(manifest)
 
+    def _replay_verified(
+        self,
+        task_id: str,
+        attempt_id: str | None,
+        epoch: int | None,
+        version: dict[str, Any],
+        commit_id: str,
+        record: dict[str, Any],
+        actor: str | None,
+    ) -> bool:
+        """R22-FIX（R21-EVAL §7 第 1 条 / §4）—— 清 pending 前的最后核实。
+
+        重放必须核实两件事才允许清除可恢复写入收据：
+
+        1. **提交**：按 (task, attempt, epoch, version) 重算 commit_id，必须与
+           收据里的 commit_id 一致（防调包）；
+        2. **同步**：终态写（done/superseded）的 fsync 必须已证明持久化 ——
+           读 ledger 的持久收据，``written_pending`` 或没有收据都挂起。
+
+        任一不满足即挂起（保留 pending，下次重放再核），绝不签绿。
+        """
+        expected = self._commit_id(task_id, attempt_id, epoch, version)
+        if expected != str(commit_id):
+            self._defer_closure(
+                task_id, "pending_closure_commit_mismatch", actor, record
+            )
+            return False
+        if not (
+            self.ledger.write_is_proven(task_id, "done", attempt_id, epoch)
+            or self.ledger.write_is_proven(task_id, "superseded", attempt_id, epoch)
+        ):
+            self._defer_closure(task_id, "terminal_write_unverified", actor, record)
+            return False
+        return True
+
     def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> None:
         """Close published versions whose terminal receipt was lost."""
         path = self._pending_closure_path(task_id)
@@ -2932,6 +2973,12 @@ class Dispatcher:
                 # 也不能签出绿色终态。挂起（记录留着，下次再试），不消标。
                 self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
                 return
+            # R22-FIX: 核实提交与写入持久化后才清 pending（§4 原例：仅字节
+            # 可见、fsync 失败的 done 不得被当成已提交）。
+            if not self._replay_verified(
+                task_id, attempt_id, epoch, version, str(commit_id), record, actor
+            ):
+                return
             self._clear_pending_closure(task_id)
             return
         # R11-FIX (§3.4) — the published bytes must still be the ones the
@@ -2952,7 +2999,9 @@ class Dispatcher:
             sidecar_text = sidecar_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             sidecar_text = None  # 真正不存在，才按 absent 处理
-        except OSError:
+        except (OSError, UnicodeDecodeError):
+            # R22-FIX: 非法 UTF-8 在 read_text 逸出 UnicodeDecodeError —— 与
+            # OSError 一样是“不可读”，绝不吞成“不存在”后重写回执、签绿。
             self._defer_closure(
                 task_id, "authority_unreadable_at_recovery", actor, record
             )
@@ -2961,6 +3010,13 @@ class Dispatcher:
             try:
                 sidecar_payload = json.loads(sidecar_text)
             except ValueError:
+                self._defer_closure(
+                    task_id, "authority_unreadable_at_recovery", actor, record
+                )
+                return
+            if not isinstance(sidecar_payload, dict):
+                # R22-FIX: 可解析但错误类型（null / [] 等）不是“文件不存在”，
+                # 不能像缺失一样重写、清 pending、签绿。
                 self._defer_closure(
                     task_id, "authority_unreadable_at_recovery", actor, record
                 )
@@ -2987,6 +3043,21 @@ class Dispatcher:
                 if newer_closed:
                     self._clear_pending_closure(task_id)
                     return
+                self._defer_closure(task_id, "authority_changed", actor, record)
+                return
+            # R22-FIX: commit_id 相同也要重算绑定 —— 防止 attempt/epoch/version
+            # 被调包的权威字典仍被当作本版本回执签绿。
+            rebound = self._commit_id(
+                task_id,
+                sidecar_payload.get("attempt_id"),
+                sidecar_payload.get("epoch"),
+                sidecar_payload.get("version") or {},
+            )
+            if (
+                str(sidecar_payload.get("attempt_id")) != str(attempt_id)
+                or sidecar_payload.get("epoch") != epoch
+                or rebound != str(commit_id)
+            ):
                 self._defer_closure(task_id, "authority_changed", actor, record)
                 return
         else:
@@ -3056,6 +3127,11 @@ class Dispatcher:
                     **fields,
                 )
         except Exception:
+            return
+        # R22-FIX: 终态写刚追加完，核实提交绑定与 fsync 持久化后才清 pending。
+        if not self._replay_verified(
+            task_id, attempt_id, epoch, version, str(commit_id), record, actor
+        ):
             return
         self._clear_pending_closure(task_id)
 
@@ -5089,7 +5165,12 @@ class Dispatcher:
             # a card without a task number has no lease and no epoch:
             # nothing can supersede it
             return True, "no_task_id", {}
-        state = self.ledger.state_of(task_id)
+        # R22-FIX（§7 第 1 条）—— 租约放行与 gate/ready/失权/恢复共用严格读；
+        # 读错账（歧义/坏账）fail-closed，绝不授予写入权。
+        try:
+            state = self.ledger.state_of(task_id, strict=True)
+        except LedgerUnreadable:
+            return False, "unknown_state", {}
         if not state:
             # unknown state — the authority is never granted
             return False, "unknown_state", {}
@@ -5818,7 +5899,12 @@ class Dispatcher:
         """
         if not task_id:
             return False, None
-        state = self.ledger.state_of(task_id)
+        # R22-FIX（§7 第 1 条）—— 失权判定同样走严格读；读错账时保守认定
+        # 已失权（绝不把读错当成“未失权”而签绿或允许写入）。
+        try:
+            state = self.ledger.state_of(task_id, strict=True)
+        except LedgerUnreadable:
+            return True, "ledger_unreadable_at_supersede"
         if not state:
             return False, None
         if state.get("status") == "cancelled":
@@ -5994,27 +6080,28 @@ class Dispatcher:
         record = self.ledger.replan(task_id, reason, new_task_id)
         return {"ok": True, "task_id": task_id, "event": record}
 
-    def ready_tasks(self) -> list[dict]:
+    def ready_tasks(self, snapshot: DecisionSnapshot | None = None) -> list[dict]:
         """Tasks that are not finished but whose dependencies are satisfied now.
 
-        R21-FIX（§7 第 1 条）：就绪判定走严格读 —— 账本证据有歧义（例如
-        CR 取消原例）时按“遇歧义即停”处理，返回空列表，绝不据宽松读里
+        R21-FIX（§7 第 1 条）/ R22-FIX：就绪判定走严格读 —— 账本证据有歧义
+        （例如 CR 取消原例）时按“遇歧义即停”处理，返回空列表，绝不据宽松读里
         被吞掉的取消事件把依赖判成满足、把后继放进 ready。
-        """
-        from foreman_plane.ledger import LedgerUnreadable
 
-        try:
-            states = self.ledger.states(strict=True)
-        except LedgerUnreadable:
+        R22-FIX：状态与依赖判定取自**同一份** ``DecisionSnapshot``（可由调用
+        方传入，与 gate/租约/失权/恢复共享），不再对每个依赖各自重读账本，
+        堵住 R21-EVAL §4 的检查时间窗。
+        """
+        snap = snapshot if snapshot is not None else DecisionSnapshot(self.ledger)
+        if snap.unreadable is not None:
             return []
         out: list[dict] = []
-        for task_id, state in states.items():
+        for task_id, state in snap.states.items():
             if state.get("status") not in ("dispatched", "blocked", "stale"):
                 continue
             missing = [
                 dep
                 for dep in (state.get("depends_on") or [])
-                if not self.ledger.is_dependency_satisfied(dep, strict=True)
+                if not snap.is_dependency_satisfied(dep)
             ]
             if not missing:
                 out.append({"task_id": task_id, "status": state.get("status"), "missing": []})

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .contract import TaskCard
-from .ledger import Ledger
+from .ledger import DecisionSnapshot, Ledger
 
 __all__ = ["GateDecision", "evaluate_gate", "REASONS"]
 
@@ -110,12 +110,20 @@ def evaluate_gate(
     ledger: Ledger,
     base_dir: str | os.PathLike[str] | None = None,
     path_exists: Callable[[str], bool] | None = None,
+    snapshot: DecisionSnapshot | None = None,
 ) -> GateDecision:
     """Evaluate the gate for one task card.
 
     The first matching rule wins (SPEC §4).
+
+    R22-FIX（R21-EVAL §7 第 1 条）—— 实际依赖门不再走宽松读。gate 与图、
+    ready、租约、失权、恢复共用同一份严格判决快照：调用方可传入一份
+    ``DecisionSnapshot``（与其余放行点**同一份**），否则这里从 ``ledger``
+    现建一份。严格读失败（歧义/坏账）时快照 fail-closed，依赖一律不放行。
     """
     notes: list[str] = []
+    if snapshot is None:
+        snapshot = DecisionSnapshot(ledger)
 
     # 1. task id
     if not card.task_id:
@@ -135,8 +143,8 @@ def evaluate_gate(
             notes=["depends_on marker present but no legal task id could be extracted"],
         )
 
-    # 3. self reference / cycles
-    cycle = _detect_cycle(card.task_id, card.depends_on, ledger.dependency_graph())
+    # 3. self reference / cycles —— 用同一份严格快照的图
+    cycle = _detect_cycle(card.task_id, card.depends_on, snapshot.graph())
     if cycle:
         return GateDecision(
             allowed=False,
@@ -145,15 +153,23 @@ def evaluate_gate(
             notes=["dependency cycle: " + " -> ".join(cycle)],
         )
 
-    # 4. hard dependencies
+    # 4. hard dependencies —— 用同一份严格快照的状态与“已写待核实”集合
     for dep in card.depends_on:
-        state = ledger.state_of(dep)
+        state = snapshot.state_of(dep)
         if state is None:
             return GateDecision(
                 allowed=False,
                 reason="dependency_unknown",
                 missing=[dep],
                 notes=[f"dependency {dep} is not present in the ledger"],
+            )
+        if snapshot.unverified_terminal(dep, "done"):
+            # 字节可见但未证明持久化的终态写不得放行（R21-EVAL §4）。
+            return GateDecision(
+                allowed=False,
+                reason="dependency_pending",
+                missing=[dep],
+                notes=[f"dependency {dep} has an unverified terminal write"],
             )
         status = state.get("status")
         if status not in ("done", "cancelled"):
