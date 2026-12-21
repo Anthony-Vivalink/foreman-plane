@@ -2636,11 +2636,17 @@ class Dispatcher:
             if snapshot.unreadable is not None or snapshot.receipt_state == ReceiptState.UNKNOWN:
                 return False, "decision_snapshot_unreadable"
             current = snapshot.state_of(task_id)
+            # R24-FIX（§7 第 1 条）：锁内以**新时刻**和完整状态重验；不沿用
+            # 任务启动时传入的 moment，不只比所有者/epoch/到期。
+            now = utcnow()
             if (
                 not current
                 or str(current.get("attempt_id")) != str(attempt_id)
                 or current.get("epoch") != epoch
+                or current.get("status") not in ("running", "dispatched")
                 or lease_expired(current, moment)
+                or lease_expired(current, now)
+                or self._lease_is_lost(task_id, epoch)
             ):
                 return False, "lease_recheck_failed"
             if snapshot.has_unproven_operation(task_id):
