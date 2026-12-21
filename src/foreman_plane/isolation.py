@@ -363,6 +363,27 @@ def build_write_set(
     return WriteSet(targets=tuple(scoped))
 
 
+class _UnprovenBaseline(Exception):
+    """R14-FIX-B (§5-1) — 现物的来源无法证明。
+
+    触发条件：一个 final 的现物字节**既没有**被信任的基线（最近已接受
+    版本 / 快照），**也没有**被这一批自己产出。这种现物既不能 seed，
+    也不能签进这一代的清单：整批冻结（一个字节都不切）。
+    """
+
+    def __init__(self, final: str, reason: str) -> None:
+        super().__init__(f"unproven_baseline:{final}:{reason}")
+        self.final = final
+        self.reason = reason
+
+    def as_error(self) -> dict:
+        return {
+            "final": self.final,
+            "error": "unproven_baseline",
+            "reason": self.reason,
+        }
+
+
 class Isolation:
     """The isolation area of one attempt and its commit endpoint."""
 
@@ -382,6 +403,15 @@ class Isolation:
         self.publish_errors: list[dict] = []
         #: The errors of the last seed (a copy that failed).
         self.seed_errors: list[dict] = []
+        #: R14-FIX-B (§5-1) — the errors of the last **snapshot**: a final
+        #: target whose state could not be read.  A snapshot that cannot be
+        #: read is **not** an empty file: the state of that target is
+        #: unknown, and an unknown state is never a baseline.
+        self.snapshot_errors: list[dict] = []
+        #: R14-FIX-B (§5-1) — the finals whose live bytes were **not**
+        #: seeded because their provenance could not be proven.  Their
+        #: live bytes must never enter a published manifest.
+        self.seed_skipped: list[dict] = []
         #: R7-FIX (M4) — the immutable manifest of what was actually
         #: published (final path -> {"kind", "sha256"/"files"}).  The
         #: observation after the publish compares the live target with this
@@ -619,8 +649,23 @@ class Isolation:
             if final.is_file():
                 try:
                     data = final.read_bytes()
-                except OSError:
-                    data = b""
+                except OSError as exc:
+                    # R14-FIX-B (§5-1) — 快照失败即停：读不到的 target
+                    # **不是**「空文件」。旧代码把 OSError 吞掉、拿 b""
+                    # 冒充快照，于是「刚创建的文件」被判成窗内越权写，
+                    # 而「读错」又被当成「他人在窗外写」。读不到的
+                    # 状态是**未知**：未知的状态永远不能当基线，
+                    # 也不能 seed、不能进清单、不能被覆盖。
+                    entry["read_error"] = str(exc)
+                    self.snapshot_errors.append(
+                        {
+                            "final": target.final,
+                            "error": "snapshot_unreadable",
+                            "detail": str(exc),
+                        }
+                    )
+                    snapshot[target.final] = entry
+                    continue
                 entry["exists"] = True
                 entry["sha256"] = _sha256_bytes(data)
                 entry["size"] = len(data)
@@ -777,19 +822,28 @@ class Isolation:
         window: tuple[float, float] | None = None,
         authoritative: dict[str, Any] | None = None,
         snapshot: dict[str, dict] | None = None,
+        body_digests: Iterable[str] | None = None,
         tolerance_s: float = 2.0,
     ) -> list[dict]:
-        """R13-FIX (§5-1) — classify a detected change **before** the switch.
+        """R14-FIX-B (§5-1) — classify a detected change **before** the switch.
 
         A change of a final target is not automatically a violation of
         the isolation: it can also be the work of *another* writer (an
         external process, a parallel generation, an operator).  The
         commit endpoint therefore sorts every detected change into one
-        of four classes **before** it touches the final:
+        of five classes **before** it touches the final:
 
         ``confirmed_violation``
-            the change was written inside the execution window of this
-            attempt — the execution body bypassed the isolation.
+            the change carries **positive evidence** that it is the
+            work of this attempt: the live bytes are bytes this attempt
+            produced (they are among the digests the body staged).  Only
+            this class may be blamed on the body.
+        ``unattributed``
+            the target changed, but nothing proves **who** changed it.
+            The mtime is a clue, not an authorship: a timestamp inside
+            the execution window is *not* a proof.  This class stops the
+            commit without touching the final and without accusing the
+            body.
         ``external_conflict``
             the change is provably **not** the body's: the live bytes
             are a published version of this task, or the target was
@@ -800,10 +854,10 @@ class Isolation:
             nothing can be said: no execution window, no timestamp, no
             published version to compare with.
 
-        The important class is ``unknown``: the commit endpoint must not
-        guess.  A change it cannot attribute is a conflict, never a
-        violation — it may neither be blamed on the body nor be
-        overwritten (F: 不得覆盖他人字节).
+        The important classes are ``unattributed`` and ``unknown``: the
+        commit endpoint must not guess.  A change it cannot attribute is
+        a conflict, never a violation — it may neither be blamed on the
+        body nor be overwritten (F: 不得覆盖他人字节).
 
         Args:
             changes: the detected changes (``detect_changes``).
@@ -812,6 +866,8 @@ class Isolation:
             authoritative: the published versions of the task
                 (final → sha256 for files, final → manifest for dirs).
             snapshot: the state of the finals before the body ran.
+            body_digests: the digests this attempt produced in the
+                stage — the only positive evidence of authorship.
             tolerance_s: the slack around the window (a filesystem
                 timestamp is not exact).
 
@@ -821,6 +877,7 @@ class Isolation:
         """
         auth = dict(authoritative or {})
         snap = dict(snapshot or {})
+        body_set = {str(item) for item in (body_digests or []) if item}
         classified: list[dict] = []
         for change in changes or []:
             final = str(change.get("final") or "")
@@ -828,6 +885,7 @@ class Isolation:
             digest = change.get("sha256")
             entry = snap.get(final) if isinstance(snap.get(final), dict) else {}
             mtime_ns, source = self._change_mtime(change)
+            live_digests = self._change_digests(change)
             evidence: dict[str, Any] = {
                 "final": final,
                 "kind": kind,
@@ -838,6 +896,15 @@ class Isolation:
                 "mtime_source": source,
                 "window_start": None,
                 "window_end": None,
+                # R14-FIX-B (§5-1) — the mtime is a **clue**; it never
+                # establishes the author.  The author is only named when
+                # the live bytes are bytes this attempt produced.
+                "mtime_is_only_a_clue": True,
+                "attributed": False,
+                "author": "unknown",
+                "body_digest_match": bool(live_digests & body_set)
+                if live_digests
+                else False,
             }
             published = auth.get(final)
             if isinstance(published, str):
@@ -858,6 +925,12 @@ class Isolation:
                 klass, reason = "read_error", "final_unreadable"
             elif self._matches_published_version(change, published):
                 klass, reason = "external_conflict", "published_version_present"
+            elif live_digests and live_digests <= body_set:
+                # R14-FIX-B (§5-1) — 正证：final 上的字节就是这一代
+                # 执行体产出的字节 —— 隔离确实被绕过了，而且作者可证。
+                klass, reason = "confirmed_violation", "body_bytes_in_final"
+                evidence["attributed"] = True
+                evidence["author"] = "execution_body"
             elif evidence["window_start"] is None:
                 klass, reason = "unknown", "no_execution_window"
             elif mtime_ns is None:
@@ -867,9 +940,12 @@ class Isolation:
                 start = float(evidence["window_start"]) - float(tolerance_s)
                 end = float(evidence["window_end"]) + float(tolerance_s)
                 if start <= moment <= end:
+                    # R14-FIX-B (§5-1) — 窗内只说明「时间对得上」，
+                    # 不说明「是谁写的」。没有正证就不指认执行体，
+                    # 也不覆盖 final：这一类按冲突处理。
                     klass, reason = (
-                        "confirmed_violation",
-                        "written_in_execution_window",
+                        "unattributed",
+                        "changed_in_execution_window_without_evidence",
                     )
                 else:
                     klass, reason = (
@@ -886,6 +962,20 @@ class Isolation:
                 }
             )
         return classified
+
+    @staticmethod
+    def _change_digests(change: dict) -> set[str]:
+        """The digests of the bytes that are live on the final target."""
+        digests: set[str] = set()
+        digest = change.get("sha256")
+        if isinstance(digest, str) and digest:
+            digests.add(digest)
+        files = change.get("files")
+        if isinstance(files, dict):
+            for value in files.values():
+                if isinstance(value, str) and value:
+                    digests.add(value)
+        return digests
 
     @staticmethod
     def _change_mtime(change: dict) -> tuple[int | None, str | None]:
@@ -1313,7 +1403,12 @@ class Isolation:
     # ------------------------------------------------------------------
     # the seeded copies (the body must be able to *read* the current state)
     # ------------------------------------------------------------------
-    def seed(self, write_set: WriteSet, skip: Iterable[str] = ()) -> dict[str, str]:
+    def seed(
+        self,
+        write_set: WriteSet,
+        skip: Iterable[str] = (),
+        untrusted: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         """Copy the current content of the final targets into the isolation.
 
         A body that reads a production file has to see the **current**
@@ -1322,19 +1417,38 @@ class Isolation:
         is the output of the task, and a seeded copy would let a stale
         artefact pass the acceptance.
 
+        R14-FIX-B (§5-1) — a final whose **provenance cannot be proven**
+        (``untrusted``: the live bytes differ from the last accepted
+        version, or a previous attempt left unproven bytes there) is
+        **not** seeded: seeding it would make those bytes the baseline of
+        this generation, and the next manifest would sign them in.  Such
+        a final has to be produced by this batch itself, or the batch is
+        frozen.
+
         Returns:
             The staged path of every seeded file and the hash of its
             content (the publish step only writes a file the body
             changed).
         """
         skipped = {str(item) for item in skip}
+        untrusted_map = dict(untrusted or {})
         seeded: dict[str, str] = {}
         # R7-FIX (M4) — a seed that fails is **not** a silent success:
         # the caller has to know that the body would read an empty file
         # where the production file used to be.
         self.seed_errors = []
+        self.seed_skipped = []
         for target in write_set.targets:
             if target.final in skipped:
+                continue
+            if target.final in untrusted_map:
+                # R14-FIX-B (§5-1) — 未能证明来源的现物不能 seed。
+                self.seed_skipped.append(
+                    {
+                        "final": target.final,
+                        "reason": untrusted_map.get(target.final) or "unproven",
+                    }
+                )
                 continue
             final = Path(target.final)
             staged = Path(target.staged)
@@ -2066,6 +2180,8 @@ class Isolation:
         keep_journal: bool = False,
         authorize: "Callable[[], tuple[bool, str]] | None" = None,
         trusted: dict[str, dict] | None = None,
+        untrusted: dict[str, str] | None = None,
+        expected_live: dict[str, str] | None = None,
     ) -> list[dict]:
         """Copy the accepted bytes to the final targets — as one batch.
 
@@ -2085,6 +2201,8 @@ class Isolation:
         """
         seeded = seeded or {}
         journal_meta = journal_meta or {}
+        untrusted_map = dict(untrusted or {})
+        expected_live_map = dict(expected_live or {})
         self.publish_errors = []
         self.published_manifest = {}
         self.recovered_journals = []
@@ -2229,9 +2347,17 @@ class Isolation:
                             excluded=excluded,
                         )
                     elif final.is_dir():
-                        files = self._tree_manifest(
-                            final, final_root=target.final, excluded=excluded
-                        )
+                        # R14-FIX-B (§5-1) — 现物目录的清单没有来源证明：
+                        # 只能用**被信任的 seed 清单**（快照）。
+                        files = {}
+                        prefix = target.staged + "::"
+                        for key, sha in seeded.items():
+                            if key.startswith(prefix):
+                                files[key[len(prefix):]] = sha
+                        if not files and target.final in untrusted_map:
+                            raise _UnprovenBaseline(
+                                target.final, untrusted_map[target.final]
+                            )
                     else:
                         files = {}
                     # drop nested explicit targets; they are merged below
@@ -2264,25 +2390,47 @@ class Isolation:
                             "exists": True,
                             "sha256": _sha256_bytes(Path(target.staged).read_bytes()),
                         }
+                    elif target.final in untrusted_map:
+                        # R14-FIX-B (§5-1) — 未能证明来源的现物既不能
+                        # seed，也不能签进这一代的清单：这一批被冻结
+                        # （除非这一批自己产出了这个文件的字节）。
+                        raise _UnprovenBaseline(
+                            target.final, untrusted_map[target.final]
+                        )
+                    elif target.staged in seeded:
+                        # 未改动的文件：清单里写**被信任的 seed 摘要**
+                        # （快照里的那份），不是现物。
+                        expected[target.final] = {
+                            "kind": "file",
+                            "exists": True,
+                            "sha256": seeded[target.staged],
+                        }
+                    elif expected_live_map.get(target.final):
+                        expected[target.final] = {
+                            "kind": "file",
+                            "exists": True,
+                            "sha256": expected_live_map[target.final],
+                        }
+                    elif final.exists():
+                        # 现物存在，却既没有 seed、也没有被检查过的摘要：
+                        # 它的来源无法证明 —— 整批冻结。
+                        raise _UnprovenBaseline(target.final, "live_bytes_unproven")
                     else:
-                        try:
-                            data_live = final.read_bytes()
-                            expected[target.final] = {
-                                "kind": "file",
-                                "exists": True,
-                                "sha256": _sha256_bytes(data_live),
-                            }
-                        except OSError:
-                            expected[target.final] = {
-                                "kind": "file",
-                                "exists": False,
-                                "sha256": None,
-                            }
+                        expected[target.final] = {
+                            "kind": "file",
+                            "exists": False,
+                            "sha256": None,
+                        }
             # R11-FIX (§3.4) — one canonical plan per final path: a nested
             # target is **never** merged back into the manifest of its
             # parent.  The parent manifest and the nested manifest use the
             # same exclusion set, so the two can never disagree about who
             # owns a path (E).
+        except _UnprovenBaseline as exc:
+            # R14-FIX-B (§5-1) — 整批冻结：清单建不起来（现物没有来源
+            # 证明）时，这一批**一个字节都不切**。
+            self.publish_errors.append(exc.as_error())
+            return []
         except OSError as exc:
             self.publish_errors.append({"final": "", "error": f"manifest_failed:{exc}"})
             return []
@@ -2546,6 +2694,18 @@ class Isolation:
                 record = backups[index] if index < len(backups) else None
                 if record is not None and not self._target_unchanged(record, dst):
                     raise OSError(f"pre_switch_state_changed:{dst}")
+                # R14-FIX-B (§5-1) — 切换时核对**被检查过的那个版本**：
+                # 检测之后、切换之前又被人动过的 target 一律不覆盖
+                # （旧代码只在备份那一刻读一次现物，检测与备份之间
+                # 插进来的写入会被当成「备份时的现物」而被盖掉）。
+                expected_version = expected_live_map.get(str(dst))
+                if expected_version is not None:
+                    try:
+                        live_now = _sha256_bytes(dst.read_bytes())
+                    except OSError:
+                        live_now = None
+                    if live_now != expected_version:
+                        raise OSError(f"pre_switch_version_changed:{dst}")
                 os.replace(tmp, dst)
                 if record is not None:
                     record["new_stat"] = self._stat_fields(dst)

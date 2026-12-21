@@ -1874,12 +1874,105 @@ class Dispatcher:
                 isolation = Isolation(attempt_dir)
                 write_set = isolation.bind(write_set)
                 isolation_snapshot = isolation.snapshot(write_set)
+                # R14-FIX-B (§5-1) — 快照失败即停：读不到的 target 是
+                # **未知状态**，不是「空文件」。旧代码把 OSError 吞掉、拿
+                # 空串冒充快照，于是「刚被创建的文件」被判成窗内越权写
+                # （误指控），还先被覆盖再拒收；读错的修复只落在检测
+                # 阶段，快照阶段照样猜。未知状态不能当基线，也不能靠猜
+                # 继续 —— 这一批在执行体跑之前就停下。
+                if isolation.snapshot_errors:
+                    snapshot_reason = "snapshot_unreadable"
+                    unreadable = sorted(
+                        {
+                            str(item.get("final") or "")
+                            for item in isolation.snapshot_errors
+                            if item.get("final")
+                        }
+                    )
+                    claim.release()
+                    self.resource_guard.release_paths(
+                        owned_resource_locks, owner=lock_owner
+                    )
+                    self.ledger.append(
+                        "write_rejected",
+                        card.task_id,
+                        reason=snapshot_reason,
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        targets=unreadable,
+                        notes=[
+                            "the snapshot of a final target could not be read — "
+                            "the state is unknown, so it is never a baseline; "
+                            "the attempt stopped before the body ran"
+                        ],
+                        actor=who,
+                    )
+                    self.ledger.append(
+                        "refused",
+                        card.task_id,
+                        reason=snapshot_reason,
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        verdict=None,
+                        acceptance_ok=False,
+                        notes=[
+                            "the snapshot failed — nothing was executed, no "
+                            "final target was touched and the task stays open"
+                        ],
+                        actor=who,
+                    )
+                    if attempt_id and epoch is not None:
+                        self._mark_lease_lost(
+                            card.task_id, epoch, "commit_refused:snapshot_unreadable"
+                        )
+                    self._fail_alert(
+                        card,
+                        agent_name,
+                        "fail",
+                        AcceptanceResult(ok=False, reason=snapshot_reason),
+                        moment,
+                        who,
+                        attempt_id,
+                        None,
+                    )
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "dispatched": False,
+                        "reason": snapshot_reason,
+                        "task_id": card.task_id,
+                        "missing": [],
+                        "needs_api_pending": False,
+                        "commit": "rejected",
+                        "commit_reason": snapshot_reason,
+                        "published": [],
+                        "refused": True,
+                        "refused_reason": snapshot_reason,
+                        "direct_writes": [],
+                        "attempt_id": attempt_id,
+                        "epoch": epoch,
+                        "attempt_dir": str(attempt_dir),
+                        "snapshot_errors": isolation.snapshot_errors,
+                        "notes": [
+                            "the snapshot of a final target failed — the "
+                            "attempt stopped before the body ran; the live "
+                            "files were neither read as a baseline nor written"
+                        ],
+                        **guard_fields,
+                    }
                 # The body must be able to **read** the current state of the
                 # production files it may touch: their content is copied into
                 # the isolation area before the body starts.  The acceptance
                 # artefact is never seeded — it is the *output* of the task,
                 # and a seeded copy would let a stale artefact pass.
                 acceptance_literal = parse_acceptance_path(card.acceptance)
+                # R14-FIX-B (§5-1) — 基线是**最近已接受版本**。现物与它
+                # 对不上（或者上一次尝试没能证明来源、或者快照读失败）
+                # 的 final，它的字节既不能 seed，也不能签进这一代的
+                # 清单：要么由这一批自己产出，要么整批冻结。
+                untrusted = self._unproven_targets(
+                    card.task_id, write_set, isolation_snapshot
+                )
                 seeded_copies = isolation.seed(
                     write_set,
                     skip={
@@ -1887,6 +1980,7 @@ class Dispatcher:
                         for target in write_set.targets
                         if target.literal == acceptance_literal
                     },
+                    untrusted=untrusted,
                 )
                 body_task_text = isolation.rewrite(task_text, write_set)
                 isolation_fields: dict[str, Any] = {
@@ -1895,6 +1989,8 @@ class Dispatcher:
                     "isolation_stage": str(isolation.stage_root),
                     "isolated": not write_set.empty,
                     "seeded_files": sorted(seeded_copies),
+                    # R14-FIX-B (§5-1) — 没能证明来源的 final（不 seed）。
+                    "untrusted_targets": dict(untrusted),
                 }
                 guard_fields.update(isolation_fields)
 
@@ -2188,6 +2284,10 @@ class Dispatcher:
                 # commit endpoint attributes a change of a final to the body
                 # only inside it.
                 execution_window=execution_window,
+                # R14-FIX-B (§5-1) — the finals whose live bytes are
+                # unproven: they are not seeded and they may not enter the
+                # manifest of this generation.
+                untrusted=untrusted,
                 # R11-FIX (§3.4) — the evidence of the terminal event is
                 # handed to the commit endpoint: a closure that is replayed
                 # later may only carry a proven verdict (E).
@@ -2801,6 +2901,7 @@ class Dispatcher:
         finalize: Callable[[dict[str, Any]], None] | None = None,
         terminal_evidence: dict[str, Any] | None = None,
         execution_window: tuple[float, float] | None = None,
+        untrusted: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Publish the accepted bytes — or refuse and roll back.
 
@@ -2920,11 +3021,17 @@ class Dispatcher:
             # execution body; an external conflict, a read error and an
             # unknown state are conflicts — they stop the commit without
             # touching the final and are never blamed on the body.
+            # R14-FIX-B (§5-1) — 分类先于切换，而且**指认作者需要正证**：
+            # 只有当 final 上的字节就是这一代执行体在 stage 里产出的
+            # 字节时，作者才可以被指认。mtime 只是线索：窗内不说明
+            # 「是谁写的」，没有正证就不指认执行体、也不覆盖 final。
+            body_digests = self._body_digests(write_set, seeded)
             classification = isolation.classify_changes(
                 changes,
                 window=execution_window,
                 authoritative=authoritative,
                 snapshot=snapshot,
+                body_digests=body_digests,
             )
             fields["change_classification"] = classification
             violations = [
@@ -2936,7 +3043,23 @@ class Dispatcher:
                 item
                 for item in classification
                 if item.get("class")
-                in ("external_conflict", "read_error", "unknown")
+                in ("external_conflict", "read_error", "unknown", "unattributed")
+            ]
+            # R14-FIX-B (§5-1) — 快照失败即停：读不到的 final 的状态是
+            # **未知**的，未知不能当基线、不能 seed、也不能被覆盖 ——
+            # 这一批停在这里，不切任何字节。
+            conflicts[:0] = [
+                {
+                    "final": item.get("final"),
+                    "kind": "unreadable",
+                    "class": "read_error",
+                    "reason": "snapshot_unreadable",
+                    "evidence": {
+                        "final": item.get("final"),
+                        "detail": item.get("detail"),
+                    },
+                }
+                for item in isolation.snapshot_errors
             ]
 
             gate_ok, gate_reason = precheck or (True, "ok")
@@ -3025,6 +3148,47 @@ class Dispatcher:
                 isolation.invalidate_journal(
                     self._commit_journal_path(card.task_id), refusal_reason
                 )
+                # R14-FIX-B (§5-1) — 混合差异：**逐项留证 + 整批冻结**。
+                # 确证违规的那几个 final 上的字节是执行体自己写上去的，
+                # 提交端有权把它们交回执行体跑之前的那份可信副本；其余
+                # 来源不明的 final 一个字节都不动，只记进 ledger。
+                violation_finals = {
+                    str(item.get("final") or "") for item in violations
+                }
+                violation_changes = [
+                    change
+                    for change in changes
+                    if str(change.get("final") or "") in violation_finals
+                ]
+                if violation_changes:
+                    granted, grant_reason = self._commit_admission_locked(
+                        card.task_id, attempt_id, epoch, utcnow()
+                    )
+                    if granted:
+                        fields["rolled_back"] = isolation.restore(
+                            write_set,
+                            snapshot,
+                            isolation.claim_changes(violation_changes),
+                            authoritative=authoritative,
+                        )
+                    else:
+                        fields["rollback_skipped"] = grant_reason
+                # 这一批没能证明这些 final 的来源：现物上留着**没被证明过
+                # 的字节**。它们不能被下一代当成基线 seed，也不能被签进
+                # 下一代的清单 —— 记进 ledger，下一代要么自己产出这些字节，
+                # 要么整批冻结。
+                self._record_unproven_finals(
+                    card.task_id,
+                    [
+                        str(item.get("final") or "")
+                        for item in conflicts
+                        if str(item.get("final") or "") not in violation_finals
+                    ],
+                    reason=refusal_reason,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    actor=actor,
+                )
                 self.ledger.append(
                     "refused",
                     card.task_id,
@@ -3062,6 +3226,96 @@ class Dispatcher:
                 if attempt_id and epoch is not None:
                     self._mark_lease_lost(
                         card.task_id, epoch, f"commit_refused:{refusal_reason}"
+                    )
+                return finish(fields)
+
+            if violations:
+                # R14-FIX-B (§5-1) — 分类先于切换：**确证违规**（final 上
+                # 的字节就是这一代执行体自己产出的字节）在切换之前就拦下：
+                # 这一批**一个字节都不发布**（整批冻结），final 交回提交端
+                # —— 恢复到执行体跑之前的那份可信副本（恢复需要新鲜的准入
+                # 与归属证明：现物摘要必须还是检测时读到的那一份）。
+                violation_finals = {
+                    str(item.get("final") or "") for item in violations
+                }
+                violation_changes = [
+                    change
+                    for change in changes
+                    if str(change.get("final") or "") in violation_finals
+                ]
+                granted, grant_reason = self._commit_admission_locked(
+                    card.task_id, attempt_id, epoch, utcnow()
+                )
+                rolled_back: list[dict[str, Any]] = []
+                if granted:
+                    rolled_back = isolation.restore(
+                        write_set,
+                        snapshot,
+                        isolation.claim_changes(violation_changes),
+                        authoritative=authoritative,
+                    )
+                else:
+                    fields["rollback_skipped"] = grant_reason
+                fields.update(
+                    {
+                        "commit": "rejected",
+                        "commit_reason": "isolation_violation",
+                        "published": [],
+                        "isolation_violation": True,
+                        "refused": True,
+                        "refused_reason": "isolation_violation",
+                        "rolled_back": rolled_back,
+                        "rejected": isolation.quarantine(changes),
+                    }
+                )
+                self.ledger.append(
+                    "isolation_violation",
+                    card.task_id,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in violations],
+                    notes=[
+                        "the body wrote a final target directly — the isolation "
+                        "was bypassed; the batch was frozen before the switch, "
+                        "no version of this task was accepted"
+                    ],
+                    actor=actor,
+                )
+                self.ledger.append(
+                    "write_rejected",
+                    card.task_id,
+                    reason="isolation_violation",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in violations],
+                    rolled_back=rolled_back,
+                    notes=[
+                        "the commit was refused — the execution body bypassed "
+                        "the isolation and wrote a final target directly"
+                    ],
+                    actor=actor,
+                )
+                # R14-FIX-B (§5-1) — 尝试以「不授予成功」终止：任务保持
+                # 打开，这一代的写权立刻撤销（不等租约过期）。
+                self.ledger.append(
+                    "refused",
+                    card.task_id,
+                    reason="isolation_violation",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    verdict=None,
+                    acceptance_ok=False,
+                    evidence=classification,
+                    notes=[
+                        "the attempt ended in a refused commit — nothing was "
+                        "published, the task stays open and this generation may "
+                        "not write any more"
+                    ],
+                    actor=actor,
+                )
+                if attempt_id and epoch is not None:
+                    self._mark_lease_lost(
+                        card.task_id, epoch, "commit_refused:isolation_violation"
                     )
                 return finish(fields)
 
@@ -3135,6 +3389,14 @@ class Dispatcher:
                 frozen=frozen,
                 journal_path=journal_path,
                 trusted=trusted_copies,
+                # R14-FIX-B (§5-1) — 整批冻结的前提：清单里不能出现
+                # **来源无法证明**的现物；切换时必须核对被检查过的那一版。
+                untrusted=dict(untrusted or {}),
+                expected_live={
+                    target.final: str((snapshot.get(target.final) or {}).get("sha256"))
+                    for target in write_set.targets
+                    if (snapshot.get(target.final) or {}).get("sha256")
+                },
                 journal_meta={
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
@@ -3161,6 +3423,26 @@ class Dispatcher:
             if errors:
                 fields["commit"] = "failed"
                 fields["commit_reason"] = "publish_failed"
+                # R14-FIX-B (§5-1) — 整批冻结：来源无法证明的现物不能
+                # 进清单，于是这一批**一个字节都不切**；现物上留着没被
+                # 证明过的字节，必须记进 ledger 传给下一代。
+                unproven_errors = [
+                    item
+                    for item in errors
+                    if item.get("error") == "unproven_baseline"
+                ]
+                if unproven_errors:
+                    fields["commit_reason"] = "unproven_baseline"
+                    fields["refused"] = True
+                    fields["refused_reason"] = "unproven_baseline"
+                    self._record_unproven_finals(
+                        card.task_id,
+                        [str(item.get("final") or "") for item in unproven_errors],
+                        reason="unproven_baseline",
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        actor=actor,
+                    )
                 publish_changes = isolation.detect_changes(write_set, snapshot)
                 evidence = isolation.quarantine(publish_changes)
                 # R11-FIX (§3.4) — the rollback needs a fresh admission and
@@ -3189,7 +3471,7 @@ class Dispatcher:
                 self.ledger.append(
                     "write_failed",
                     card.task_id,
-                    reason="publish_failed",
+                    reason=str(fields.get("commit_reason") or "publish_failed"),
                     attempt_id=attempt_id,
                     epoch=epoch,
                     errors=errors,
@@ -3203,6 +3485,23 @@ class Dispatcher:
                 return finish(fields)
 
             manifest = dict(isolation.published_manifest)
+            # R14-FIX-B (§5-1) — 这一批自己产出了这些 final 的字节：
+            # 它们的来源重新被证明，上一代留下的「没被证明过」的标记
+            # 可以撤销（ledger 里按事件顺序折叠，最后一条说了算）。
+            for item in published:
+                final = str(item.get("final") or "")
+                if not final:
+                    continue
+                self.ledger.append(
+                    "final_proven",
+                    card.task_id,
+                    final=final,
+                    sha256=item.get("sha256"),
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    notes=["this batch published the bytes of the final target"],
+                    actor=actor,
+                )
             version: dict[str, Any] = {"files": {}, "dirs": {}}
             for final, entry in manifest.items():
                 if entry.get("kind") == "dir":
@@ -3249,85 +3548,12 @@ class Dispatcher:
                     {"final": str(journal_path), "error": "observe_mismatch_not_committed"}
                 )
                 return finish(fields)
-            # R12-FIX (§5-1) — an isolation violation is **not** a published
-            # version.  The body wrote a final target directly: the final is
-            # owned by the commit endpoint, so this batch never becomes the
-            # published version of the task.  The bytes that already reached
-            # the final stay as they are (R7 — the control copy is the
-            # result), but the commit itself is refused: no sidecar, no
-            # committed journal, and no done event — an attempt that
-            # bypassed the isolation must never be counted as a success.
-            # The journal is marked unusable: it must never resurrect the
-            # violating bytes in the next generation, and its restore
-            # baseline is the trusted copy — never the suspicious live
-            # bytes (R13-FIX §5-1).
-            # R13-FIX (§5-1) — only a **confirmed** violation (a change
-            # written inside the execution window of this attempt) ends
-            # here; every other change was already refused before the
-            # switch.
-            if violations:
-                fields.update(
-                    {
-                        "commit": "rejected",
-                        "commit_reason": "isolation_violation",
-                        "published": [],
-                        "isolation_violation": True,
-                        "refused": True,
-                        "refused_reason": "isolation_violation",
-                    }
-                )
-                isolation.invalidate_journal(journal_path, "isolation_violation")
-                self.ledger.append(
-                    "isolation_violation",
-                    card.task_id,
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    targets=[item.get("final") for item in violations],
-                    notes=[
-                        "the body wrote a final target directly — the isolation "
-                        "was bypassed; the commit was refused and no version of "
-                        "this task was accepted"
-                    ],
-                    actor=actor,
-                )
-                self.ledger.append(
-                    "write_rejected",
-                    card.task_id,
-                    reason="isolation_violation",
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    targets=[item.get("final") for item in violations],
-                    notes=[
-                        "the commit was refused — the execution body bypassed "
-                        "the isolation and wrote a final target directly"
-                    ],
-                    actor=actor,
-                )
-                # R13-FIX (§5-1) — the attempt ends in a refusal: no
-                # success is granted, the task stays open for an authorised
-                # attempt and the write authority of this generation dies
-                # immediately (not after the lease expires).
-                self.ledger.append(
-                    "refused",
-                    card.task_id,
-                    reason="isolation_violation",
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    verdict=None,
-                    acceptance_ok=False,
-                    evidence=classification,
-                    notes=[
-                        "the attempt ended in a refused commit — nothing was "
-                        "published, the task stays open and this generation may "
-                        "not write any more"
-                    ],
-                    actor=actor,
-                )
-                if attempt_id and epoch is not None:
-                    self._mark_lease_lost(
-                        card.task_id, epoch, "commit_refused:isolation_violation"
-                    )
-                return finish(fields)
+            # R14-FIX-B (§5-1) — the post-publish "isolation violation"
+            # branch is gone: a confirmed violation is caught **before** the
+            # switch (see the `if violations:` block above), so the batch
+            # never publishes and the final is handed back to the commit
+            # endpoint.  Nothing below this point may treat a bypassed
+            # isolation as a published version.
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id
             sidecar_ok, sidecar_error = self._record_published_version(
@@ -3546,6 +3772,149 @@ class Dispatcher:
                 if isinstance(manifest, dict):
                     dirs[final] = manifest
         return files, dirs
+
+    # ------------------------------------------------------------------
+    # R14-FIX-B (§5-1) — 来源证明：基线、taint、正证
+    # ------------------------------------------------------------------
+    def _unproven_finals(self, task_id: str | None) -> dict[str, dict]:
+        """The finals whose **live bytes were never proven**.
+
+        The ledger remembers every refusal that left unproven bytes on a
+        final target (``final_unproven``) and every batch that published
+        its own bytes for such a final (``final_proven``).  The events are
+        folded in order — the last one wins.
+        """
+        state: dict[str, dict] = {}
+        if not task_id:
+            return state
+        try:
+            records = self.ledger.events(task_id)
+        except Exception:  # a broken ledger must not invent a baseline
+            return state
+        for record in records or []:
+            kind = str(record.get("event") or "")
+            final = record.get("final")
+            if not isinstance(final, str) or not final:
+                continue
+            if kind == "final_unproven":
+                state[final] = {
+                    "final": final,
+                    "sha256": record.get("sha256"),
+                    "reason": record.get("reason") or "unproven_previous_attempt",
+                }
+            elif kind == "final_proven":
+                state.pop(final, None)
+        return state
+
+    def _unproven_targets(
+        self,
+        task_id: str | None,
+        write_set: WriteSet,
+        snapshot: dict[str, dict],
+    ) -> dict[str, str]:
+        """The finals of this write set whose live bytes are **unproven**.
+
+        Three reasons make the live bytes unusable as a baseline:
+
+        * the snapshot could not read them (the state is unknown);
+        * they differ from the **last accepted version** of the task
+          (they are not the bytes we ever signed);
+        * an earlier attempt left unproven bytes on them.
+
+        Such a final is not seeded and must not enter the manifest of
+        this generation — the batch has to produce the bytes itself or
+        the whole batch freezes.
+        """
+        accepted_files, _accepted_dirs = self._published_authority(task_id)
+        unproven = self._unproven_finals(task_id)
+        result: dict[str, str] = {}
+        for target in write_set.targets:
+            entry = snapshot.get(target.final) or {}
+            if entry.get("read_error"):
+                result[target.final] = "snapshot_unreadable"
+                continue
+            if target.final in unproven:
+                result[target.final] = str(
+                    unproven[target.final].get("reason") or "unproven_previous_attempt"
+                )
+                continue
+            accepted = accepted_files.get(target.final)
+            live = entry.get("sha256")
+            if isinstance(accepted, str) and isinstance(live, str) and live != accepted:
+                result[target.final] = "differs_from_accepted_version"
+        return result
+
+    def _record_unproven_finals(
+        self,
+        task_id: str,
+        finals: list[str],
+        *,
+        reason: str,
+        attempt_id: str | None = None,
+        epoch: int | None = None,
+        actor: str | None = None,
+    ) -> None:
+        """Mark the live bytes of these finals as **not proven**.
+
+        The next generation may not seed them and may not sign them into
+        a manifest; it has to produce the bytes itself (or freeze).
+        """
+        for final in finals:
+            if not final:
+                continue
+            digest: str | None = None
+            try:
+                digest = hashlib.sha256(Path(final).read_bytes()).hexdigest()
+            except OSError:
+                digest = None
+            self.ledger.append(
+                "final_unproven",
+                task_id,
+                final=final,
+                sha256=digest,
+                reason=reason,
+                attempt_id=attempt_id,
+                epoch=epoch,
+                notes=[
+                    "the provenance of the live bytes could not be proven — "
+                    "they are not a baseline and are not signed into a manifest"
+                ],
+                actor=actor,
+            )
+
+    @staticmethod
+    def _body_digests(write_set: WriteSet, seeded: dict[str, str] | None) -> set[str]:
+        """The digests this attempt produced in the stage.
+
+        R14-FIX-B (§5-1) — these are the only **positive evidence** that
+        a final target was written by this execution body: the bytes on
+        the final are the bytes this attempt produced.
+        """
+        seeded = seeded or {}
+        digests: set[str] = set()
+        for target in write_set.targets:
+            staged = Path(target.staged)
+            if not staged.exists():
+                continue
+            if staged.is_dir():
+                for path in sorted(staged.rglob("*")):
+                    if not path.is_file():
+                        continue
+                    rel = str(path.relative_to(staged))
+                    try:
+                        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    except OSError:
+                        continue
+                    if seeded.get(f"{target.staged}::{rel}") != digest:
+                        digests.add(digest)
+                continue
+            try:
+                digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if seeded.get(target.staged) != digest:
+                digests.add(digest)
+        return digests
 
     # ------------------------------------------------------------------
     @staticmethod
