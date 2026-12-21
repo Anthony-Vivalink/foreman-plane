@@ -563,12 +563,33 @@ class Ledger:
         """
         path = self._receipt_path()
         data = json.dumps(receipts, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        self._write_durable(path, data)
+        try:
+            previous: bytes | None = path.read_bytes()
+        except OSError:
+            previous = None
         anchor = json.dumps(
             {"sha256": hashlib.sha256(data).hexdigest(), "ts": iso(utcnow())},
             ensure_ascii=False, sort_keys=True,
         ).encode("utf-8")
-        self._write_durable(self._sync_anchor_path(), anchor)
+        try:
+            self._write_durable(path, data)
+            self._write_durable(self._sync_anchor_path(), anchor)
+        except OSError:
+            # os.replace 可能已经让新收据可见，但目录同步没证明。把**上一版**
+            # 收据与它的锚点耐久写回，收据域回到已知状态：既不留下
+            # 「锚点不匹配的未知表」（会卡死后续重试），也不允许未知表被
+            # 一次无关写空表覆盖。恢复写失败则继续抛出，调用方一律挂起。
+            if previous is not None:
+                old_anchor = json.dumps(
+                    {"sha256": hashlib.sha256(previous).hexdigest(), "ts": iso(utcnow())},
+                    ensure_ascii=False, sort_keys=True,
+                ).encode("utf-8")
+                try:
+                    self._write_durable(path, previous)
+                    self._write_durable(self._sync_anchor_path(), old_anchor)
+                except OSError:
+                    pass
+            raise
 
     def _receipt_entry(
         self, op_id: str, task_id: str | None, event: str, fields: dict,
