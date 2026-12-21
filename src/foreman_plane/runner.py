@@ -5205,13 +5205,19 @@ class Dispatcher:
             return True, "no_task_id", {}
         # R22-FIX（§7 第 1 条）—— 租约放行与 gate/ready/失权/恢复共用严格读；
         # 读错账（歧义/坏账）fail-closed，绝不授予写入权。
-        # R23-FIX：改用同一个 DecisionSnapshot（含收据域）取证，避免租约
-        # 点与 gate 点各读各的；收据域未知时同样不授权。
+        # R23-FIX：租约点与 gate 点共用同一类判决快照取证（含收据域）：
+        # 读不清、收据未知、或该任务有未证操作，一律不授权。状态折叠仍
+        # 走 strict 读（保持既有租约判决语义），提交锁内会再用一份新快照
+        # 重验版本与租约，不盲用旧快照。
+        snapshot = self.ledger.decision_snapshot()
+        if (
+            snapshot.unreadable is not None
+            or snapshot.receipt_state == ReceiptState.UNKNOWN
+            or snapshot.has_unproven_operation(task_id)
+        ):
+            return False, "unknown_state", {}
         try:
-            snapshot = self.ledger.decision_snapshot()
-            if snapshot.unreadable is not None or snapshot.receipt_state == ReceiptState.UNKNOWN:
-                return False, "unknown_state", {}
-            state = snapshot.state_of(task_id)
+            state = self.ledger.state_of(task_id, strict=True)
         except LedgerUnreadable:
             return False, "unknown_state", {}
         if not state:

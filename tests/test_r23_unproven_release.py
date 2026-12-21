@@ -256,7 +256,9 @@ class LeaseAndCancelTests(_Base):
                 led.append("heartbeat", TASK, attempt_id="att1", epoch=1, lease_s=900)
         granted, reason = dispatcher._commit_admission(TASK, "att1", 1, utcnow())
         self.assertFalse(granted)
-        self.assertEqual(reason, "unproven_lease_operation")
+        # 租约点在同源快照里先看到未证操作，或提交锁重验时再看到，
+        # 两条拒绝路径都不得沿用权限。
+        self.assertIn(reason, ("unknown_state", "unproven_lease_operation"))
 
         other = self._live_lease()
         with mock.patch("foreman_plane.ledger.os.fsync", side_effect=self.fail_fsync):
