@@ -905,6 +905,7 @@ class Isolation:
         snapshot: dict[str, dict] | None = None,
         body_digests: Iterable[str] | None = None,
         tolerance_s: float = 2.0,
+        direct_writes: dict[str, dict] | None = None,
     ) -> list[dict]:
         """R14-FIX-B (§5-1) — classify a detected change **before** the switch.
 
@@ -934,6 +935,19 @@ class Isolation:
         ``unknown``
             nothing can be said: no execution window, no timestamp, no
             published version to compare with.
+        ``authorized_direct_write``
+            the write bypassed the isolation but landed on a final that the
+            card explicitly authorised (declared writable path under an
+            explicitly declared high-risk permission), the snapshot proves
+            the difference, the stat credential puts the write inside this
+            attempt's execution window, and the accepted artefact bytes are
+            the live bytes.  It is attributed, but it is **not** a
+            ``confirmed_violation``: the commit endpoint adopts the bytes
+            without overwriting the final.
+
+        ``direct_writes`` maps a final to the evidence that authorises this
+        class.  Without it the behaviour is exactly the old one: a write
+        behind the isolation with no positive evidence stays ``unattributed``.
 
         The important classes are ``unattributed`` and ``unknown``: the
         commit endpoint must not guess.  A change it cannot attribute is
@@ -959,6 +973,7 @@ class Isolation:
         auth = dict(authoritative or {})
         snap = dict(snapshot or {})
         body_set = {str(item) for item in (body_digests or []) if item}
+        direct_map = dict(direct_writes or {})
         classified: list[dict] = []
         for change in changes or []:
             final = str(change.get("final") or "")
@@ -1012,6 +1027,17 @@ class Isolation:
                 klass, reason = "confirmed_violation", "body_bytes_in_final"
                 evidence["attributed"] = True
                 evidence["author"] = "execution_body"
+            elif final in direct_map and self._authorized_direct_write(
+                change, direct_map[final], evidence, tolerance_s
+            ):
+                # R24-FIX — 已授权可写路径下的直写 final：权限 + 快照差异
+                # + 窗口内 stat 凭证 + 验收字节匹配，一起构成归属正证。
+                # 它仍是绕过隔离，单独成类：提交端采纳现物字节，但绝不
+                # 覆盖/回滚，也不签成 isolation_violation。
+                klass, reason = "authorized_direct_write", "authorized_final_written_in_window"
+                evidence["attributed"] = True
+                evidence["author"] = "execution_body"
+                evidence["direct_write_basis"] = dict(direct_map[final])
             elif evidence["window_start"] is None:
                 klass, reason = "unknown", "no_execution_window"
             elif mtime_ns is None:
@@ -1043,6 +1069,40 @@ class Isolation:
                 }
             )
         return classified
+
+    @staticmethod
+    def _authorized_direct_write(
+        change: dict, basis: dict, evidence: dict, tolerance_s: float
+    ) -> bool:
+        """R24-FIX — is this a *declared, attributed* direct write to a final?
+
+        The class is deliberately narrower than ``unattributed``: mtime in
+        the window is only one of four pieces of evidence.  Missing any one
+        of them leaves the change in the old classes (conflict/violation),
+        so no isolation constraint is relaxed.
+        """
+        if str(change.get("kind") or "") != "written":
+            return False
+        basis = basis or {}
+        if not (basis.get("permission_basis") and basis.get("declared")):
+            return False
+        if basis.get("snapshot_readable") is not True:
+            return False
+        if basis.get("acceptance_sha256") != change.get("sha256"):
+            return False
+        if not isinstance(change.get("stat"), dict):
+            return False
+        start = evidence.get("window_start")
+        end = evidence.get("window_end")
+        mtime_ns = evidence.get("mtime_ns")
+        if start is None or end is None or mtime_ns is None:
+            return False
+        moment = float(mtime_ns) / 1_000_000_000.0
+        return (
+            float(start) - float(tolerance_s)
+            <= moment
+            <= float(end) + float(tolerance_s)
+        )
 
     @staticmethod
     def _change_digests(change: dict) -> set[str]:
@@ -1874,10 +1934,23 @@ class Isolation:
                 )
                 if target is not None:
                     entry = manifest.get(target.final)
+                    # R24-FIX — the acceptance was verified against the
+                    # **final** of an authorised direct write: there is no
+                    # staged copy to freeze.  The commit endpoint adopts
+                    # those bytes under the task lock instead; a staged
+                    # digest mismatch does not apply here.
+                    direct_final = (
+                        acceptance.get("source") == "direct_final"
+                        and acc_path == target.final
+                        and not Path(target.staged).exists()
+                    )
                     if (
-                        not entry
-                        or entry.get("kind") != "file"
-                        or entry.get("sha256") != acc_sha
+                        not direct_final
+                        and (
+                            not entry
+                            or entry.get("kind") != "file"
+                            or entry.get("sha256") != acc_sha
+                        )
                     ):
                         self.freeze_errors.append(
                             {
@@ -2478,6 +2551,7 @@ class Isolation:
         expected_live_items: dict[str, str] | None = None,
         proven: dict[str, str] | None = None,
         first_use_authorized: set[str] | None = None,
+        direct_finals: Iterable[str] | None = None,
     ) -> list[dict]:
         """Copy the accepted bytes to the final targets — as one batch.
 
@@ -2513,6 +2587,11 @@ class Isolation:
         authorised_map = {
             _canonical(str(path)) for path in (first_use_authorized or set())
         }
+        # R24-FIX — finals whose live bytes were attributed to this attempt
+        # by the commit endpoint (authorised direct write).  Their bytes are
+        # already on the final: publish signs them into the manifest but
+        # never switches/overwrites them.
+        direct_final_set = {_normalise(str(path)) for path in (direct_finals or ())}
         self.publish_errors = []
         self.published_manifest = {}
         self.recovered_journals = []
@@ -2770,6 +2849,18 @@ class Isolation:
                             "exists": True,
                             "sha256": _sha256_bytes(Path(target.staged).read_bytes()),
                         }
+                    elif (
+                        _normalise(target.final) in direct_final_set
+                        and target.final not in untrusted_map
+                        and final.is_file()
+                    ):
+                        # R24-FIX — adopt the attributed direct write: the
+                        # accepted bytes are on the final, not in the stage.
+                        expected[target.final] = {
+                            "kind": "file",
+                            "exists": True,
+                            "sha256": _sha256_bytes(final.read_bytes()),
+                        }
                     elif target.final in untrusted_map:
                         # R14-FIX-B (§5-1) — 未能证明来源的现物既不能
                         # seed，也不能签进这一代的清单：这一批被冻结
@@ -2816,6 +2907,10 @@ class Isolation:
                         if seeded.get(target.staged) == str(file_sha):
                             carried = True
                         elif staged_path.is_file():
+                            carried = False
+                        elif _normalise(target.final) in direct_final_set:
+                            # R24-FIX — attributed to this attempt by the
+                            # commit endpoint: this batch produced the bytes.
                             carried = False
                         else:
                             carried = True
