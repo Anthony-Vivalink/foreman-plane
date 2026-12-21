@@ -3488,9 +3488,12 @@ class Dispatcher:
             # R14-FIX-B (§5-1) — 这一批自己产出了这些 final 的字节：
             # 它们的来源重新被证明，上一代留下的「没被证明过」的标记
             # 可以撤销（ledger 里按事件顺序折叠，最后一条说了算）。
+            # 只给**确实被标过**的 final 记这一条 —— 正常的发布不产生
+            # 额外的账本噪音。
+            unproven_before = self._unproven_finals(card.task_id)
             for item in published:
                 final = str(item.get("final") or "")
-                if not final:
+                if not final or final not in unproven_before:
                     continue
                 self.ledger.append(
                     "final_proven",
