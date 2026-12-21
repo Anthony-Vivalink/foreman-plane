@@ -93,6 +93,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,6 +103,7 @@ from .errors import UnknownTaskError
 
 __all__ = [
     "Ledger",
+    "DecisionSnapshot",
     "LedgerUnreadable",
     "TERMINAL_STATUSES",
     "NON_TERMINAL_STATUSES",
@@ -388,6 +390,103 @@ class Ledger:
         self._op_seq = 0
 
     # ------------------------------------------------------------------
+    # R22-FIX（§7 第 1 条）：可恢复写入收据（跨实例持久）
+    # ------------------------------------------------------------------
+    def _receipt_path(self) -> Path:
+        """按 (操作 ID, 代次, commit, 阶段) 持久记录的可恢复写入收据。"""
+        return self.path.with_name(self.path.name + ".receipts.json")
+
+    def _read_receipts(self) -> list[dict]:
+        try:
+            payload = json.loads(self._receipt_path().read_text(encoding="utf-8"))
+            if isinstance(payload, list):
+                return payload
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def _write_receipts(self, receipts: list[dict]) -> None:
+        path = self._receipt_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        data = json.dumps(receipts, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        try:
+            with open(tmp, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def record_write_outcome(
+        self, task_id: str | None, event: str, fields: dict, outcome: str,
+        stage: str = "append",
+    ) -> None:
+        """R22-FIX：按 (操作 ID/代次/commit/阶段) 持久记录一次写入的结果。
+
+        仅当 outcome 为 ``persisted`` 才代表 fsync 已证明；``written_pending``
+        表示字节可见但未证明持久化。重放读此收据核实后才清 pending。
+        """
+        if not task_id:
+            return
+        attempt_id = fields.get("attempt_id")
+        epoch = fields.get("epoch")
+        commit_id = fields.get("commit_id")
+        receipts = [
+            r for r in self._read_receipts()
+            if not (
+                r.get("task_id") == task_id
+                and r.get("event") == event
+                and str(r.get("attempt_id")) == str(attempt_id)
+                and r.get("epoch") == epoch
+                and r.get("commit_id") == commit_id
+            )
+        ]
+        receipts.append({
+            "task_id": task_id,
+            "event": event,
+            "attempt_id": attempt_id,
+            "epoch": epoch,
+            "commit_id": commit_id,
+            "stage": stage,
+            "outcome": outcome,
+            "ts": iso(utcnow()),
+        })
+        try:
+            self._write_receipts(receipts)
+        except OSError:
+            pass
+
+    def write_is_proven(
+        self, task_id: str, event: str, attempt_id: str | None = None,
+        epoch: int | None = None,
+    ) -> bool:
+        """R22-FIX：该终态写是否被证明持久化（fsync 成功，跨实例可读）。
+
+        有收据且 outcome == ``persisted`` 才为真；``written_pending`` 或
+        **没有收据**（R22 之前的旧账）一律保守为假，交上层挂起，等显式
+        重写证明后再清 pending。
+        """
+        for r in self._read_receipts():
+            if (
+                r.get("task_id") == task_id
+                and r.get("event") == event
+                and str(r.get("attempt_id")) == str(attempt_id)
+                and r.get("epoch") == epoch
+            ):
+                return r.get("outcome") == WriteOutcome.PERSISTED
+        return False
+
+    # ------------------------------------------------------------------
     # writing
     # ------------------------------------------------------------------
     def append(self, event: str, task_id: str | None = None, **fields: Any) -> dict:
@@ -441,12 +540,16 @@ class Ledger:
                 # 字节可能已可见但未证明持久化 → 已写待核实；一律转成
                 # strict-read 错误族，让上层挂起/核实，不签绿。
                 self.last_write_outcome = outcome
+                # R22-FIX: 跨实例持久的“已写待核实”收据；新进程读同账也
+                # 不会把未证明的终态当成已提交。
+                self.record_write_outcome(task_id, event, fields, outcome)
                 if task_id:
                     self._unverified.add((task_id, event))
                 raise LedgerRepairError(
                     self.path, f"append not verified: {exc}"
                 ) from exc
             self.last_write_outcome = WriteOutcome.PERSISTED
+            self.record_write_outcome(task_id, event, fields, WriteOutcome.PERSISTED)
             if task_id:
                 self._unverified.discard((task_id, event))
         return record
@@ -482,27 +585,40 @@ class Ledger:
     _ALT_SEPARATORS = ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")
 
     @classmethod
-    def _classify_text(cls, text: str) -> tuple[str, dict | None]:
-        """R21-FIX（§7 第 1 条）：读写**共用的一次解析**，返回 ``(kind, record)``。
+    def _classify_text(
+        cls, text: str, *, max_len: int | None = None
+    ) -> tuple[str, dict | None]:
+        """R21-FIX（§7 第 1 条）/ R22-FIX：读写**共用的一次解析**，返回 ``(kind, record)``。
 
         ``kind`` 取值：
 
         * ``complete`` —— 恰好一个 JSON 对象（``record`` 为该 dict）；
-        * ``syntax``   —— 无歧义的语法错；
+        * ``syntax``   —— 无歧义的语法错（可证明是**纯残片**，才隔离）；
         * ``overlimit``—— 解析资源超限（深层嵌套 / 整数 4300 位上限），
           **保留并挂起**，绝不隔离；
         * ``ambiguous``—— 证据有歧义：非 JSON 空白边界（NBSP 等）或替代
-          行界切出了另一条合法记录（CR + 截断对象）。**保留并挂起**；
+          行界（CR/VT/FF/NEL/U+2028/U+2029）。**保留并挂起**；
         * ``bad``      —— 空文本 / 不是 JSON 对象。
 
-        关键：不对整串用 ``str.strip()``（会吞掉 NBSP，使读方承认一条被
-        写方隔离的标记），不在 JSON 解析器之外数括号（合法字符串值里可以
-        含 U+2028 或 4096 个 ``[``）。语法错、资源超限、字符串内容在解析
-        阶段一次分清，读写两侧拿到同一份分类。
+        R22-FIX（R21-EVAL §3 新回归）—— 长度限制只用于**开尾**（``max_len``
+        由 ``_classify_tail`` / 读侧开尾预检传入）。一条**已带终止 LF 的合法
+        长行**（例如 525000 字符的 cancel reason）必须被 ``json.loads`` 当作
+        ``complete`` 读回，不能因旧开尾的 2²⁰ 上限被判成 ``overlimit`` 后在
+        宽松读里跳过、退回 done，让依赖/gate 误放行。写端没有对称的长度限制，
+        读端也不应当把本版自己写出的合法长行当成残片。
+
+        R22-FIX（R21-EVAL §3 复合歧义）—— 只要解析失败且文本里出现任一替代
+        行界，就判 ``ambiguous``（保留挂起）。旧实现只在“切出的碎片恰好是
+        另一条完整对象”时才判歧义，于是“对象内 CR 空白 + 对象后 CR + {”被
+        按每个 CR 全切、碎片都不完整 → 判 ``syntax`` → 隔离合法取消。按 §7
+        第 1 条“无法证明是纯残片就保留并挂起”，这里一律保守判歧义。
+
+        不对整串用 ``str.strip()``（会吞掉 NBSP），不在 JSON 解析器之外数
+        括号（合法字符串值里可以含 U+2028 或 4096 个 ``[``）。
         """
         if not text.strip():
             return "bad", None
-        if len(text) > (1 << 20):
+        if max_len is not None and len(text) > max_len:
             return "overlimit", None
         try:
             obj = json.loads(text)
@@ -518,12 +634,10 @@ class Ledger:
             # 比较“默认 strip（吃掉 NBSP）”与“只剥 JSON 空白”的结果。
             if text.strip() != text.strip(cls._JSON_WS):
                 return "ambiguous", None
-            # 替代行界切出另一条合法记录（CR 取消原例）：读方分歧 → 歧义。
+            # 解析失败 + 任一替代行界 = 行界归属分歧 → 保留挂起（无法证明纯残片）。
             for sep in cls._ALT_SEPARATORS:
                 if sep in text:
-                    parts = [p for p in text.split(sep) if p.strip()]
-                    if len(parts) >= 2 and any(cls._is_object_literal(p) for p in parts):
-                        return "ambiguous", None
+                    return "ambiguous", None
             return "syntax", None
         return ("complete", obj) if isinstance(obj, dict) else ("bad", None)
 
@@ -536,7 +650,9 @@ class Ledger:
             return False
 
     @classmethod
-    def _classify_bytes(cls, data: bytes) -> tuple[str, dict | None]:
+    def _classify_bytes(
+        cls, data: bytes, *, max_len: int | None = None
+    ) -> tuple[str, dict | None]:
         """Byte 入口：先按 UTF-8 解码，再走唯一的 ``_classify_text``。"""
         if not data.strip():
             return "bad", None
@@ -544,12 +660,16 @@ class Ledger:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return "bad", None
-        return cls._classify_text(text)
+        return cls._classify_text(text, max_len=max_len)
 
     @staticmethod
     def _classify_tail(tail: bytes) -> str:
-        """R21-FIX: 写侧的尾部分类直接复用读侧的 ``_classify_text``。"""
-        kind, _record = Ledger._classify_bytes(tail)
+        """R21-FIX: 写侧的尾部分类直接复用读侧的 ``_classify_text``。
+
+        R22-FIX：只有**开尾**才带 2²⁰ 上限（防半写巨尾）；合法长行带终止
+        LF、不经过这里，走完整解析。超限尾按 ``overlimit`` 保留挂起。
+        """
+        kind, _record = Ledger._classify_bytes(tail, max_len=(1 << 20))
         return kind
 
     @contextmanager
@@ -751,7 +871,9 @@ class Ledger:
         if open_tail and strict:
             # R21-FIX: 读侧用与写侧**同一份解析结果**。歧义/资源超限必须
             # 保留原字节并挂起，不把它当坏尾跳过，更不改账本。
-            tail_kind, _tail_record = self._classify_bytes(open_tail)
+            tail_kind, _tail_record = self._classify_bytes(
+                open_tail, max_len=(1 << 20)
+            )
             if tail_kind in ("ambiguous", "overlimit"):
                 raise LedgerUnreadable(
                     self.path,
@@ -803,16 +925,15 @@ class Ledger:
     # ------------------------------------------------------------------
     # folding
     # ------------------------------------------------------------------
-    def states(self, strict: bool = False) -> dict[str, dict]:
-        """Fold the event stream into ``task_id -> state``.
+    def _fold(self, events: list[dict]) -> dict[str, dict]:
+        """Fold a ready-made event list into ``task_id -> state``.
 
-        R21-FIX（§7 第 1 条）：``strict=True`` 时走严格读 —— 证据有歧义
-        （NBSP、CR 取消、资源超限等）直接抛 :class:`LedgerUnreadable`，
-        不让宽松读把取消/有效标记吞掉后据 ``done`` 放行依赖。默认仍为
-        宽松读，保持既有调用方行为不变。
+        R22-FIX（§7 第 1 条）—— 把折叠逻辑与读账解耦：gate / 图 / ready /
+        租约 / 失权 / 恢复都从**同一份严格事件快照**折叠，避免两次读之间
+        账本变化导致判决分叉（R21-EVAL §4 检查时间窗）。
         """
         folded: dict[str, dict] = {}
-        for record in self.events(strict=strict):
+        for record in events:
             task_id = record.get("task_id")
             if not task_id:
                 continue
@@ -1036,6 +1157,16 @@ class Ledger:
             # An unknown kind is ignored on purpose: an old reader must stay
             # able to fold a ledger written by a newer plane.
         return folded
+
+    def states(self, strict: bool = False) -> dict[str, dict]:
+        """Fold the event stream into ``task_id -> state``.
+
+        R21-FIX（§7 第 1 条）：``strict=True`` 时走严格读 —— 证据有歧义
+        （NBSP、CR 取消、资源超限等）直接抛 :class:`LedgerUnreadable`，
+        不让宽松读把取消/有效标记吞掉后据 ``done`` 放行依赖。默认仍为
+        宽松读，保持既有调用方行为不变。
+        """
+        return self._fold(self.events(strict=strict))
 
     # ------------------------------------------------------------------
     # attempt helpers
@@ -1266,22 +1397,28 @@ class Ledger:
         """R21-FIX：该任务是否有未证明持久化的终态写（部分写保守待核实）。"""
         return (task_id, event) in self._unverified
 
+    def decision_snapshot(self) -> "DecisionSnapshot":
+        """R22-FIX（§7 第 1 条）：一次严格读喂给所有放行点的判决快照。
+
+        gate / 图 / ready / 租约 / 失权 / 恢复都从返回的同一份快照取判决，
+        保证“同一份、且一致”——两次读之间账本变化不再让两个放行点分叉。
+        """
+        return DecisionSnapshot(self)
+
     def is_dependency_satisfied(self, dep_id: str, strict: bool = True) -> bool:
         """True when ``dep_id`` is terminal, passed and was accepted.
 
-        R21-FIX（§7 第 1 条）：
+        R21-FIX（§7 第 1 条）/ R22-FIX：
         * 终态写处于“已写待核实”时一律 **不放行**（字节可见不等于已提交）；
-        * 默认用严格读；读账有歧义时 **挂起**（返回 False），不签绿。
+        * ``strict=True`` 走一次严格读快照；读账有歧义时 **挂起**（返回 False）；
+        * ``strict=False`` 保留旧宽松读，供既有调用方使用。
         """
+        if strict:
+            return self.decision_snapshot().is_dependency_satisfied(dep_id)
         if self.unverified_terminal(dep_id, "done"):
             return False
-        try:
-            state = self.state_of(dep_id, strict=strict)
-        except LedgerUnreadable:
-            return False
-        if not state:
-            return False
-        if state.get("status") != "done":
+        state = self.state_of(dep_id, strict=False)
+        if not state or state.get("status") != "done":
             return False
         if state.get("verdict") != "pass":
             return False
@@ -1307,10 +1444,10 @@ class Ledger:
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
-    def dependency_graph(self) -> dict[str, list[str]]:
-        """``task_id -> depends_on`` taken from the dispatch events."""
+    def _graph_from_events(self, events: list[dict]) -> dict[str, list[str]]:
+        """``task_id -> depends_on`` from an already-read event list (R22-FIX)."""
         graph: dict[str, list[str]] = {}
-        for record in self.events():
+        for record in events:
             if record.get("event") != "dispatch":
                 continue
             task_id = record.get("task_id")
@@ -1325,6 +1462,10 @@ class Ledger:
                 if dep not in bucket:
                     bucket.append(dep)
         return graph
+
+    def dependency_graph(self) -> dict[str, list[str]]:
+        """``task_id -> depends_on`` taken from the dispatch events."""
+        return self._graph_from_events(self.events())
 
     def has_open_task(self, task_id: str) -> bool:
         """True when the task currently sits in a non-terminal state."""
@@ -1413,3 +1554,57 @@ class Ledger:
             if step and str(step) not in steps:
                 steps.append(str(step))
         return steps
+
+
+class DecisionSnapshot:
+    """R22-FIX（R21-EVAL §7 第 1 条）—— 所有放行点共用的判决快照。
+
+    一次 ``events(strict=True)`` 的结果折叠出 ``states`` 与 ``dependency_graph``，
+    并冻结当前的“已写待核实”集合。gate、图、ready、租约、失权与恢复若都从
+    **同一个** ``DecisionSnapshot`` 取判决，就不会在两次读之间因账本变化而
+    分叉（R21-EVAL §4 的检查时间窗）。严格读失败时整份快照 fail-closed：
+    没有状态、空图、任何依赖都不满足。
+    """
+
+    def __init__(self, ledger: "Ledger") -> None:
+        self.ledger = ledger
+        self.unreadable: BaseException | None = None
+        try:
+            events = ledger.events(strict=True)
+        except Exception as exc:  # 严格读的任何失败都 fail-closed，不签绿
+            self.unreadable = exc
+            events = []
+        self.events = events
+        # 同一份事件 → 同一份折叠状态与图，保证 gate/ready/租约判决一致。
+        self._states = ledger._fold(events)
+        self._graph = ledger._graph_from_events(events)
+        # 冻结未证明写集合：判决期间的新 append 不能改变这次决定。
+        self._unverified = frozenset(ledger._unverified)
+
+    @property
+    def states(self) -> dict[str, dict]:
+        return self._states
+
+    def state_of(self, task_id: str) -> dict | None:
+        return self._states.get(task_id)
+
+    def graph(self) -> dict[str, list[str]]:
+        return self._graph
+
+    def unverified_terminal(self, task_id: str, event: str = "done") -> bool:
+        return (task_id, event) in self._unverified
+
+    def is_dependency_satisfied(self, dep_id: str) -> bool:
+        """同 :meth:`Ledger.is_dependency_satisfied`，但只读这一份快照。"""
+        if self.unreadable is not None:
+            return False
+        if self.unverified_terminal(dep_id, "done"):
+            return False
+        state = self.state_of(dep_id)
+        if not state or state.get("status") != "done":
+            return False
+        if state.get("verdict") != "pass":
+            return False
+        if state.get("acceptance_ok") is False:
+            return False
+        return True
