@@ -466,32 +466,82 @@ class Ledger:
             return b"", data
         return data[: cut + 1], data[cut + 1 :]
 
-    @staticmethod
-    def _classify_tail(tail: bytes) -> str:
-        """R20-FIX: 读写共用的尾部分类器。
+    # JSON 本身只认这四个空白字符；NBSP/U+00A0/BOM 等不是 JSON 空白。
+    _JSON_WS = " \t\n\r"
+    # ``str.splitlines`` 认、但 JSONL 不认的替代行界。若其中一个把文本切成
+    # 另一条合法记录，严格读与宽松读对“存在哪些证据”看法不一致。
+    _ALT_SEPARATORS = ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")
 
-        返回 ``complete`` / ``bad`` / ``ambiguous`` / ``overlimit``。
-        ``ambiguous`` 表示 tail 里还有另一套行界（CR、垂直制表、NEL、
-        U+2028/U+2029），读侧和写侧看法不一致；``overlimit`` 表示解析
-        超出安全深度。两者都必须**保留并挂起**，绝不隔离或删除。
+    @classmethod
+    def _classify_text(cls, text: str) -> tuple[str, dict | None]:
+        """R21-FIX（§7 第 1 条）：读写**共用的一次解析**，返回 ``(kind, record)``。
+
+        ``kind`` 取值：
+
+        * ``complete`` —— 恰好一个 JSON 对象（``record`` 为该 dict）；
+        * ``syntax``   —— 无歧义的语法错；
+        * ``overlimit``—— 解析资源超限（深层嵌套 / 整数 4300 位上限），
+          **保留并挂起**，绝不隔离；
+        * ``ambiguous``—— 证据有歧义：非 JSON 空白边界（NBSP 等）或替代
+          行界切出了另一条合法记录（CR + 截断对象）。**保留并挂起**；
+        * ``bad``      —— 空文本 / 不是 JSON 对象。
+
+        关键：不对整串用 ``str.strip()``（会吞掉 NBSP，使读方承认一条被
+        写方隔离的标记），不在 JSON 解析器之外数括号（合法字符串值里可以
+        含 U+2028 或 4096 个 ``[``）。语法错、资源超限、字符串内容在解析
+        阶段一次分清，读写两侧拿到同一份分类。
         """
-        if not tail.strip():
-            return "bad"
-        try:
-            text = tail.decode("utf-8")
-        except UnicodeDecodeError:
-            return "bad"
-        if any(sep in text for sep in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")):
-            return "ambiguous"
-        if len(text) > (1 << 20) or text.count("[") + text.count("{") > 4096:
-            return "overlimit"
+        if not text.strip():
+            return "bad", None
+        if len(text) > (1 << 20):
+            return "overlimit", None
         try:
             obj = json.loads(text)
         except RecursionError:
-            return "overlimit"
-        except (ValueError, UnicodeDecodeError):
-            return "bad"
-        return "complete" if isinstance(obj, dict) else "bad"
+            return "overlimit", None
+        except ValueError as exc:
+            message = str(exc).lower()
+            if "exceeds the limit" in message or "integer string conversion" in message:
+                # Python 3.10.12 的整数转换上限（4300 位）是资源超限，不是语法错。
+                # 注意不能只匹配 "limit" —— "delimiter" 里也有这个词。
+                return "overlimit", None
+            # 非 JSON 空白包在一条完整对象外：str.strip() 会承认、写方会隔离。
+            # 比较“默认 strip（吃掉 NBSP）”与“只剥 JSON 空白”的结果。
+            if text.strip() != text.strip(cls._JSON_WS):
+                return "ambiguous", None
+            # 替代行界切出另一条合法记录（CR 取消原例）：读方分歧 → 歧义。
+            for sep in cls._ALT_SEPARATORS:
+                if sep in text:
+                    parts = [p for p in text.split(sep) if p.strip()]
+                    if len(parts) >= 2 and any(cls._is_object_literal(p) for p in parts):
+                        return "ambiguous", None
+            return "syntax", None
+        return ("complete", obj) if isinstance(obj, dict) else ("bad", None)
+
+    @staticmethod
+    def _is_object_literal(text: str) -> bool:
+        """True iff ``text`` parses as a single JSON object (no side effects)."""
+        try:
+            return isinstance(json.loads(text), dict)
+        except (ValueError, RecursionError):
+            return False
+
+    @classmethod
+    def _classify_bytes(cls, data: bytes) -> tuple[str, dict | None]:
+        """Byte 入口：先按 UTF-8 解码，再走唯一的 ``_classify_text``。"""
+        if not data.strip():
+            return "bad", None
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return "bad", None
+        return cls._classify_text(text)
+
+    @staticmethod
+    def _classify_tail(tail: bytes) -> str:
+        """R21-FIX: 写侧的尾部分类直接复用读侧的 ``_classify_text``。"""
+        kind, _record = Ledger._classify_bytes(tail)
+        return kind
 
     @contextmanager
     def _writer_lock(self):
@@ -690,10 +740,10 @@ class Ledger:
             return []
         _head, open_tail = self._tail_boundary(data)
         if open_tail and strict:
-            tail_kind = self._classify_tail(open_tail)
+            # R21-FIX: 读侧用与写侧**同一份解析结果**。歧义/资源超限必须
+            # 保留原字节并挂起，不把它当坏尾跳过，更不改账本。
+            tail_kind, _tail_record = self._classify_bytes(open_tail)
             if tail_kind in ("ambiguous", "overlimit"):
-                # R20-FIX: 证据有歧义或解析超限 —— 保留原字节并挂起，
-                # 不把它当坏尾跳过，更不改账本。
                 raise LedgerUnreadable(
                     self.path,
                     reason="corrupt",
@@ -712,40 +762,26 @@ class Ledger:
         # half-written tail (a crash during the append) and stays tolerated.
         tail_is_open = bool(data) and not data.endswith(b"\n")
         for index, line in enumerate(lines):
-            chunk = line.strip()
-            if not chunk:
+            if not line.strip():
                 continue
             half_written_tail = index == last and tail_is_open
-            try:
-                record = json.loads(chunk)
-            except RecursionError as exc:
-                # R20-FIX: 解析超限不是“确认坏行”，严格读必须挂起。
-                if strict and not half_written_tail:
-                    raise LedgerUnreadable(
-                        self.path,
-                        reason="corrupt",
-                        detail=f"line {index + 1} exceeded parse limit",
-                    ) from exc
+            # R21-FIX: 与写侧共用 _classify_text —— 不再用 line.strip()
+            # 吞 NBSP、不再在解析器外数括号。语法错/资源超限/字符串内容
+            # 一次分清；严格读对确认坏行挂起，半写尾仍按旧例容忍。
+            kind, record = self._classify_text(line)
+            if kind == "complete":
+                if task_id is not None and record.get("task_id") != task_id:
+                    continue
+                out.append(record)
                 continue
-            except ValueError as exc:
-                if strict and not half_written_tail:
-                    raise LedgerUnreadable(
-                        self.path,
-                        reason="corrupt",
-                        detail=f"line {index + 1} is not valid JSON: {exc}",
-                    ) from exc
-                continue
-            if not isinstance(record, dict):
-                if strict and not half_written_tail:
-                    raise LedgerUnreadable(
-                        self.path,
-                        reason="corrupt",
-                        detail=f"line {index + 1} is not a JSON object",
-                    )
-                continue
-            if task_id is not None and record.get("task_id") != task_id:
-                continue
-            out.append(record)
+            if strict and not half_written_tail:
+                raise LedgerUnreadable(
+                    self.path,
+                    reason="corrupt",
+                    detail=f"line {index + 1} is {kind}",
+                )
+            # 宽松读 / 半写尾：跳过，与 R20 之前一致。
+            continue
         return out
 
     def read_strict(self) -> list[dict]:
