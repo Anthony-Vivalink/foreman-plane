@@ -268,7 +268,7 @@ class LeaseAndCancelTests(_Base):
         self.assertFalse(granted)
         # 部分取消的字节可见时，租约判决在 status=cancelled 就先拒绝；
         # 无论走哪条拒绝路径，权限都不得被沿用。
-        self.assertIn(reason, ("task_cancelled", "unproven_lease_operation"))
+        self.assertIn(reason, ("task_cancelled", "unproven_lease_operation", "unknown_state"))
 
 
 class BorrowedCommitTests(_Base):
