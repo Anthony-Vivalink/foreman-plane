@@ -361,11 +361,26 @@ class LedgerRepairError(LedgerUnreadable):
         super().__init__(path, reason="repair_failed", detail=detail)
 
 
+class WriteOutcome:
+    """R20-FIX（R19-EVAL §6 第 1 条）：账本写入的三态。
+
+    ``NOT_WRITTEN``      没有任何字节落到账本；
+    ``WRITTEN_PENDING``  字节已可见但 fsync 未证明持久化 —— 调用方必须
+                         核实，不能当成“没写”也不能当成“已提交”；
+    ``PERSISTED``        写入与 fsync 都成功。
+    """
+
+    NOT_WRITTEN = "not_written"
+    WRITTEN_PENDING = "written_pending_verify"
+    PERSISTED = "persisted"
+
+
 class Ledger:
     """Append-only JSONL ledger."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
+        self.last_write_outcome: str = WriteOutcome.NOT_WRITTEN
 
     # ------------------------------------------------------------------
     # writing
@@ -409,10 +424,22 @@ class Ledger:
         # 释放，不会把账本冻死。
         with self._writer_lock():
             self._isolate_open_tail()
-            with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(line)
-                handle.flush()
-                os.fsync(handle.fileno())
+            outcome = WriteOutcome.NOT_WRITTEN
+            try:
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+                    outcome = WriteOutcome.WRITTEN_PENDING
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                # R20-FIX: append 的持久化结果不再是不确定的 OSError。
+                # 字节可能已可见但未证明持久化 → 已写待核实；一律转成
+                # strict-read 错误族，让上层挂起/核实，不签绿。
+                self.last_write_outcome = outcome
+                raise LedgerRepairError(
+                    self.path, f"append not verified: {exc}"
+                ) from exc
+            self.last_write_outcome = WriteOutcome.PERSISTED
         return record
 
     # ------------------------------------------------------------------
@@ -425,6 +452,46 @@ class Ledger:
     def _lock_path(self) -> Path:
         """R19-FIX: the per-ledger cross-writer lock file."""
         return self.path.with_name(self.path.name + ".lock")
+
+    @staticmethod
+    def _tail_boundary(data: bytes) -> tuple[bytes, bytes]:
+        """R20-FIX: JSONL 行界只有 LF 一个字节，读写共用。
+
+        R19 的写侧按原始字节最后一个 ``\\n`` 切，读侧却用 ``read_text``
+        （通用换行）再 ``split("\\n")``；``\\r`` 等分隔在两侧解释不同，
+        写侧会把读侧已承认的证据整段隔离掉。统一成字节边界。
+        """
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return b"", data
+        return data[: cut + 1], data[cut + 1 :]
+
+    @staticmethod
+    def _classify_tail(tail: bytes) -> str:
+        """R20-FIX: 读写共用的尾部分类器。
+
+        返回 ``complete`` / ``bad`` / ``ambiguous`` / ``overlimit``。
+        ``ambiguous`` 表示 tail 里还有另一套行界（CR、垂直制表、NEL、
+        U+2028/U+2029），读侧和写侧看法不一致；``overlimit`` 表示解析
+        超出安全深度。两者都必须**保留并挂起**，绝不隔离或删除。
+        """
+        if not tail.strip():
+            return "bad"
+        try:
+            text = tail.decode("utf-8")
+        except UnicodeDecodeError:
+            return "bad"
+        if any(sep in text for sep in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")):
+            return "ambiguous"
+        if len(text) > (1 << 20) or text.count("[") + text.count("{") > 4096:
+            return "overlimit"
+        try:
+            obj = json.loads(text)
+        except RecursionError:
+            return "overlimit"
+        except (ValueError, UnicodeDecodeError):
+            return "bad"
+        return "complete" if isinstance(obj, dict) else "bad"
 
     @contextmanager
     def _writer_lock(self):
@@ -440,18 +507,26 @@ class Ledger:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(path, "a+b")
-        except OSError:
-            # Cannot create the lock file (e.g. read-only dir): keep the
-            # best-effort single-process behaviour rather than refusing
-            # every append outright.
-            yield
-            return
+        except OSError as exc:
+            # R20-FIX: 锁文件创建/打开失败**一律在触账前拒绝**。R19 在这里
+            # ``yield``（无锁继续），慢写者用过期 head_len 截尾会删掉另一
+            # 写者已经成功返回的记录（R19-EVAL §3）。拒绝用 strict-read
+            # 错误族，让上层挂起而不是把账本当可写。
+            raise LedgerRepairError(self.path, f"cannot open lock file: {exc}") from exc
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                raise LedgerRepairError(self.path, f"cannot acquire lock: {exc}") from exc
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    # R20-FIX: 解锁失败不把已提交的 append 变成调用方可见
+                    # 的错误 —— 关闭 fd 时内核会释放 flock。
+                    pass
         finally:
             handle.close()
 
@@ -492,45 +567,56 @@ class Ledger:
         except OSError as exc:
             raise LedgerRepairError(self.path, f"cannot read tail: {exc}") from exc
 
-        cut = data.rfind(b"\n")
-        tail = data[cut + 1:] if cut >= 0 else data
-        head_len = cut + 1 if cut >= 0 else 0
+        head, tail = self._tail_boundary(data)
+        head_len = len(head)
 
-        # Classify: only a complete JSON *object* counts as a valid record
-        # whose LF was lost.  Anything else is a bad tail.
-        kind = "bad"
-        if tail.strip():
-            try:
-                obj = json.loads(tail.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                obj = None
-            if isinstance(obj, dict):
-                kind = "complete"
+        # R20-FIX: 同一套行界 + 同一个分类器。歧义或解析超限一律保留并
+        # 挂起，绝不隔离/删除读侧可能已承认的证据（R19-EVAL §3）。
+        kind = self._classify_tail(tail)
+        if kind in ("ambiguous", "overlimit"):
+            self.last_write_outcome = WriteOutcome.NOT_WRITTEN
+            raise LedgerRepairError(
+                self.path, f"open tail is {kind}; preserved, refusing append"
+            )
 
         if kind == "complete":
             # Restore the missing LF so the complete record stays a record.
             try:
                 with open(self.path, "ab") as handle:
                     handle.write(b"\n")
+                    self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
                     handle.flush()
                     os.fsync(handle.fileno())
             except OSError as exc:
+                # LF 已可见但未必持久化 —— 已写待核实。
+                self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
                 raise LedgerRepairError(self.path, f"cannot restore LF: {exc}") from exc
+            self.last_write_outcome = WriteOutcome.PERSISTED
             return None
 
         # A genuinely bad tail: quarantine first, truncate only after the
         # sidecar is durable.  Whitespace-only tails have no evidence value
         # but are still recorded so nothing is silently lost.
         quarantine = self.quarantine_path()
+        outcome = WriteOutcome.NOT_WRITTEN
         try:
             quarantine.parent.mkdir(parents=True, exist_ok=True)
             with open(quarantine, "ab") as handle:
                 handle.write(tail if tail.endswith(b"\n") else tail + b"\n")
+                outcome = WriteOutcome.WRITTEN_PENDING
                 handle.flush()
                 os.fsync(handle.fileno())
+            # R20-FIX: 旁车新建后必须同步父目录，断电后名字才会留下。
+            dir_fd = os.open(str(quarantine.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            outcome = WriteOutcome.PERSISTED
         except OSError as exc:
             # Sidecar not durable: DO NOT truncate (no data loss) and refuse
             # the append so the bad tail stays visible to a strict read.
+            self.last_write_outcome = outcome
             raise LedgerRepairError(self.path, f"cannot quarantine tail: {exc}") from exc
 
         # Only now that the sidecar holds the evidence: remove the bad tail
@@ -539,10 +625,14 @@ class Ledger:
         try:
             with open(self.path, "r+b") as handle:
                 handle.truncate(head_len)
+                self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
                 handle.flush()
                 os.fsync(handle.fileno())
         except OSError as exc:
+            # 坏尾已不在主账、旁车已持久化，但主账 fsync 未证明 —— 待核实。
+            self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
             raise LedgerRepairError(self.path, f"cannot truncate tail: {exc}") from exc
+        self.last_write_outcome = WriteOutcome.PERSISTED
         return str(quarantine)
 
     # ------------------------------------------------------------------
@@ -575,12 +665,12 @@ class Ledger:
         yields ``[]`` and a malformed line is skipped.
         """
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            data = self.path.read_bytes()
         except FileNotFoundError:
             # a ledger that was never written is an **empty** ledger —
             # never an error, not even in strict mode.
-            raw = ""
-        except (OSError, UnicodeDecodeError) as exc:
+            data = b""
+        except OSError as exc:
             if strict:
                 raise LedgerUnreadable(
                     self.path,
@@ -588,6 +678,27 @@ class Ledger:
                     detail=f"{type(exc).__name__}: {exc}",
                 ) from exc
             return []
+        try:
+            # R20-FIX: 不再用 read_text（通用换行会把 \r 翻成 \n，与写侧
+            # 的字节行界分歧）。按字节解码后只按 \n 切，读写共用行界。
+            raw = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if strict:
+                raise LedgerUnreadable(
+                    self.path, reason="unreadable", detail=f"bad UTF-8: {exc}"
+                ) from exc
+            return []
+        _head, open_tail = self._tail_boundary(data)
+        if open_tail and strict:
+            tail_kind = self._classify_tail(open_tail)
+            if tail_kind in ("ambiguous", "overlimit"):
+                # R20-FIX: 证据有歧义或解析超限 —— 保留原字节并挂起，
+                # 不把它当坏尾跳过，更不改账本。
+                raise LedgerUnreadable(
+                    self.path,
+                    reason="corrupt",
+                    detail=f"open tail is {tail_kind}; preserved, refusing to sign",
+                )
         out: list[dict] = []
         # R18-FIX (R17-EVAL §6-1 第 1 条「读账按 JSONL 真实行界处理」) —
         # JSONL 的行界**只有** ``\n``。``str.splitlines()`` 还在
@@ -599,7 +710,7 @@ class Ledger:
         last = len(lines) - 1
         # the file does not end with a newline -> the last line may be a
         # half-written tail (a crash during the append) and stays tolerated.
-        tail_is_open = bool(raw) and not raw.endswith(("\n", "\r"))
+        tail_is_open = bool(data) and not data.endswith(b"\n")
         for index, line in enumerate(lines):
             chunk = line.strip()
             if not chunk:
@@ -607,6 +718,15 @@ class Ledger:
             half_written_tail = index == last and tail_is_open
             try:
                 record = json.loads(chunk)
+            except RecursionError as exc:
+                # R20-FIX: 解析超限不是“确认坏行”，严格读必须挂起。
+                if strict and not half_written_tail:
+                    raise LedgerUnreadable(
+                        self.path,
+                        reason="corrupt",
+                        detail=f"line {index + 1} exceeded parse limit",
+                    ) from exc
+                continue
             except ValueError as exc:
                 if strict and not half_written_tail:
                     raise LedgerUnreadable(
