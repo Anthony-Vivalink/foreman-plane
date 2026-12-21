@@ -2622,6 +2622,8 @@ class Dispatcher:
                 or lease_expired(current, moment)
             ):
                 return False, "lease_recheck_failed"
+            if snapshot.has_unproven_operation(task_id):
+                return False, "unproven_lease_operation"
             return True, "ok"
         if reason == "unknown_state":
             # no state at all → the attempt may not write

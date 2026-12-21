@@ -1773,6 +1773,16 @@ class DecisionSnapshot:
                 unverified.add((e.get("task_id"), e.get("event")))
         self._unverified = frozenset(unverified)
 
+    def has_unproven_operation(self, task_id: str) -> bool:
+        """R23-FIX：该任务是否有任一操作未获证明（含未证续租/部分取消）。
+
+        提交锁内据此重验租约：只凭一份旧快照或一条字节可见但 fsync 未
+        证明的 heartbeat/cancelled 继续沿用权限，是不允许的。
+        """
+        if self.receipt_state == ReceiptState.UNKNOWN:
+            return True
+        return any(t == task_id for t, _e in self._unverified)
+
     def terminal_is_proven(self, task_id: str, event: str) -> bool:
         """R23-FIX：判决快照内该终态是否由同源收据证明（不读盘、不依赖 last_event）。"""
         if self.receipt_state == ReceiptState.UNKNOWN:
