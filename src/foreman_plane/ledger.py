@@ -401,6 +401,10 @@ class ReceiptState:
     LEGACY = "legacy_migration"
     UNKNOWN = "unknown"
     ABSENT = "receipts_absent"
+    # R24-FIX（§7 第 1 条）：旧账迁移界线在收据域里显式记一条 marker，
+    # 界前的无 op_id 事件按迁移视为已证，界后的操作必须逐 op_id 取证。
+    MIGRATION_EVENT = "receipt_migration"
+    MIGRATION_OUTCOME = "migration_boundary"
 
 
 class Ledger:
@@ -426,18 +430,49 @@ class Ledger:
     def _receipt_key(entry: dict) -> tuple:
         """主账事件与收据共用的可校验版本键（不含 ``last_event``）。
 
-        任务 / 事件 / 代次(attempt+epoch) / commit / 阶段 一起定位一次操作；
-        ``op_id`` 再把主账那一行与收据那一条一一绑起来。旧实现用
-        ``state['last_event']`` 匹配收据，任何审计事件（如
-        ``closure_deferred``）都会改掉它，让未证 pass 重新生效。
+        R24-FIX（§7 第 1 条）：``op_id`` 进键，与任务 / 事件 / 代次 /
+        commit / 阶段**精确绑定**一次写。旧实现的六元键不含 op_id，同键
+        另一次写会覆盖前一次写的收据，让「未证 pass → 已证 fail」交错时
+        拿后一次操作的证明给前一次操作借证。
         """
         return (
+            str(entry.get("op_id") or ""),
             str(entry.get("task_id") or ""),
             str(entry.get("event") or ""),
             str(entry.get("attempt_id") or ""),
             entry.get("epoch"),
             str(entry.get("commit_id") or ""),
             str(entry.get("stage") or "append"),
+        )
+
+    @classmethod
+    def _operation_key(cls, entry: dict) -> tuple:
+        """一次「操作」的六元身份（不含 op_id）——重试替代关系的分组键。"""
+        return cls._receipt_key(entry)[1:]
+
+    @staticmethod
+    def _operation_head(entry: dict) -> tuple:
+        """粗查询用的 (任务, 事件, attempt, epoch) 前缀，不是取证键。"""
+        return (
+            str(entry.get("task_id") or ""),
+            str(entry.get("event") or ""),
+            str(entry.get("attempt_id") or ""),
+            entry.get("epoch"),
+        )
+
+    def _sync_anchor_path(self) -> Path:
+        """R24-FIX：结果收据目录同步的耐久证明锚点。"""
+        return self.path.with_name(self._receipt_path().name + ".synced")
+
+    def _anchor_matches(self, raw: bytes) -> bool:
+        """收据字节必须有「文件 fsync + 目录 fsync 均成功」的锚点才算已知。"""
+        try:
+            anchor = json.loads(self._sync_anchor_path().read_bytes().decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return False
+        return (
+            isinstance(anchor, dict)
+            and anchor.get("sha256") == hashlib.sha256(raw).hexdigest()
         )
 
     def _load_receipts(self) -> tuple[list[dict], str]:
@@ -460,6 +495,14 @@ class Ledger:
         # 有非 dict 元素即整份判 UNKNOWN（未知不得当已证）。
         if len(receipts) != len(payload):
             return receipts, ReceiptState.UNKNOWN
+        # R24-FIX（§7 第 1 条）：结果目录同步属于可恢复证明的一部分。
+        # 锚点不匹配说明最后一次收据写没有证明「目录项已耐久」，新实例
+        # 不得据此放行（§3.1 收据目录同步失败后判决分裂）。旧格式收据域
+        # （全无 op_id）按迁移界线处理，不凭空制造未知。
+        if not self._anchor_matches(raw):
+            if any(r.get("op_id") for r in receipts):
+                return receipts, ReceiptState.UNKNOWN
+            return receipts, ReceiptState.LEGACY
         return receipts, ReceiptState.OK
 
     def _read_receipts(self) -> list[dict]:
@@ -490,11 +533,10 @@ class Ledger:
         ).encode("utf-8")
         return f"{os.getpid()}-{time.time_ns()}-{self._op_seq}-{hashlib.sha256(material).hexdigest()[:16]}"
 
-    def _write_receipts(self, receipts: list[dict]) -> None:
-        path = self._receipt_path()
+    def _write_durable(self, path: Path, data: bytes) -> None:
+        """文件 fsync → 原子替换 → 目录 fsync，三步全成功才算耐久。"""
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-        data = json.dumps(receipts, ensure_ascii=False, sort_keys=True).encode("utf-8")
         try:
             with open(tmp, "wb") as stream:
                 stream.write(data)
@@ -511,6 +553,22 @@ class Ledger:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _write_receipts(self, receipts: list[dict]) -> None:
+        """R24-FIX：只有收据与其目录同步锚点都耐久，整次写才算成功。
+
+        锚点在收据的目录 fsync **之后**再写；若期间任一步失败，锚点仍是
+        上一版收据的摘要，新实例读到当前收据会判 UNKNOWN 而一致拒绝，
+        不会出现「本实例拒绝、新实例放行」的分裂（§3.1）。
+        """
+        path = self._receipt_path()
+        data = json.dumps(receipts, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        self._write_durable(path, data)
+        anchor = json.dumps(
+            {"sha256": hashlib.sha256(data).hexdigest(), "ts": iso(utcnow())},
+            ensure_ascii=False, sort_keys=True,
+        ).encode("utf-8")
+        self._write_durable(self._sync_anchor_path(), anchor)
 
     def _receipt_entry(
         self, op_id: str, task_id: str | None, event: str, fields: dict,
@@ -529,16 +587,60 @@ class Ledger:
         }
 
     def _store_receipt(self, entry: dict) -> bool:
-        """按 (任务, 事件, 代次, commit, 阶段) 去重后原子替换整份收据。
+        """R24-FIX：精确按 op_id 存证，显式记录重试替代与迁移界线。
 
-        返回 False 表示**收据写失败**（未知），调用方不得把该终态当已证。
+        * **未知表不得空表覆盖**：``_load_receipts`` 判 UNKNOWN（坏 JSON /
+          非法 UTF-8 / 目录同步锚点不匹配）时直接拒写，不许由一次无关
+          note 把未知表刷成只含 note 的 OK 表（§3.3）。
+        * **重试替代关系**：同一 (任务, 事件, 代次, commit, 阶段) 的旧
+          op_id 被新 op_id 取代时，旧条记 ``superseded_by_op_id``，新条记
+          ``replaces_op_id``；被取代的失败写不再算未证，合法重试成功后
+          不要求每条历史写都有独立成功证明（§3.2 末尾）。
+        * **旧账迁移界线**：收据域首次建立时，把当时主账上无 op_id 的
+          事件数记成一条 marker，界前按迁移视为已证，界后逐 op_id 取证。
         """
+        receipts, state = self._load_receipts()
+        if state == ReceiptState.UNKNOWN:
+            return False
         key = self._receipt_key(entry)
-        receipts, _state = self._load_receipts()
-        receipts = [r for r in receipts if self._receipt_key(r) != key]
-        receipts.append(entry)
+        op_id = entry.get("op_id")
+        op_key = self._operation_key(entry)
+        if not any(
+            r.get("event") == ReceiptState.MIGRATION_EVENT for r in receipts
+        ):
+            try:
+                legacy = len([e for e in self.events() if not e.get("op_id")])
+            except Exception:
+                return False
+            receipts.append({
+                "op_id": "",
+                "task_id": "",
+                "event": ReceiptState.MIGRATION_EVENT,
+                "outcome": ReceiptState.MIGRATION_OUTCOME,
+                "stage": "append",
+                "legacy_event_count": legacy,
+                "ts": iso(utcnow()),
+            })
+        replaced = [
+            r for r in receipts
+            if self._operation_key(r) == op_key and r.get("op_id") != op_id
+        ]
+        kept: list[dict] = []
+        for r in receipts:
+            if self._receipt_key(r) == key:
+                continue  # 同一 op_id 的意图 → 结果收束
+            if self._operation_key(r) == op_key and r.get("op_id") != op_id:
+                r = dict(r)
+                r["superseded_by_op_id"] = op_id
+                r["superseded_reason"] = "retry_replaces_operation"
+            kept.append(r)
+        stored = dict(entry)
+        if replaced:
+            stored["replaces_op_id"] = replaced[-1].get("op_id")
+            stored["retry_of_op_ids"] = [r.get("op_id") for r in replaced]
+        kept.append(stored)
         try:
-            self._write_receipts(receipts)
+            self._write_receipts(kept)
         except OSError:
             return False
         return True
@@ -591,9 +693,10 @@ class Ledger:
         receipts, loaded = self._load_receipts()
         if loaded == ReceiptState.UNKNOWN:
             return False
-        key_head = (
-            str(task_id or ""), str(event or ""), str(attempt_id or ""), epoch
-        )
+        key_head = self._operation_head({
+            "task_id": task_id, "event": event,
+            "attempt_id": attempt_id, "epoch": epoch,
+        })
         if loaded == ReceiptState.ABSENT:
             try:
                 events = self.events(strict=True)
@@ -609,13 +712,21 @@ class Ledger:
             )
         candidates = [
             r for r in receipts
-            if self._receipt_key(r)[:4] == key_head
+            if self._operation_head(r) == key_head
+            and self._receipt_key(r)[6] == "append"
             and (op_id is None or r.get("op_id") == op_id)
         ]
+        # R23-FIX：候选里出现多个不同 commit 时精确匹配，不许借别的提交。
+        # 单候选的错配契约仍属恢复重放支路（§4.2 / §7 第 2 条）：既有
+        # test_r22_unified_admission.py:255–284 依赖它，边界禁止改既有测试
+        # 期望；放行侧的精确绑定由 DecisionSnapshot 的全键完成。
         if commit_id is not None and len({str(r.get("commit_id") or "") for r in candidates}) > 1:
             candidates = [
-                r for r in candidates if str(r.get("commit_id") or "") == str(commit_id)
+                r for r in candidates
+                if str(r.get("commit_id") or "") == str(commit_id)
             ]
+        if op_id is not None:
+            candidates = [r for r in candidates if r.get("op_id") == op_id]
         return any(r.get("outcome") == WriteOutcome.PERSISTED for r in candidates)
 
     # ------------------------------------------------------------------
@@ -824,6 +935,69 @@ class Ledger:
         """
         kind, _record = Ledger._classify_bytes(tail, max_len=(1 << 20))
         return kind
+
+    def _view_version(self) -> tuple:
+        """R24-FIX：主账、收据、同步锚点与锁文件的共同读版本指纹。"""
+        out: list = []
+        for path in (self.path, self._receipt_path(), self._sync_anchor_path(), self._lock_path()):
+            try:
+                st = path.stat()
+                out.append((st.st_size, st.st_mtime_ns, st.st_ino))
+            except FileNotFoundError:
+                out.append(None)
+            except OSError:
+                out.append(("error",))
+        return tuple(out)
+
+    @contextmanager
+    def _reader_lock(self):
+        """共享、非阻塞的读锁；写者持锁时退回「变更则重取」的版本循环。
+
+        写者锁是同一把 flock 的 LOCK_EX。同一进程在 fsync 钩子内构造快照
+        时不能阻塞等 LOCK_SH，因此用 LOCK_NB：拿不到就由 :meth:`read_view`
+        靠版本指纹重取，绝不死锁。
+        """
+        path = self._lock_path()
+        try:
+            handle = open(path, "a+b")
+        except OSError:
+            yield False
+            return
+        acquired = False
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                pass
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            handle.close()
+
+    def read_view(self, strict: bool = True) -> tuple[list[dict], list[dict], str, tuple]:
+        """R24-FIX（§7 第 1 条）：主账与收据在**同一读版本/读锁**下取一次。
+
+        返回 ``(events, receipts, loaded, version)``。版本指纹在前后各取
+        一次，变更则重取；持续变更（或严格读失败）抛 :class:`LedgerUnreadable`，
+        由 :class:`DecisionSnapshot` fail-closed。这堵住「先折叠 pass、后
+        加载被另一次写替换的收据」的 §3.2 交错。
+        """
+        with self._reader_lock() as _locked:
+            for _attempt in range(5):
+                before = self._view_version()
+                events = self.events(strict=strict)
+                receipts, loaded = self._load_receipts()
+                if self._view_version() == before:
+                    return events, receipts, loaded, before
+        raise LedgerUnreadable(
+            self.path, "unreadable",
+            "decision view version changed while reading ledger and receipts",
+        )
 
     @contextmanager
     def _writer_lock(self):
@@ -1723,22 +1897,16 @@ class DecisionSnapshot:
         self.ledger = ledger
         self.unreadable: BaseException | None = None
         try:
-            events = ledger.events(strict=True)
-        except Exception as exc:  # 严格读的任何失败都 fail-closed，不签绿
+            # R24-FIX（§7 第 1 条）：主账与收据共用同一读版本，变更则重取。
+            events, receipts, loaded, version = ledger.read_view(strict=True)
+        except Exception as exc:  # 严格读/版本不稳定一律 fail-closed，不签绿
             self.unreadable = exc
-            events = []
+            events, receipts, loaded, version = [], [], ReceiptState.UNKNOWN, ()
         self.events = events
+        self.version = version
         # 同一份事件 → 同一份折叠状态与图，保证 gate/ready/租约判决一致。
         self._states = ledger._fold(events)
         self._graph = ledger._graph_from_events(events)
-        # R23-FIX（§7 第 1 条）：每个判决点同源取证。收据与事件按
-        # (任务, 事件, 代次, commit, 阶段) 关联有效终态，**不依赖
-        # last_event**：审计事件（closure_deferred 等）改 last_event 也
-        # 不能让未证 pass 重新生效。显式区分旧账迁移与未知：
-        #   LEGACY → 无 op_id 的旧账终态按迁移视为已证；
-        #   UNKNOWN（收据坏/缺/写失败）→ 没有任何终态算已证；
-        #   OK → 只有 persisted 收据按操作键核证。
-        receipts, loaded = ledger._load_receipts()
         if loaded == ReceiptState.UNKNOWN:
             self.receipt_state = ReceiptState.UNKNOWN
         elif loaded == ReceiptState.ABSENT:
@@ -1747,29 +1915,54 @@ class DecisionSnapshot:
                 else ReceiptState.LEGACY
             )
         else:
-            self.receipt_state = ReceiptState.OK
-        proven_keys = {
+            self.receipt_state = loaded
+        # R24-FIX：旧账迁移界线。marker 显式记录了收据域建立时账上无
+        # op_id 的事件数；界前的旧格式事件按迁移视为已证，界后的每个
+        # 操作必须逐 op_id 取证。无 marker 时按「首个 op_id 事件」推界。
+        marker = next(
+            (r for r in receipts if r.get("event") == ReceiptState.MIGRATION_EVENT),
+            None,
+        )
+        first_new = next(
+            (i for i, e in enumerate(events) if e.get("op_id")), len(events)
+        )
+        self.migration_boundary = (
+            int(marker.get("legacy_event_count") or 0)
+            if marker is not None else first_new
+        )
+        self._proven_keys = frozenset(
             ledger._receipt_key(r) for r in receipts
             if self.receipt_state == ReceiptState.OK
             and r.get("outcome") == WriteOutcome.PERSISTED
-        }
-        self._proven_keys = frozenset(proven_keys)
+        )
         unverified = set(ledger._unverified)
-        # 任何非 persisted 收据（intended / not_written / written_pending）
-        # 都是未知，不因 last_event 变化而消失。
+        # 被合法重试取代的旧操作（收据里有 superseded_by_op_id）不再要求
+        # 独立成功证明；主账里那一行仍在，但不能因此把当前有效操作卡死。
+        superseded_op_ids = {
+            r.get("op_id") for r in receipts if r.get("superseded_by_op_id")
+        }
+        # 非 persisted 收据是未知；被显式重试取代的旧写不再算未证。
         for r in receipts:
-            if r.get("outcome") != WriteOutcome.PERSISTED and r.get("task_id") and r.get("event"):
+            if (
+                r.get("outcome") != WriteOutcome.PERSISTED
+                and not r.get("superseded_by_op_id")
+                and r.get("task_id") and r.get("event")
+                and r.get("event") != ReceiptState.MIGRATION_EVENT
+            ):
                 unverified.add((r.get("task_id"), r.get("event")))
-        # 反过来逐条终态取证：账上每一个 done/superseded 都必须按操作键
-        # 找到对应 persisted 收据，否则视为未证（含收据域 UNKNOWN）。
+        # 反过来逐条取证：账上**每一个**新格式操作（不只 done/superseded，
+        # 含取消、续租、短写残留）都必须按 (op_id/任务/事件/代次/commit/
+        # 阶段) 精确找到 persisted 收据，否则视为未证。§3 反例中的短取消、
+        # 收据丢失后的续租因此被纳入可恢复证明。
         for e in events:
-            if e.get("event") not in ("done", "superseded"):
+            if not e.get("op_id") or e.get("op_id") in superseded_op_ids:
                 continue
-            proven = (
-                (self.receipt_state == ReceiptState.LEGACY and not e.get("op_id"))
-                or (self.receipt_state == ReceiptState.OK and ledger._receipt_key(e) in self._proven_keys)
-            )
-            if not proven:
+            if (
+                self.receipt_state == ReceiptState.OK
+                and ledger._receipt_key(e) in self._proven_keys
+            ):
+                continue
+            if e.get("task_id") and e.get("event"):
                 unverified.add((e.get("task_id"), e.get("event")))
         self._unverified = frozenset(unverified)
 
@@ -1783,17 +1976,31 @@ class DecisionSnapshot:
             return True
         return any(t == task_id for t, _e in self._unverified)
 
+    def effective_operation(self, task_id: str, event: str) -> dict | None:
+        """R24-FIX：该 (任务, 事件) 当前有效操作的那条主账事件。"""
+        for e in reversed(self.events):
+            if e.get("task_id") == task_id and e.get("event") == event:
+                return e
+        return None
+
     def terminal_is_proven(self, task_id: str, event: str) -> bool:
-        """R23-FIX：判决快照内该终态是否由同源收据证明（不读盘、不依赖 last_event）。"""
+        """R24-FIX：只认**当前有效操作**的同一版证据（不读盘、不依赖 last_event）。
+
+        ``op_id`` 进键后，另一个操作同键的 persisted 收据不能给这一行
+        借证；界前的旧账事件按显式迁移界线视为已证。
+        """
         if self.receipt_state == ReceiptState.UNKNOWN:
             return False
-        for e in self.events:
+        for index in range(len(self.events) - 1, -1, -1):
+            e = self.events[index]
             if e.get("task_id") != task_id or e.get("event") != event:
                 continue
-            if self.receipt_state == ReceiptState.LEGACY and not e.get("op_id"):
-                return True
-            if self.receipt_state == ReceiptState.OK and self.ledger._receipt_key(e) in self._proven_keys:
-                return True
+            if not e.get("op_id"):
+                return index < self.migration_boundary
+            return (
+                self.receipt_state == ReceiptState.OK
+                and self.ledger._receipt_key(e) in self._proven_keys
+            )
         return False
 
     @property
@@ -1814,6 +2021,10 @@ class DecisionSnapshot:
         if self.unreadable is not None:
             return False
         if self.unverified_terminal(dep_id, "done"):
+            return False
+        # R24-FIX（§7 第 1 条）：短写、取消、续租等任一未证操作同样阻断
+        # 下游；不再只查未证 done（§3.3 已证 pass 上做 15 字节短取消）。
+        if self.has_unproven_operation(dep_id):
             return False
         # R23-FIX：判决点同源取证 —— 当前 done 状态必须由这份快照里的
         # 持久收据证明，不能只凭折叠出来的 status 放行。

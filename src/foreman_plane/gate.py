@@ -193,6 +193,17 @@ def evaluate_gate(
                 missing=[dep],
                 notes=[f"dependency {dep} did not pass artefact acceptance"],
             )
+        # R24-FIX（§7 第 1 条）：gate 与依赖/ready/租约走**同一判决谓词**。
+        # 上面的规则只负责诊断原因；最终是否放行由这份快照的
+        # ``is_dependency_satisfied`` 统一裁定（含 op_id 精确取证、当前有效
+        # 操作、短写/取消/续租等未证操作），不再自行另立一套条件。
+        if not snapshot.is_dependency_satisfied(dep):
+            return GateDecision(
+                allowed=False,
+                reason="dependency_pending",
+                missing=[dep],
+                notes=[f"dependency {dep} has no proof for its effective operation"],
+            )
 
     # 5. soft dependencies
     pending = False
