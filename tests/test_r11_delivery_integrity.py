@@ -197,6 +197,20 @@ class ExclusionSetTests(_Case):
         pkg = self.production / "pkg"
         pkg.mkdir(parents=True, exist_ok=True)
         (pkg / "keep.txt").write_text("KEEP\n", encoding="utf-8")
+        # R18-FIX (R17-EVAL §6-1 第 1 条「目录逐项同门禁」) — 目录里的
+        # **每个子项**现在都和单文件走同一道来源门禁：这一批没有自己
+        # 产出、又没有已接受版本的子项，不能被签进这一代的清单。所以
+        # 现成的 ``keep.txt`` 需要运营方**显式授权**它的首次使用
+        # （home settings 的 ``first_use_allow``）—— 这正是这条规则要
+        # 求的：以前整目录子项免检，预置的字节（``STOLEN``）能被签进
+        # 清单并满足下游依赖（R17-EVAL §3.1 的完整误放行链）。
+        #
+        # 这里只补**夹具**（运营方的授权），断言一个字没改：这条用例
+        # 验的是「嵌套的主交付物能走到 done」。
+        (self.home / "settings.json").write_text(
+            json.dumps({"first_use_allow": [str(pkg / "keep.txt")]}),
+            encoding="utf-8",
+        )
         final = pkg / "report.md"
         receipt = dispatcher.dispatch(
             self.card(f"{final}::contains=GOOD", writable=[str(pkg)]),

@@ -387,11 +387,73 @@ class Ledger:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        # R18-FIX (R17-EVAL §6-1 第 1 条「坏尾先隔离修复再追加」) —
+        # 追加之前先处理**半写的尾行**：一次崩掉的 append 留下的尾巴
+        # 没有换行，直接往后追加会把新记录粘在那条坏尾巴后面，把一个
+        # 「可容忍的坏尾」变成一条「损坏的行」。尾巴先**隔离**（挪进
+        # 旁挂的 quarantine 文件），账本被修到只剩完整的记录，再追加。
+        self._isolate_open_tail()
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()
             os.fsync(handle.fileno())
         return record
+
+    # ------------------------------------------------------------------
+    # repairing a half written tail (R18-FIX)
+    # ------------------------------------------------------------------
+    def quarantine_path(self) -> Path:
+        """The sidecar that keeps the isolated half written tails."""
+        return self.path.with_name(self.path.name + ".quarantine")
+
+    def _isolate_open_tail(self) -> str | None:
+        """Move a half written tail out of the ledger, then truncate it.
+
+        A ledger whose last line has **no** newline is the tail of an
+        append that was interrupted (the writer died between the write
+        and the fsync, or the machine went down).  Such a tail is not a
+        record: it must never be glued to the next record.
+
+        The tail is **isolated**: it is appended to the quarantine
+        sidecar (evidence, never a record) and the ledger is truncated to
+        its last complete line.  Returns the quarantine path when a tail
+        was isolated, ``None`` when there was nothing to repair.
+        """
+        try:
+            if not self.path.exists():
+                return None
+            if self.path.stat().st_size == 0:
+                return None
+            with open(self.path, "rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                last = handle.read(1)
+            if last == b"\n":
+                return None
+            data = self.path.read_bytes()
+        except OSError:
+            return None
+        cut = data.rfind(b"\n")
+        tail = data[cut + 1:] if cut >= 0 else data
+        head = data[: cut + 1] if cut >= 0 else b""
+        if not tail.strip():
+            # a tail of whitespace only — nothing worth keeping, but the
+            # ledger still has to be repaired.
+            tail = b""
+        quarantine = self.quarantine_path()
+        try:
+            quarantine.parent.mkdir(parents=True, exist_ok=True)
+            if tail:
+                with open(quarantine, "ab") as handle:
+                    handle.write(tail if tail.endswith(b"\n") else tail + b"\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            with open(self.path, "wb") as handle:
+                handle.write(head)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            return None
+        return str(quarantine)
 
     # ------------------------------------------------------------------
     # reading
@@ -437,7 +499,13 @@ class Ledger:
                 ) from exc
             return []
         out: list[dict] = []
-        lines = raw.splitlines()
+        # R18-FIX (R17-EVAL §6-1 第 1 条「读账按 JSONL 真实行界处理」) —
+        # JSONL 的行界**只有** ``\n``。``str.splitlines()`` 还在
+        # U+2028 / U+0085 / U+000B 这些 Unicode 行分隔符上断开：一段
+        # 合法的 JSON 字符串（notes 里带 U+2028）因此被切成两半，整条
+        # 记录被当成**坏行**，严格读直接报 ``ledger_corrupt``
+        # （R17-EVAL §3.2 第 3 条的新回归）。
+        lines = raw.split("\n")
         last = len(lines) - 1
         # the file does not end with a newline -> the last line may be a
         # half-written tail (a crash during the append) and stays tolerated.

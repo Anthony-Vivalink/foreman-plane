@@ -78,6 +78,13 @@ CONTROL_DIRNAME = "_control"
 #: Sub directory that holds the pre-run snapshot of the final targets.
 SNAPSHOT_DIRNAME = "snapshot"
 
+#: R18-FIX — how long a ``prepared`` batch isolation mark stays valid
+#: (seconds).  The window between the mark and the switch is the copy
+#: time of the batch (seconds); a mark that is much older belongs to a
+#: batch that died before the switch and must not block the resource
+#: forever.
+BATCH_ISOLATION_TTL = 1800.0
+
 #: Sub directory that holds the bytes of a rejected (unauthorised) write.
 REJECT_DIRNAME = "rejected"
 
@@ -1477,12 +1484,141 @@ class Isolation:
     # ------------------------------------------------------------------
     # the seeded copies (the body must be able to *read* the current state)
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # the cross-task batch isolation (R18-FIX)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _batch_isolation_path(directory: Path, finals: list[str]) -> Path:
+        """The marker of one batch, named after the resources it switches."""
+        key = hashlib.sha256(
+            "\n".join(sorted(set(str(item) for item in finals))).encode("utf-8")
+        ).hexdigest()[:24]
+        return Path(directory) / f"{key}.json"
+
+    def _write_batch_isolation(
+        self,
+        directory: Path,
+        meta: dict | None,
+        finals: list[str],
+    ) -> Path | None:
+        """Persist the isolation of one batch **before** the switch.
+
+        R18-FIX (R17-EVAL §6-1 第 1 条「切换前持久化跨任务可见的整批隔
+        离」) — 提交日志（journal）是**按任务**存放的：另一个任务在
+        seed 之前看不见「这一批正在切换这些资源」，于是它可以读到这一
+        批正在写的现物，并把失败批次旁边的旁件签进自己的清单
+        （R17-EVAL §3.1 的第二条误放行链）。
+
+        这份标记写在**共享的目录**里（foreman home 之下），因此对所有
+        任务可见；它在第一次 ``os.replace`` **之前**落盘，并且是**整
+        批**的（这一批要切换的全部资源）。
+        """
+        try:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        path = self._batch_isolation_path(Path(directory), finals)
+        payload = {
+            "version": 1,
+            "phase": "prepared",
+            "meta": dict(meta or {}),
+            "finals": sorted(set(str(item) for item in finals)),
+            "written_at": time.time(),
+        }
+        try:
+            self._write_journal(path, payload)
+        except OSError:
+            return None
+        return path
+
+    @staticmethod
+    def _set_batch_isolation_phase(path: Path | None, phase: str) -> None:
+        """Mark the isolation of a batch as committed (or remove it)."""
+        if path is None:
+            return
+        target = Path(path)
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        if phase == "committed":
+            payload["phase"] = "committed"
+            payload["committed_at"] = time.time()
+            try:
+                data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode(
+                    "utf-8"
+                )
+                tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+                with open(tmp, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, target)
+            except OSError:
+                pass
+            return
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _batch_isolation_blocks(directory: Path | str | None, final: str) -> str | None:
+        """Is this resource inside a batch that is currently switching?
+
+        The markers of the *other* tasks are the ones that matter: the
+        batch of this attempt is not written yet when it seeds.
+
+        A marker whose batch died before the switch would block the
+        resource forever, so a ``prepared`` mark that is older than
+        ``BATCH_ISOLATION_TTL`` seconds is **stale** and is cleaned up
+        (the refusal is always the safe side, but a permanent refusal
+        is not a decision).
+        """
+        if directory is None:
+            return None
+        try:
+            entries = sorted(Path(directory).glob("*.json"))
+        except OSError:
+            return None
+        now = time.time()
+        for entry in entries:
+            try:
+                payload = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("phase") or "") != "prepared":
+                continue
+            written_at = payload.get("written_at")
+            if isinstance(written_at, (int, float)) and (
+                now - float(written_at) > BATCH_ISOLATION_TTL
+            ):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            for item in payload.get("finals") or []:
+                try:
+                    if _is_under(str(item), str(final)) or _is_under(
+                        str(final), str(item)
+                    ):
+                        return entry.name
+                except (TypeError, ValueError):
+                    continue
+        return None
+
     def seed(
         self,
         write_set: WriteSet,
         skip: Iterable[str] = (),
         untrusted: dict[str, str] | None = None,
         snapshot: dict[str, dict] | None = None,
+        batch_isolation_dir: str | os.PathLike[str] | None = None,
     ) -> dict[str, str]:
         """Copy the current content of the final targets into the isolation.
 
@@ -1530,6 +1666,29 @@ class Isolation:
                     {
                         "final": target.final,
                         "reason": untrusted_map.get(target.final) or "unproven",
+                    }
+                )
+                continue
+            # R18-FIX (R17-EVAL §6-1 第 1 条「切换前持久化跨任务可见的
+            # 整批隔离」) — 另一个任务正在切换的资源**不 seed**：这一批
+            # 若把「正在被别人写的现物」当成自己的基线，就会把别人的
+            # 字节签进自己的清单（§3.1 的第二条误放行链）。阻断是
+            # **整批**的：批次里的任何一个资源被别的批次占住，这一批就
+            # 不能 seed 那一个资源。
+            blocked_by = self._batch_isolation_blocks(batch_isolation_dir, target.final)
+            if blocked_by:
+                self.seed_skipped.append(
+                    {
+                        "final": target.final,
+                        "reason": "batch_isolated",
+                        "marker": blocked_by,
+                    }
+                )
+                self.seed_errors.append(
+                    {
+                        "final": target.final,
+                        "error": "batch_isolated",
+                        "marker": blocked_by,
                     }
                 )
                 continue
@@ -2310,6 +2469,7 @@ class Isolation:
         frozen: dict[str, dict] | None = None,
         journal_path: str | os.PathLike[str] | None = None,
         journal_meta: dict | None = None,
+        batch_isolation_dir: str | os.PathLike[str] | None = None,
         keep_journal: bool = False,
         authorize: "Callable[[], tuple[bool, str]] | None" = None,
         trusted: dict[str, dict] | None = None,
@@ -2561,16 +2721,25 @@ class Isolation:
                         "kind": "dir",
                         "exists": final.is_dir() or bool(files),
                         "files": files,
+                        # R18-FIX — 把**排除项**（嵌套的显式目标）也写进
+                        # 清单：恢复路径要按**同一套**规则核对现物（完整
+                        # 受管集合），它必须知道哪些路径本来就不在受管
+                        # 范围里。
+                        "excluded": sorted(excluded),
                     }
                     # R17-FIX (§6-1 第 2 条) — 目录资源按**子项**核对来源：
                     # 这一批没有自己产出、又没有已接受版本的那些子项，
                     # 不能被签进这一代的清单。
                     #
-                    # 只有**卡片点名交付的资源**受这道门：一个「整目录」
-                    # 目标（``scope``）的子项是那个目录的**既有内容**，
-                    # 它们随目录一起继承（签的是快照里核对过的那一版），
-                    # 不算「这一批假装交付」。
-                    for rel, sha in (files.items() if not target.scope else ()):
+                    # R18-FIX (R17-EVAL §6-1 第 1 条「目录逐项同门禁」) —
+                    # 这道门**不再给「整目录」目标（``scope``）免检**：旧
+                    # 实现写的是 ``files.items() if not target.scope else
+                    # ()``，于是一个声明过的现成目录里的每个子项都跳过
+                    # 来源核对 —— 预置在目录里的字节（``STOLEN``）就能
+                    # 被签进这一代的清单，而这一批其实什么都没交付
+                    # （R17-EVAL §3.1 的完整误放行链）。目录的每个子项
+                    # 现在都和单文件走同一道门。
+                    for rel, sha in files.items():
                         item_raw = os.path.join(target.final, rel)
                         item_path = _canonical(item_raw)
                         seed_sha = seeded.get(f"{target.staged}::{rel}")
@@ -2893,6 +3062,34 @@ class Isolation:
                 )
                 return []
 
+        # R18-FIX (R17-EVAL §6-1 第 1 条「切换前持久化跨任务可见的整批隔
+        # 离」) — 在**第一次 os.replace 之前**把这一批要切换的全部资源
+        # 写进一份**跨任务可见**的标记（放在 foreman home 下的共享目录
+        # 里，而不是按任务存放的提交日志里）。别的任务在 seed 之前能看
+        # 到这份标记，于是不会把「这一批正在写的现物」当成自己的基线
+        # （R17-EVAL §3.1 的第二条误放行链）。
+        #
+        # 标记写不成功 = 隔离不成立 = **不切换**（fail closed）。
+        isolation_marker: Path | None = None
+        if batch_isolation_dir is not None:
+            isolation_marker = self._write_batch_isolation(
+                Path(batch_isolation_dir),
+                journal_meta,
+                [str(dst) for _tmp, dst, _data, _rel in pending],
+            )
+            if isolation_marker is None:
+                for tmp, _dst, _data, _rel in pending:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if jpath is not None:
+                    self.discard_journal(jpath)
+                self.publish_errors.append(
+                    {"final": "", "error": "batch_isolation_write_failed"}
+                )
+                return []
+
         # R9-FIX (§3.3) — re-check the authority at the **switch point**,
         # after all the slow copies/tmp writes, immediately before the
         # first os.replace.  A revoked lease cannot publish.
@@ -2909,6 +3106,9 @@ class Isolation:
                         pass
                 if jpath is not None:
                     self.discard_journal(jpath)
+                # R18-FIX — 这一批没有切换：隔离标记必须一起撤销，
+                # 否则别的任务会被一个**已经不切换**的批次挡住。
+                self._set_batch_isolation_phase(isolation_marker, "aborted")
                 self.publish_errors.append(
                     {"final": "", "error": f"authorization_lost:{auth_reason}"}
                 )
@@ -2990,6 +3190,8 @@ class Isolation:
                     pass
             if jpath is not None and not rollback_errors:
                 self.discard_journal(jpath)
+            # R18-FIX — 切换失败：隔离标记一起撤销（这一批没有切换）。
+            self._set_batch_isolation_phase(isolation_marker, "aborted")
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return []
@@ -3000,7 +3202,12 @@ class Isolation:
                     {"final": str(jpath), "error": "journal_unlink_failed"}
                 )
                 rollback()
+                self._set_batch_isolation_phase(isolation_marker, "aborted")
                 return []
+
+        # R18-FIX — 这一批切换完成：把隔离标记标成 committed（保留为
+        # 证据，不再挡住别的任务）。
+        self._set_batch_isolation_phase(isolation_marker, "committed")
 
         # R9-FIX (§3.1) — the expected manifest is the one computed from
         # the published bytes **before** the switch.  It is never rebuilt

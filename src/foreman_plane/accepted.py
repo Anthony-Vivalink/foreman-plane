@@ -134,6 +134,11 @@ class AcceptedRegistry:
         self.revoked: set[str] = set()
         # (event index, final, commit id) of every accepted write
         self.writes: list[tuple[int, str, str | None]] = []
+        # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) —
+        # (event index, **子项路径**, commit id)：每一次写入的**子项身份**。
+        # 父目录的一次登记能消掉**它自己写过的那个子项**上的标记，别的
+        # 子项不动（R17-EVAL §4.5 的边界不变）。
+        self.item_writes: list[tuple[int, str, str | None]] = []
         # R16-FIX (R15-EVAL §6-1「提交清单完整持久化后一次生效」) —
         # commit id -> the finals whose **complete** manifest already landed
         # in one of its events.  The detail events of the same commit are
@@ -242,6 +247,14 @@ class AcceptedRegistry:
         entry = self._make_entry(final, rel, record, index)
         self._push(final, rel, entry)
         self.writes.append((index, final, record.get("commit_id")))
+        # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) — 这次
+        # 写入**子项身份**也记下来：一条 ``accepted_version`` 写的是
+        # 「这个子项的字节被这个提交接受了」。父目录的一次登记因此能消掉
+        # **它自己写过的那个子项**上的标记（干净后继），但消不掉**别的**
+        # 子项上的标记（R17-EVAL §4.5 的边界不变）。
+        self.item_writes.append(
+            (index, _item_path(final, rel), record.get("commit_id"))
+        )
 
     def _apply_generation(self, record: dict, index: int) -> None:
         """Apply the **complete manifest** of one generation.
@@ -327,6 +340,14 @@ class AcceptedRegistry:
             }
         )
         self.writes.append((index, final, record.get("commit_id")))
+        # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) — 这一代
+        # 写过的**每一个子项**（含删除项）都按子项身份记一笔。
+        for rel, entry in written.items():
+            item_path = str(entry.get("item_path") or "")
+            if item_path:
+                self.item_writes.append(
+                    (index, item_path, record.get("commit_id"))
+                )
 
     def _deleted_items(
         self,
@@ -352,6 +373,15 @@ class AcceptedRegistry:
         The root itself is a deletion candidate only for a **file**
         resource (a file is its own item); a directory root is not an
         item of its own manifest.
+
+        R18-FIX (R17-EVAL §3.2 第 1 条「旧文件证明复活」) — **换型**
+        也是删除：同一个路径先是文件（a1 接受 ``aux.md=GOOD``），后来
+        变成**目录**（a2 接受空目录 ``aux.md``），那么 a1 的那份文件证明
+        在 a2 就不再成立 —— 路径已经不是那个文件了。旧实现只按
+        ``final.rstrip("/") + "/"`` 前缀找子项，文件根本身（``rel=""``）
+        落在这个前缀**之外**，于是它永远不会被记成删除：登记簿仍报着
+        a1 的摘要，a3 把旧字节放回去就能被当成「已证明」签进清单
+        （R17-EVAL §3.2 的第一个新回归）。
         """
         candidates: list[str] = []
         written_paths = {
@@ -361,6 +391,14 @@ class AcceptedRegistry:
         paths = [path for path in self.item_versions if path.startswith(prefix)]
         if kind == "file" and final in self.item_versions:
             paths.append(final)
+        elif kind == "dir" and final in self.item_versions:
+            # R18-FIX (R17-EVAL §3.2 第 1 条) — **换型**：这一代把这条
+            # 路径声明成**目录**，而之前它是一个**文件**（rel 为空的
+            # 根项）—— 那个文件的版本就此作废（记成删除）。
+            root_versions = self.item_versions.get(final) or []
+            root_latest = root_versions[-1] if root_versions else None
+            if root_latest is not None and str(root_latest.get("rel") or "") == "":
+                paths.append(final)
         for item_path in sorted(set(paths)):
             if item_path in written_paths:
                 continue
@@ -502,6 +540,22 @@ class AcceptedRegistry:
             if str(written_commit or "") in self.revoked:
                 continue
             if final_key != key:
+                continue
+            return True
+        # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) — 父目录
+        # 的一次登记能消掉**它自己写过的那个子项**上的标记：那一代确实
+        # 产出了那个子项的字节（干净后继）。**别的**子项消不掉
+        # （R17-EVAL §4.5 的边界不变）。
+        for event_index, item_key, written_commit in self.item_writes:
+            if event_index <= index:
+                continue
+            if until is not None and event_index >= int(until):
+                continue
+            if str(written_commit or "") != str(commit_id):
+                continue
+            if str(written_commit or "") in self.revoked:
+                continue
+            if item_key != key:
                 continue
             return True
         return False

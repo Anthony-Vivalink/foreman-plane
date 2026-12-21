@@ -2081,6 +2081,10 @@ class Dispatcher:
                     # 快照里那份已经被提交端校验过的副本，而不是现物上的
                     # 第二次读取（两次读取之间现物可能已被换掉）。
                     snapshot=isolation_snapshot,
+                    # R18-FIX (R17-EVAL §6-1 第 1 条) — seed 之前先看
+                    # **别的**批次正在切换哪些资源：正在被切换的资源不
+                    # seed（否则会把别人正在写的字节当成自己的基线）。
+                    batch_isolation_dir=self._batch_isolation_dir(),
                 )
                 body_task_text = isolation.rewrite(task_text, write_set)
                 isolation_fields: dict[str, Any] = {
@@ -2289,13 +2293,22 @@ class Dispatcher:
                     commit_superseded_reason = str(
                         values.get("commit_reason") or ""
                     )
-                elif commit_state in ("failed", "rejected"):
+                elif commit_state in ("failed", "rejected", "unproven"):
                     acceptance_ok = False
                     verdict = "fail"
                     if commit_state == "failed":
                         commit_failed_note = (
                             f"the commit failed ({values.get('commit_reason')}) — "
                             "the attempt did not write the final target"
+                        )
+                    elif commit_state == "unproven":
+                        # R18-FIX — 字节已经切换，但闭合时**读账失败**：这一代
+                        # **没有**登记（缺证即停），所以不能签绿色终态。
+                        commit_failed_note = (
+                            f"the commit could not be closed "
+                            f"({values.get('commit_reason')}) — the published "
+                            "bytes are not registered as an accepted version "
+                            "and the attempt is not green"
                         )
                     else:
                         commit_failed_note = (
@@ -2322,7 +2335,7 @@ class Dispatcher:
                         "this task was accepted"
                     )
                 alert_acceptance = acceptance
-                if commit_state in ("failed", "rejected") and not commit_superseded_reason:
+                if commit_state in ("failed", "rejected", "unproven") and not commit_superseded_reason:
                     alert_acceptance = replace(acceptance, ok=False)
                 superseded, superseded_reason = self._superseded(
                     card.task_id, epoch
@@ -2620,6 +2633,16 @@ class Dispatcher:
         key = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:24]
         return Path(self.config.home) / "pending-closures" / f"{key}.json"
 
+    def _batch_isolation_dir(self) -> Path:
+        """R18-FIX — the **shared** directory of the batch isolation marks.
+
+        The commit journal of a task lives under ``home/commits`` and is
+        therefore invisible to the other tasks; the isolation of a batch
+        has to be visible to *all* of them, so the marks live in their
+        own shared directory under the foreman home.
+        """
+        return Path(self.config.home) / "batch-isolation"
+
     def _write_pending_closure(
         self,
         task_id: str,
@@ -2761,49 +2784,74 @@ class Dispatcher:
         except Exception:
             pass
 
+    def _validate_published_manifest(self, manifest: dict[str, Any]) -> list[str]:
+        """R18-FIX — ONE validation set for every closure path.
+
+        R17-EVAL §6-1 第 1 条「常规/日志/挂起三条路径共用一套校验集」：
+        正常路径、提交日志恢复路径、挂起回执恢复路径以前各问各的：
+        正常路径（``_observe_targets``）核对**完整受管集合**（多一个
+        文件也算不符），恢复路径（``_verify_published_bytes``）只核对
+        **清单里列出的那几个文件** —— 于是恢复路径上「清单之外的额
+        外文件」被忽略（§3.3 的第一条误放行链）。
+
+        这一份校验集包含：**存在性**、**类型**（文件还是目录）、**完整
+        受管集合**（一个不多一个不少）、**摘要**、以及目录的排除项
+        （嵌套的显式目标本来就不在受管范围里）。三条路径都用它。
+        """
+        problems: list[str] = []
+        for final, entry in (manifest or {}).items():
+            if not isinstance(entry, dict):
+                problems.append(str(final))
+                continue
+            kind = entry.get("kind")
+            path = Path(str(final))
+            if kind == "dir":
+                if not path.is_dir():
+                    problems.append(str(final))
+                    continue
+                excluded = {str(item) for item in (entry.get("excluded") or [])}
+                current = Isolation._tree_manifest(
+                    path, final_root=str(final), excluded=excluded
+                )
+                expected_files = {
+                    str(rel): str(digest)
+                    for rel, digest in (entry.get("files") or {}).items()
+                }
+                if current == expected_files:
+                    continue
+                for rel, digest in expected_files.items():
+                    if current.get(rel) != digest:
+                        problems.append(str(path / rel))
+                for rel in current:
+                    if rel not in expected_files:
+                        problems.append(str(path / rel))
+                continue
+            if entry.get("exists"):
+                if not path.is_file():
+                    problems.append(str(final))
+                    continue
+                try:
+                    current = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError:
+                    current = None
+                if current != entry.get("sha256"):
+                    problems.append(str(final))
+            elif path.exists() or path.is_symlink():
+                problems.append(str(final))
+        return problems
+
     def _verify_published_bytes(self, manifest: dict[str, Any]) -> list[str]:
         """R11-FIX (§3.4) — do the live bytes still match the manifest?
 
         A closure may only be written while the production tree still
         carries the bytes the manifest vouched for.  A target that was
         replaced in the meantime is reported, not closed.
+
+        R18-FIX — the check is now the **shared** validation set
+        (``_validate_published_manifest``): the complete managed set,
+        not only the files the manifest happens to list.
         """
-        mismatched: list[str] = []
-        for final, entry in (manifest or {}).items():
-            if not isinstance(entry, dict):
-                mismatched.append(str(final))
-                continue
-            kind = entry.get("kind")
-            path = Path(str(final))
-            if kind == "dir":
-                files = entry.get("files") or {}
-                for rel, digest in files.items():
-                    target = path / str(rel)
-                    try:
-                        current = (
-                            hashlib.sha256(target.read_bytes()).hexdigest()
-                            if target.is_file()
-                            else None
-                        )
-                    except OSError:
-                        current = None
-                    if current != digest:
-                        mismatched.append(str(target))
-                continue
-            if entry.get("exists"):
-                try:
-                    current = (
-                        hashlib.sha256(path.read_bytes()).hexdigest()
-                        if path.is_file()
-                        else None
-                    )
-                except OSError:
-                    current = None
-                if current != entry.get("sha256"):
-                    mismatched.append(str(final))
-            elif path.exists() or path.is_symlink():
-                mismatched.append(str(final))
-        return mismatched
+        return self._validate_published_manifest(manifest)
 
     def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> None:
         """Close published versions whose terminal receipt was lost."""
@@ -2853,10 +2901,21 @@ class Dispatcher:
         except Exception:
             already = False
         if already:
-            # R17-FIX (§6-1 第 5 条) — 回执在，但登记可能还没有（旧版
-            # 恢复路径只补回执）。登记是幂等的：补一次，让「回执 ⇒ 已
-            # 登记」重新成立。
-            self._close_recovered_commit(
+            # R18-FIX (R17-EVAL §6-1 第 1 条「三条路径共用一套校验集」)
+            # — 回执在，但登记可能还没有（旧版恢复路径只补回执）。登记
+            # 是幂等的：补一次，让「回执 ⇒ 已登记」重新成立。
+            #
+            # 但**先核对现物**：这一条分支以前**不核对**就登记并清掉
+            # 新标记 —— 现物已经被换掉（旧挂起记录 + 同代回执 + 重新标
+            # 记）时，它照样把新版本登记成已接受、并把新标记清掉
+            # （R17-EVAL §3.3 的第二条误放行链）。三条路径现在问同一
+            # 个问题：现物还是不是这份清单担保的那一版？不是就**挂起**
+            # （不登记、不消标、不清挂起记录）。
+            mismatched = self._validate_published_manifest(record.get("manifest") or {})
+            if mismatched:
+                self._defer_closure(task_id, "published_version_changed", actor, record)
+                return
+            closed = self._close_recovered_commit(
                 task_id,
                 attempt_id,
                 epoch,
@@ -2865,6 +2924,11 @@ class Dispatcher:
                 str(commit_id),
                 actor=actor,
             )
+            if not closed:
+                # R18-FIX — 闭合时读账失败 = 缺证：这一代**没有**登记，
+                # 也不能签出绿色终态。挂起（记录留着，下次再试），不消标。
+                self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
+                return
             self._clear_pending_closure(task_id)
             return
         # R11-FIX (§3.4) — the published bytes must still be the ones the
@@ -2912,7 +2976,7 @@ class Dispatcher:
         # 只写 ``done``，登记（``accepted_version``）和消标
         # （``final_proven``）都丢了 —— 这一批的字节就没有成为已接受的
         # 版本（R16-EVAL §4.3）。
-        self._close_recovered_commit(
+        closed = self._close_recovered_commit(
             task_id,
             attempt_id,
             epoch,
@@ -2921,6 +2985,10 @@ class Dispatcher:
             str(commit_id),
             actor=actor,
         )
+        if not closed:
+            # R18-FIX — 闭合时读账失败 = 缺证：不写绿色终态，挂起。
+            self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
+            return
         superseded, reason = self._superseded(task_id, epoch) if epoch is not None else (False, None)
         raw_verdict = str(evidence.get("raw_verdict") or "pass")
         acceptance_ok = evidence.get("acceptance_ok")
@@ -3001,7 +3069,7 @@ class Dispatcher:
         # R17-FIX (R16-EVAL §6-1 第 5 条) — 恢复路径和正常路径共用
         # **登记**与**消标**：这一批的字节要成为已接受的版本，隔离标
         # 记也要被消掉。旧实现只补回执，登记和消标都丢了。
-        self._close_recovered_commit(
+        closed = self._close_recovered_commit(
             task_id,
             attempt_id,
             epoch,
@@ -3010,6 +3078,13 @@ class Dispatcher:
             str(commit_id),
             actor=actor,
         )
+        if not closed:
+            # R18-FIX — 闭合时读账失败 = 缺证：提交日志**留着**（下一次
+            # 恢复再试），不写绿色终态。
+            self._defer_closure(
+                task_id, "ledger_unreadable_at_closure", actor, entry
+            )
+            return
         if self._write_pending_closure(
             task_id, attempt_id, epoch, commit_id, version, manifest, evidence=evidence
         ):
@@ -3565,6 +3640,10 @@ class Dispatcher:
                 seeded=seeded,
                 frozen=frozen,
                 journal_path=journal_path,
+                # R18-FIX (R17-EVAL §6-1 第 1 条) — 这一批的隔离标记写在
+                # **共享**目录里（跨任务可见），别的任务在 seed 之前就能
+                # 看见「这一批正在切换这些资源」。
+                batch_isolation_dir=self._batch_isolation_dir(),
                 trusted=trusted_copies,
                 # R14-FIX-B (§5-1) — 整批冻结的前提：清单里不能出现
                 # **来源无法证明**的现物；切换时必须核对被检查过的那一版。
@@ -3924,7 +4003,7 @@ class Dispatcher:
             # 化、journal 已标记 committed。只有这一刻，这一批的字节才
             # 是「最近已接受的不可变版本」，也只有这一刻才可以消掉
             # 「未证明」的隔离标记。
-            self._close_accepted_version(
+            registered = self._close_accepted_version(
                 card.task_id,
                 attempt_id,
                 epoch,
@@ -3933,6 +4012,17 @@ class Dispatcher:
                 commit_id=commit_id,
                 actor=actor,
             )
+            if not registered:
+                # R18-FIX (R17-EVAL §6-1「闭合读账失败一律不放行」) — 字节
+                # 已经切换，但闭合时**读账失败**：这一代**没有**登记成
+                # 已接受的版本（缺证即停），所以不能签绿色终态 —— 终态
+                # 记为 ``unproven``（不是成功），下一代仍可重来。
+                fields.update(
+                    {
+                        "commit": "unproven",
+                        "commit_reason": "ledger_unreadable_at_closure",
+                    }
+                )
             return finish(fields)
 
     # ------------------------------------------------------------------
@@ -4312,7 +4402,7 @@ class Dispatcher:
         *,
         commit_id: str | None,
         actor: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Write the **accepted version** of every final of a closed commit.
 
         R15-FIX (R14-EVAL §6-1) — 只有走到这一步的提交才算「闭合」：
@@ -4328,7 +4418,37 @@ class Dispatcher:
         没有 commit 绑定的消标不认（见 ``_unproven_finals``）。
         """
         if not commit_id:
-            return
+            return False
+        # R18-FIX (R17-EVAL §6-1 第 1 条「闭合读账失败一律不放行」) —
+        # 闭合这一步要读账两次：一次为了**幂等**（这一批是不是已经登
+        # 记过），一次为了**消标**（哪些标记可以消）。旧实现把这两个
+        # 错误都丢掉了（``_error`` 没被用）：读账失败时照样登记、照样
+        # 签出绿色终态 —— 「读不到」被当成了「没有历史」
+        # （R17-EVAL §3.3 的第三条误放行链）。
+        #
+        # 现在：**一次**严格读账（登记簿和标记来自同一次读，与 R16 的
+        # 「一次一致读账」一致），读不出来就**不登记、不消标、不签绿
+        # 色终态**，把这一批停在这里（缺证即停）。
+        registry, marks, error = self._source_proof()
+        if error:
+            try:
+                self.ledger.append(
+                    "write_rejected",
+                    task_id,
+                    reason=error,
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    commit_id=commit_id,
+                    notes=[
+                        "the ledger could not be read strictly while the "
+                        "commit was closing — the version is not registered "
+                        "and no green terminal is signed"
+                    ],
+                    actor=actor,
+                )
+            except Exception:
+                pass
+            return False
         # R16-FIX (R15-EVAL §6-1「提交清单完整持久化后一次生效」) — 登记
         # 分两步，**顺序不能换**：
         #
@@ -4347,11 +4467,10 @@ class Dispatcher:
         # 已经登记过的 final 不再重复登记（恢复重放一次、待决闭合重放
         # 一次，账本里都是同一条记录）。
         already: set[str] = set()
-        _registry, _marks, _error = self._source_proof()
-        if _error is None and _registry is not None:
+        if registry is not None:
             for final in (manifest or {}):
                 key = normalise_resource(final)
-                if key and _registry.commit_id(key) == str(commit_id):
+                if key and registry.commit_id(key) == str(commit_id):
                     already.add(key)
         for final, entry in (manifest or {}).items():
             key = normalise_resource(final)
@@ -4470,17 +4589,18 @@ class Dispatcher:
         #   决定，旧标记的序号重放一次什么也消不掉）；
         # * 折叠时还会核对：这个提交确实在标记**之后**写过同一资源的
         #   已接受版本（见 ``accepted.fold_source_proof``）。
-        _registry, unproven_before, _error = self._source_proof()
-        for final, entry in (manifest or {}).items():
-            key = normalise_resource(final)
-            mark = unproven_before.get(key)
+        # R18-FIX — 消标用的标记来自**同一次**读账（上面那一次）：登记
+        # 事件不会改变标记集合（只有 ``final_proven`` 才消标记），所以
+        # 不需要第二次读账 —— 少一次读账就少一次「读到一半失败」的机会。
+        for key, sha in self._covered_items(manifest):
+            mark = marks.get(key)
             if not mark:
                 continue
             self.ledger.append(
                 "final_proven",
                 task_id,
                 final=key,
-                sha256=entry.get("sha256") if entry.get("kind") != "dir" else None,
+                sha256=sha,
                 attempt_id=attempt_id,
                 epoch=epoch,
                 commit_id=commit_id,
@@ -4491,6 +4611,40 @@ class Dispatcher:
                 ],
                 actor=actor,
             )
+        return True
+
+    @staticmethod
+    def _covered_items(manifest: dict[str, dict] | None) -> list[tuple[str, str | None]]:
+        """The items this publication **covers** — with their digests.
+
+        A published **directory** resource covers the directory itself and
+        **every child item** it published (the child is an item of its own
+        in the ledger).
+
+        R18-FIX (R17-EVAL §6-1 第 1 条「干净后继」) — 消标按**子项覆盖**
+        走：一次成功的发布把目录资源和它的每一个子项都产出了，那么这
+        些子项上的隔离标记也必须跟着消掉。否则「先标过子文件、后来声明
+        父目录并自产全部子项」这一种**干净后继**会留下一枚过期标记，下
+        一代单独声明那个子项时被误判成 ``unproven_baseline``
+        （R17-EVAL §3.3 的第四条误拒链）。
+
+        覆盖是**精确**的：只覆盖这一次真的发布出去的子项（清单里有的），
+        不多一个字节的覆盖。
+        """
+        covered: list[tuple[str, str | None]] = []
+        for final, entry in (manifest or {}).items():
+            key = normalise_resource(final)
+            if not key:
+                continue
+            if entry.get("kind") == "dir":
+                covered.append((key, None))
+                for rel, sha in sorted((entry.get("files") or {}).items()):
+                    child = normalise_resource(os.path.join(key, str(rel)))
+                    if child:
+                        covered.append((child, sha))
+            else:
+                covered.append((key, entry.get("sha256")))
+        return covered
 
     def _close_recovered_commit(
         self,
@@ -4501,7 +4655,7 @@ class Dispatcher:
         manifest: dict[str, Any],
         commit_id: str,
         actor: str | None = None,
-    ) -> None:
+    ) -> bool:
         """R17-FIX (R16-EVAL §6-1 第 5 条「恢复与正常路径共用登记、消标、
         终态校验」) — 恢复路径走**同一个**登记步骤。
 
@@ -4513,15 +4667,20 @@ class Dispatcher:
 
         登记是**幂等**的（``_close_accepted_version`` 内部按 commit 跳过
         已登记的 final），所以正常路径和恢复路径都调它也不会重复登记。
+
+        R18-FIX — 返回**是否真的登记了**：闭合时读账失败就不能登记，
+        也不能签出绿色终态（调用方据此挂起或拒绝）。
         """
-        self._close_accepted_version(
-            task_id,
-            attempt_id,
-            epoch,
-            version,
-            manifest,
-            commit_id=commit_id,
-            actor=actor,
+        return bool(
+            self._close_accepted_version(
+                task_id,
+                attempt_id,
+                epoch,
+                version,
+                manifest,
+                commit_id=commit_id,
+                actor=actor,
+            )
         )
 
     def _record_unproven_finals(
