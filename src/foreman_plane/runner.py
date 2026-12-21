@@ -2211,11 +2211,26 @@ class Dispatcher:
                 acceptance_input = isolation.rewrite_acceptance(
                     card.acceptance, write_set
                 )
+            # R24-FIX — a scope=system / danger-full-access card may write
+            # its artefact straight to a declared final path (the card text
+            # rewrite is prevention, not the only legal address).  Collect
+            # the *evidence* for such a write before the acceptance reads
+            # anything: permission basis, snapshot difference, window and
+            # stat credential.  Only that evidence lets the acceptance fall
+            # back to the final instead of declaring the artefact missing.
+            direct_candidates = self._direct_final_candidates(
+                card, write_set, isolation, isolation_snapshot, execution_window
+            )
+            acc_literal = parse_acceptance_path(card.acceptance)
+            acc_final = os.path.normpath(str(acc_literal)) if acc_literal else None
+            direct_final = acc_final if acc_final in direct_candidates else None
             acceptance = verify(
                 acceptance_input,
                 exit_code=result.exit_code,
                 base_dir=workdir,
                 attempt_dir=attempt_dir,
+                direct_final_path=direct_final,
+                direct_final_authorized=direct_final is not None,
             )
             acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
             verdict = self._verdict(card, result, acceptance_ok, acceptance)
@@ -2232,10 +2247,13 @@ class Dispatcher:
             # --- R8: freeze the accepted bytes before the switch ------
             # The commit reads the frozen copy, never the staged file that
             # could be changed while the commit is waiting for its lock.
-            frozen_manifest = isolation.freeze(
-                write_set,
-                acceptance={"path": acceptance.path, "sha256": acceptance.sha256},
-            )
+            acceptance_evidence: dict[str, Any] = {
+                "path": acceptance.path,
+                "sha256": acceptance.sha256,
+            }
+            if direct_final is not None and acceptance.path == direct_final and acceptance.ok is True:
+                acceptance_evidence["source"] = "direct_final"
+            frozen_manifest = isolation.freeze(write_set, acceptance=acceptance_evidence)
             commit_fields: dict[str, Any] = {}
             commit_state = ""
             commit_failed_note = ""
@@ -2411,6 +2429,9 @@ class Dispatcher:
                 # R17-FIX (§6-1 第 2 条) — 已经证明过的版本：这一批没有
                 # 自己产出的字节，只有落在这份清单里才能签进清单。
                 proven=proven_versions,
+                # R24-FIX — the evidence collected before the acceptance is
+                # the input of the commit-side attribution.
+                direct_write_candidates=direct_candidates,
                 # R11-FIX (§3.4) — the evidence of the terminal event is
                 # handed to the commit endpoint: a closure that is replayed
                 # later may only carry a proven verdict (E).
@@ -3257,6 +3278,7 @@ class Dispatcher:
         execution_window: tuple[float, float] | None = None,
         untrusted: dict[str, str] | None = None,
         proven: dict[str, str] | None = None,
+        direct_write_candidates: dict[str, dict] | None = None,
     ) -> dict[str, Any]:
         """Publish the accepted bytes — or refuse and roll back.
 
@@ -3381,14 +3403,53 @@ class Dispatcher:
             # 字节时，作者才可以被指认。mtime 只是线索：窗内不说明
             # 「是谁写的」，没有正证就不指认执行体、也不覆盖 final。
             body_digests = self._body_digests(write_set, seeded)
+            # R24-FIX — an authorised direct write is attributed only when
+            # the acceptance actually verified the bytes on that final.
+            # Candidates without a green acceptance stay unattributed.
+            direct_writes: dict[str, dict] = {}
+            if acceptance is not None and acceptance.ok is True:
+                for final, basis in (direct_write_candidates or {}).items():
+                    if str(acceptance.path) != final:
+                        continue
+                    direct_writes[final] = dict(
+                        basis, acceptance_sha256=acceptance.sha256
+                    )
             classification = isolation.classify_changes(
                 changes,
                 window=execution_window,
                 authoritative=authoritative,
                 snapshot=snapshot,
                 body_digests=body_digests,
+                direct_writes=direct_writes,
             )
             fields["change_classification"] = classification
+            fields["direct_write_candidates"] = sorted(direct_writes)
+            authorised_direct = [
+                item
+                for item in classification
+                if item.get("class") == "authorized_direct_write"
+            ]
+            fields["direct_write_authorizations"] = authorised_direct
+            if authorised_direct:
+                self.ledger.append(
+                    "direct_write_authorized",
+                    card.task_id,
+                    reason="authorized_final_written_in_window",
+                    attempt_id=attempt_id,
+                    epoch=epoch,
+                    targets=[item.get("final") for item in authorised_direct],
+                    evidence=authorised_direct,
+                    notes=[
+                        "the body wrote a final that the card explicitly "
+                        "authorised as a writable path under a declared "
+                        "high-risk permission; snapshot difference, in-window "
+                        "stat credential and matching acceptance bytes "
+                        "attribute the write to this attempt — the commit "
+                        "endpoint adopts the bytes without overwriting the "
+                        "final and without publishing staged copies"
+                    ],
+                    actor=actor,
+                )
             violations = [
                 item
                 for item in classification
@@ -3808,6 +3869,9 @@ class Dispatcher:
                 # 运营方显式授权的首次使用（home settings 的
                 # ``first_use_allow``）。
                 first_use_authorized=self._first_use_authorised(),
+                # R24-FIX — attributed direct writes are adopted (manifest
+                # only), never switched/overwritten by publish.
+                direct_finals=[item.get("final") for item in authorised_direct],
                 journal_meta={
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
@@ -4858,6 +4922,87 @@ class Dispatcher:
                 ],
                 actor=actor,
             )
+
+    @staticmethod
+    def _direct_final_candidates(
+        card: TaskCard,
+        write_set: WriteSet,
+        isolation: Isolation,
+        snapshot: dict[str, dict],
+        window: tuple[float, float] | None,
+        tolerance_s: float = 2.0,
+    ) -> dict[str, dict]:
+        """R24-FIX — evidence for a *declared*, attributed direct final write.
+
+        A body that ignores the card rewrite and writes a final target is
+        normally an unattributed conflict (or a confirmed violation).  Under
+        an explicitly declared high-risk permission the card itself names
+        those finals in 【可写路径】, so the write is *authorised*, not an
+        unauthorised write.  Attribution still needs more than the timestamp:
+
+        * ``scope=system`` + ``permission=danger-full-access`` explicitly
+          declared on the card (permission basis);
+        * the final is a **declared** writable path of the write set;
+        * the pre-run snapshot of that final is readable (no unknown state);
+        * the live bytes differ from the snapshot (the body changed it);
+        * the staged copy is absent (so this really is a direct write);
+        * the file's stat credential puts the write inside the execution
+          window of this attempt.
+
+        Nothing here relaxes the isolation: undeclared finals, unreadable
+        snapshots, writes outside the window and writes with staged bytes
+        still go through the old classification.  The commit endpoint makes
+        the final decision under the task lock and never overwrites a final.
+        """
+        if window is None:
+            return {}
+        if not (
+            card.scope == "system"
+            and card.permission == "danger-full-access"
+            and card.permission_declared
+        ):
+            return {}
+        candidates: dict[str, dict] = {}
+        start, end = float(window[0]) - tolerance_s, float(window[1]) + tolerance_s
+        for target in write_set.targets:
+            if not target.declared or target.scope:
+                continue
+            staged, final = Path(target.staged), Path(target.final)
+            entry = snapshot.get(target.final)
+            if not isinstance(entry, dict) or entry.get("read_error"):
+                continue
+            if entry.get("kind") == "dir":
+                continue
+            if staged.exists() or not final.is_file():
+                continue
+            stat = isolation._stat_fields(final)
+            if not isinstance(stat, dict) or stat.get("mtime_ns") is None:
+                continue
+            moment = int(stat["mtime_ns"]) / 1_000_000_000.0
+            if not (start <= moment <= end):
+                continue
+            try:
+                digest = hashlib.sha256(final.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if entry.get("exists") and entry.get("sha256") == digest:
+                continue  # no difference — not a direct write of this attempt
+            candidates[target.final] = {
+                "permission_basis": "declared_high_risk",
+                "scope": card.scope,
+                "permission": card.permission,
+                "permission_declared": bool(card.permission_declared),
+                "declared": True,
+                "snapshot_readable": True,
+                "snapshot_sha256": entry.get("sha256"),
+                "snapshot_exists": bool(entry.get("exists")),
+                "live_sha256": digest,
+                "staged": str(staged),
+                "mtime_ns": stat.get("mtime_ns"),
+                "window_start": float(window[0]),
+                "window_end": float(window[1]),
+            }
+        return candidates
 
     @staticmethod
     def _body_digests(write_set: WriteSet, seeded: dict[str, str] | None) -> set[str]:
