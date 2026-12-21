@@ -133,7 +133,13 @@ from .isolation import (
     build_write_set,
     parse_acceptance_path,
 )
-from .accepted import AcceptedRegistry, is_under, normalise_resource
+from .accepted import (
+    AcceptedRegistry,
+    canonical_resource,
+    fold_source_proof,
+    is_under,
+    normalise_resource,
+)
 
 __all__ = [
     "RunResult",
@@ -3182,13 +3188,33 @@ class Dispatcher:
                 # 的字节**。它们不能被下一代当成基线 seed，也不能被签进
                 # 下一代的清单 —— 记进 ledger，下一代要么自己产出这些字节，
                 # 要么整批冻结。
+                #
+                # R16-FIX (R15-EVAL §6-1「先隔离整批」) — **混合跳过**
+                # 也要整批留证：R15 把**所有**违规项排除在标记集合之外，
+                # 于是「恢复入口跳过（来源不明、没恢复回去）的辅件」逃过
+                # 了标记 —— 那一批的账本只标了主件，辅件上那份来源不明的
+                # 字节留到了下一代，被签进了清单。判据是**这一批的结果**：
+                # 恢复回可信副本的（有 ``action == "restored"``）不标，
+                # 没恢复回去的（跳过的、没拿到准入的）一律标。
+                rolled_back_actions = fields.get("rolled_back") or []
+                restored = {
+                    str(item.get("final") or "")
+                    for item in rolled_back_actions
+                    if str(item.get("action") or "") == "restored"
+                }
+                unproven_batch: list[str] = []
+                for candidate in [
+                    *[str(item.get("final") or "") for item in conflicts],
+                    *sorted(violation_finals),
+                ]:
+                    if not candidate or candidate in restored:
+                        continue
+                    if candidate in unproven_batch:
+                        continue
+                    unproven_batch.append(candidate)
                 self._record_unproven_finals(
                     card.task_id,
-                    [
-                        str(item.get("final") or "")
-                        for item in conflicts
-                        if str(item.get("final") or "") not in violation_finals
-                    ],
+                    unproven_batch,
                     reason=refusal_reason,
                     attempt_id=attempt_id,
                     epoch=epoch,
@@ -3895,6 +3921,28 @@ class Dispatcher:
     # ------------------------------------------------------------------
     # R14-FIX-B (§5-1) — 来源证明：基线、taint、正证
     # ------------------------------------------------------------------
+    def _source_proof(
+        self,
+    ) -> tuple[AcceptedRegistry, dict[str, dict], str | None]:
+        """Read the ledger **once** and fold it into the two conclusions.
+
+        R16-FIX (R15-EVAL §6-1「一次一致读账」) — 登记簿（哪些资源有
+        **已接受的不可变版本**）和隔离标记（哪些资源的现物**没有被证明
+        过**）必须来自**同一次**读取：两次分开的读账之间账本可能变，
+        两个结论就可能互相矛盾 —— 一个说「有基线」，另一个说「没基线」。
+        R15 的两处分次读账（``_accepted_registry`` 与 ``_unproven_finals``）
+        正是这样互相矛盾的。
+
+        账本读不出来时**不放行**：第三个返回值是错误说明，调用方必须把
+        这一批停在这里（缺证即停），不能把「读不到」当成「没有历史」。
+        """
+        try:
+            events = self.ledger.events()
+        except Exception as exc:  # a broken ledger must not invent a baseline
+            return AcceptedRegistry(), {}, f"ledger_unreadable:{exc}"
+        registry, marks = fold_source_proof(events)
+        return registry, marks, None
+
     def _accepted_registry(self) -> AcceptedRegistry:
         """The registry of the **accepted versions** of every resource.
 
@@ -3902,60 +3950,33 @@ class Dispatcher:
         ledger, not from one task: a final target is a resource of the
         workspace, so the version another task accepted for it is just as
         binding as the one this task accepted.
+
+        R16-FIX (§6-1「一次一致读账」) — 这一份登记簿和 ``_unproven_finals``
+        的标记来自**同一次**账本读取。
         """
-        try:
-            events = self.ledger.events()
-        except Exception:  # a broken ledger must not invent a baseline
-            events = []
-        return AcceptedRegistry.from_events(events)
+        registry, _marks, error = self._source_proof()
+        if error:
+            # 账本读不出来 = 没有基线。调用方（``_unproven_targets``）会
+            # 拿到这个错误并停掉整批；这里只保证不凭空造一份基线。
+            return AcceptedRegistry()
+        return registry
 
     def _unproven_finals(self, task_id: str | None) -> dict[str, dict]:
         """The finals whose **live bytes were never proven**.
 
-        The ledger remembers every refusal that left unproven bytes on a
-        final target (``final_unproven``) and every batch that published
-        its own bytes for such a final (``final_proven``).  The events are
-        folded in order — the last one wins.
+        R16-FIX (R15-EVAL §6-1) — 消标（``final_proven``）必须同时绑定
 
-        R15-FIX (R14-EVAL §6-1):
+        * 一个**确实闭合**的提交（``commit_id``），
+        * **它要消的那一个标记**的序号（``mark_seq``），以及
+        * 这个提交确实在标记**之后**写过同一资源的已接受版本。
 
-        * the isolation of a resource belongs to the **resource**, not to
-          one task: a refusal of task A leaves unproven bytes on a final,
-          and task B (another task id, the same path) must not sign them
-          in.  The fold is therefore **global**.
-        * a ``final_proven`` event only clears the mark when it is bound
-          to a commit that really closed — its ``commit_id`` must be the
-          commit that wrote the accepted version of that resource.  A
-          lone (先行) ``final_proven`` event never clears anything.
+        只有 ID 不够：一个旧证明被重放一次，什么也消不掉。折叠在
+        ``accepted.fold_source_proof`` 里完成，与登记簿同账本读一次。
         """
-        state: dict[str, dict] = {}
-        try:
-            records = self.ledger.events()
-        except Exception:  # a broken ledger must not invent a baseline
-            return state
-        registry = self._accepted_registry()
-        for record in records or []:
-            kind = str(record.get("event") or "")
-            final = record.get("final")
-            if not isinstance(final, str) or not final:
-                continue
-            key = normalise_resource(final)
-            if kind == "final_unproven":
-                state[key] = {
-                    "final": final,
-                    "sha256": record.get("sha256"),
-                    "reason": record.get("reason") or "unproven_previous_attempt",
-                }
-            elif kind == "final_proven":
-                commit_id = record.get("commit_id")
-                if not commit_id:
-                    # R15-FIX (§6-1) — 没有 commit 绑定的消标事件不认：
-                    # 它可能是在提交闭合之前就写下的先行事件。
-                    continue
-                accepted_commit = registry.commit_id(final)
-                if accepted_commit and str(accepted_commit) == str(commit_id):
-                    state.pop(key, None)
-        return state
+        _registry, marks, error = self._source_proof()
+        if error:
+            return {}
+        return marks
 
     @staticmethod
     def _live_items(entry: dict) -> dict[str, dict]:
@@ -4002,9 +4023,18 @@ class Dispatcher:
         the whole batch freezes.
         """
         accepted_files, _accepted_dirs = self._published_authority(task_id)
-        registry = self._accepted_registry()
-        unproven = self._unproven_finals(task_id)
+        # R16-FIX (R15-EVAL §6-1「一次一致读账」) — 登记簿和隔离标记来自
+        # **同一次**账本读取：两次分开的读账之间账本可能变，两个结论就
+        # 可能互相矛盾。
+        registry, unproven, error = self._source_proof()
         result: dict[str, str] = {}
+        if error:
+            # R16-FIX (§6-1「缺证即停」) — 账本读不出来 = 不知道基线。
+            # 整批停：没有证就没有基线，也没有授权。这一批既不 seed，
+            # 也不能签进任何清单。
+            for target in write_set.targets:
+                result[target.final] = "ledger_unreadable"
+            return result
         for target in write_set.targets:
             entry = snapshot.get(target.final) or {}
             key = normalise_resource(target.final)
@@ -4024,13 +4054,26 @@ class Dispatcher:
             if nested:
                 result[target.final] = nested
                 continue
-            # R15-FIX (§6-1) — 以**规范化资源及目录子项**为单位核对最近
-            # 已接受的不可变版本：目录里的一个子项被换掉，整个目录资源
-            # 就不再是那份已接受的副本。
+            # R16-FIX (§6-1) — 以**子项身份**为单位核对最近已接受的
+            # 不可变版本：父目录声明和子文件声明投影到**同一个**子项，
+            # 换声明粒度绕不过去。
             diffs = registry.compare(target.final, self._live_items(entry))
-            if diffs:
+            # R16-FIX (§6-1「缺失转新增」) — 已接受的版本说「这个子项不
+            # 存在」，现在它存在了 → 这是一批**没有被证明过**的字节 →
+            # 缺证即停。反过来（已接受说存在、现在不见了）只是一次
+            # **删除**：删除不携带字节，不停；但这一代的清单必须把它记
+            # 成 exists=False，否则下一代会把它当成新增。
+            blocking = [
+                item for item in diffs if item.get("kind") in ("changed", "added")
+            ]
+            if blocking:
                 result[target.final] = "differs_from_accepted_version"
                 continue
+            # R16-FIX (§6-1「无历史须显式初始化」) — 这个资源**从没有被
+            # 接受过**时，它的现物字节来源不明：**不能被这一批签进清
+            # 单**。这条准入放在**签字的那一步**（``isolation.publish``
+            # 的 ``proven`` 清单）：这一批**自己产出**的字节照签不误，
+            # 沿用现物的一律拒签。没有版本不算漂移，但不是授信。
             accepted = accepted_files.get(target.final)
             live = entry.get("sha256")
             if isinstance(accepted, str) and isinstance(live, str) and live != accepted:
@@ -4102,12 +4145,86 @@ class Dispatcher:
         """
         if not commit_id:
             return
+        # R16-FIX (R15-EVAL §6-1「提交清单完整持久化后一次生效」) — 登记
+        # 分两步，**顺序不能换**：
+        #
+        # 1. **先**把这一代的**完整清单**（所有 final、所有子项、存在性、
+        #    空目录、删除项）随**第一条** ``accepted_version`` 事件一起
+        #    落盘 —— 一次落盘。清单落盘之后这一代才算「登记了」；此前的
+        #    任何失败都不会留下**半批登记**（半批登记会让下一代看到一半
+        #    旧版本、一半没有）。
+        # 2. **再**逐子项写 ``accepted_version``（来源、commit、attempt、
+        #    epoch）—— 这些是**明细**，登记的载体是第 1 步那一条里的
+        #    清单；明细写一半也不会破坏登记。
+        #
+        # 清单**不另起一种事件名**：账本里事件的名字是别人的契约。
+        finals: dict[str, dict] = {}
+        # R16-FIX (§6-1「恢复可幂等补齐」) — 补齐是**幂等**的：这个提交
+        # 已经登记过的 final 不再重复登记（恢复重放一次、待决闭合重放
+        # 一次，账本里都是同一条记录）。
+        already: set[str] = set()
+        _registry, _marks, _error = self._source_proof()
+        if _error is None and _registry is not None:
+            for final in (manifest or {}):
+                key = normalise_resource(final)
+                if key and _registry.commit_id(key) == str(commit_id):
+                    already.add(key)
         for final, entry in (manifest or {}).items():
             key = normalise_resource(final)
-            if not key:
+            if not key or key in already:
                 continue
             if entry.get("kind") == "dir":
-                for rel, sha in sorted((entry.get("files") or {}).items()):
+                items = {
+                    str(rel): {"sha256": sha, "exists": True}
+                    for rel, sha in sorted((entry.get("files") or {}).items())
+                }
+                finals[key] = {
+                    "kind": "dir",
+                    "exists": bool(entry.get("exists", True)),
+                    "items": items,
+                }
+            else:
+                finals[key] = {
+                    "kind": "file",
+                    "exists": bool(entry.get("exists")),
+                    "items": {
+                        "": {
+                            "sha256": entry.get("sha256"),
+                            "exists": bool(entry.get("exists")),
+                        }
+                    },
+                }
+        generation = {"finals": finals} if finals else None
+        for final, entry in (manifest or {}).items():
+            key = normalise_resource(final)
+            if not key or key in already:
+                continue
+            if entry.get("kind") == "dir":
+                files = sorted((entry.get("files") or {}).items())
+                if not files:
+                    # 空目录也是这一代的一部分：登记它（清单里带着
+                    # 存在性），否则它没有版本，下一代看不出它被清空过。
+                    self.ledger.append(
+                        "accepted_version",
+                        task_id,
+                        final=key,
+                        kind="dir",
+                        rel="",
+                        sha256=None,
+                        exists=bool(entry.get("exists", True)),
+                        commit_id=commit_id,
+                        source="published_commit",
+                        attempt_id=attempt_id,
+                        epoch=epoch,
+                        generation=generation,
+                        notes=[
+                            "the empty directory resource was accepted by "
+                            "this commit"
+                        ],
+                        actor=actor,
+                    )
+                    continue
+                for rel, sha in files:
                     self.ledger.append(
                         "accepted_version",
                         task_id,
@@ -4120,6 +4237,7 @@ class Dispatcher:
                         source="published_commit",
                         attempt_id=attempt_id,
                         epoch=epoch,
+                        generation=generation,
                         notes=[
                             "the child item of the directory resource was "
                             "accepted by this commit"
@@ -4139,15 +4257,27 @@ class Dispatcher:
                 source="published_commit",
                 attempt_id=attempt_id,
                 epoch=epoch,
+                generation=generation,
                 notes=["the resource was accepted by this commit"],
                 actor=actor,
             )
         # 只有**确实被标过**的 final 才记消标 —— 正常的发布不产生额外
-        # 的账本噪音。消标绑定 commit_id：单条先行事件消不掉任何东西。
-        unproven_before = self._unproven_finals(task_id)
+        # 的账本噪音。
+        #
+        # R16-FIX (R15-EVAL §6-1「消标绑定更新的同资源提交和标记序号」) —
+        # 消标同时绑定三样东西：
+        #
+        # * ``commit_id`` —— 一个**确实闭合**的提交（单条先行事件消不掉
+        #   任何东西）；
+        # * ``mark_seq`` —— 它要消的那**一个**标记的序号（序号由账本顺序
+        #   决定，旧标记的序号重放一次什么也消不掉）；
+        # * 折叠时还会核对：这个提交确实在标记**之后**写过同一资源的
+        #   已接受版本（见 ``accepted.fold_source_proof``）。
+        _registry, unproven_before, _error = self._source_proof()
         for final, entry in (manifest or {}).items():
             key = normalise_resource(final)
-            if key not in unproven_before:
+            mark = unproven_before.get(key)
+            if not mark:
                 continue
             self.ledger.append(
                 "final_proven",
@@ -4157,6 +4287,7 @@ class Dispatcher:
                 attempt_id=attempt_id,
                 epoch=epoch,
                 commit_id=commit_id,
+                mark_seq=int(mark.get("mark_seq") or 0),
                 notes=[
                     "this batch published the bytes of the final target and "
                     "the commit closed — the isolation mark is cleared"
