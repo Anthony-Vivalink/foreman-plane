@@ -91,6 +91,7 @@ plane writer.  Reading a bypass row must never turn it into an authoritative
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -377,9 +378,29 @@ class WriteOutcome:
     ``PERSISTED``        写入与 fsync 都成功。
     """
 
+    INTENDED = "intended"
     NOT_WRITTEN = "not_written"
     WRITTEN_PENDING = "written_pending_verify"
     PERSISTED = "persisted"
+
+
+class ReceiptState:
+    """R23-FIX（§7 第 1 条）—— 显式区分「旧账迁移」与「未知」。
+
+    ``LEGACY``  : 没有收据文件且账上没有任何 ``op_id`` —— R22 之前的旧账，
+                  终态可按迁移视为已证（不凭空制造未知，也不凭空签绿）。
+    ``OK``      : 收据文件可读且结构合法；每个终态仍要按操作键逐项核证。
+    ``UNKNOWN`` : 收据坏（坏 JSON / 非法 UTF-8 / 元素类型错）、缺（新格式
+                  账却没有收据）、或写失败 —— **不得当已证**，一律挂起。
+
+    ``ABSENT`` 是 ``_load_receipts`` 的内部中间态，须结合事件里的 ``op_id``
+    才能判成 LEGACY 或 UNKNOWN，不得直接外泄。
+    """
+
+    OK = "receipts_ok"
+    LEGACY = "legacy_migration"
+    UNKNOWN = "unknown"
+    ABSENT = "receipts_absent"
 
 
 class Ledger:
@@ -398,17 +419,76 @@ class Ledger:
     # R22-FIX（§7 第 1 条）：可恢复写入收据（跨实例持久）
     # ------------------------------------------------------------------
     def _receipt_path(self) -> Path:
-        """按 (操作 ID, 代次, commit, 阶段) 持久记录的可恢复写入收据。"""
+        """按 (操作 ID, 任务, 代次, commit, 阶段) 持久记录的可恢复写入收据。"""
         return self.path.with_name(self.path.name + ".receipts.json")
 
-    def _read_receipts(self) -> list[dict]:
+    @staticmethod
+    def _receipt_key(entry: dict) -> tuple:
+        """主账事件与收据共用的可校验版本键（不含 ``last_event``）。
+
+        任务 / 事件 / 代次(attempt+epoch) / commit / 阶段 一起定位一次操作；
+        ``op_id`` 再把主账那一行与收据那一条一一绑起来。旧实现用
+        ``state['last_event']`` 匹配收据，任何审计事件（如
+        ``closure_deferred``）都会改掉它，让未证 pass 重新生效。
+        """
+        return (
+            str(entry.get("task_id") or ""),
+            str(entry.get("event") or ""),
+            str(entry.get("attempt_id") or ""),
+            entry.get("epoch"),
+            str(entry.get("commit_id") or ""),
+            str(entry.get("stage") or "append"),
+        )
+
+    def _load_receipts(self) -> tuple[list[dict], str]:
+        """读收据并返回 ``(收据, 状态)``；坏/缺/类型错一律显式标 UNKNOWN。"""
+        path = self._receipt_path()
         try:
-            payload = json.loads(self._receipt_path().read_text(encoding="utf-8"))
-            if isinstance(payload, list):
-                return payload
-        except (OSError, ValueError):
-            pass
-        return []
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return [], ReceiptState.ABSENT
+        except OSError:
+            return [], ReceiptState.UNKNOWN
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return [], ReceiptState.UNKNOWN
+        if not isinstance(payload, list):
+            return [], ReceiptState.UNKNOWN
+        receipts = [r for r in payload if isinstance(r, dict)]
+        # R22-EVAL §4：合法 JSON `[null]` 会让 gate / append 抛 AttributeError；
+        # 有非 dict 元素即整份判 UNKNOWN（未知不得当已证）。
+        if len(receipts) != len(payload):
+            return receipts, ReceiptState.UNKNOWN
+        return receipts, ReceiptState.OK
+
+    def _read_receipts(self) -> list[dict]:
+        return self._load_receipts()[0]
+
+    def receipt_state(self, events: list[dict] | None = None) -> str:
+        """当前收据域的状态：LEGACY / OK / UNKNOWN（见 :class:`ReceiptState`）。"""
+        _receipts, state = self._load_receipts()
+        if state != ReceiptState.ABSENT:
+            return state
+        if events is None:
+            try:
+                events = self.events(strict=True)
+            except Exception:
+                return ReceiptState.UNKNOWN
+        # 新格式账（事件带 op_id）却没有收据 = 收据缺失 = 未知；
+        # 只有完全没有 op_id 的旧账才按「旧账迁移」处理。
+        if any(e.get("op_id") for e in events):
+            return ReceiptState.UNKNOWN
+        return ReceiptState.LEGACY
+
+    def _new_op_id(self, task_id: str | None, event: str, fields: dict) -> str:
+        """主账操作与收据共用的操作 ID（写前生成，随事件一起落账）。"""
+        self._op_seq += 1
+        material = json.dumps(
+            [task_id, event, fields, os.getpid(), time.time_ns(), self._op_seq],
+            ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8")
+        return f"{os.getpid()}-{time.time_ns()}-{self._op_seq}-{hashlib.sha256(material).hexdigest()[:16]}"
 
     def _write_receipts(self, receipts: list[dict]) -> None:
         path = self._receipt_path()
@@ -432,64 +512,111 @@ class Ledger:
             except OSError:
                 pass
 
-    def record_write_outcome(
-        self, task_id: str | None, event: str, fields: dict, outcome: str,
-        stage: str = "append",
-    ) -> None:
-        """R22-FIX：按 (操作 ID/代次/commit/阶段) 持久记录一次写入的结果。
-
-        仅当 outcome 为 ``persisted`` 才代表 fsync 已证明；``written_pending``
-        表示字节可见但未证明持久化。重放读此收据核实后才清 pending。
-        """
-        if not task_id:
-            return
-        attempt_id = fields.get("attempt_id")
-        epoch = fields.get("epoch")
-        commit_id = fields.get("commit_id")
-        receipts = [
-            r for r in self._read_receipts()
-            if not (
-                r.get("task_id") == task_id
-                and r.get("event") == event
-                and str(r.get("attempt_id")) == str(attempt_id)
-                and r.get("epoch") == epoch
-                and r.get("commit_id") == commit_id
-            )
-        ]
-        receipts.append({
+    def _receipt_entry(
+        self, op_id: str, task_id: str | None, event: str, fields: dict,
+        outcome: str, stage: str,
+    ) -> dict:
+        return {
+            "op_id": op_id,
             "task_id": task_id,
             "event": event,
-            "attempt_id": attempt_id,
-            "epoch": epoch,
-            "commit_id": commit_id,
+            "attempt_id": fields.get("attempt_id"),
+            "epoch": fields.get("epoch"),
+            "commit_id": fields.get("commit_id"),
             "stage": stage,
             "outcome": outcome,
             "ts": iso(utcnow()),
-        })
+        }
+
+    def _store_receipt(self, entry: dict) -> bool:
+        """按 (任务, 事件, 代次, commit, 阶段) 去重后原子替换整份收据。
+
+        返回 False 表示**收据写失败**（未知），调用方不得把该终态当已证。
+        """
+        key = self._receipt_key(entry)
+        receipts, _state = self._load_receipts()
+        receipts = [r for r in receipts if self._receipt_key(r) != key]
+        receipts.append(entry)
         try:
             self._write_receipts(receipts)
         except OSError:
-            pass
+            return False
+        return True
+
+    def record_write_intent(
+        self, task_id: str | None, event: str, fields: dict,
+        stage: str = "append",
+    ) -> str | None:
+        """R23-FIX：**写前记录意图**，返回主账事件要携带的 ``op_id``。
+
+        意图先于主账落盘，且带任务 / 代次 / commit / 阶段。若意图都写不
+        下来（收据域不可写），返回 None —— 调用方不得继续写主账，否则会
+        造出一个永远无法证明的终态。
+        """
+        op_id = self._new_op_id(task_id, event, fields)
+        entry = self._receipt_entry(
+            op_id, task_id, event, fields, WriteOutcome.INTENDED, stage
+        )
+        return op_id if self._store_receipt(entry) else None
+
+    def record_write_outcome(
+        self, op_id: str, task_id: str | None, event: str, fields: dict,
+        outcome: str, stage: str = "append",
+    ) -> bool:
+        """R23-FIX：按 op_id / 任务 / 代次 / commit / 阶段收束一次写入的结果。
+
+        只有 ``persisted`` 代表 fsync 已证明；``intended`` / ``not_written`` /
+        ``written_pending`` 都不是证明。返回收据是否写成功。
+        """
+        entry = self._receipt_entry(
+            op_id, task_id, event, fields, outcome, stage
+        )
+        return self._store_receipt(entry)
 
     def write_is_proven(
         self, task_id: str, event: str, attempt_id: str | None = None,
-        epoch: int | None = None,
+        epoch: int | None = None, commit_id: str | None = None,
+        op_id: str | None = None,
     ) -> bool:
-        """R22-FIX：该终态写是否被证明持久化（fsync 成功，跨实例可读）。
+        """R23-FIX：该终态写是否被证明持久化（fsync 成功，跨实例可读）。
 
-        有收据且 outcome == ``persisted`` 才为真；``written_pending`` 或
-        **没有收据**（R22 之前的旧账）一律保守为假，交上层挂起，等显式
-        重写证明后再清 pending。
+        * 收据域为 UNKNOWN（坏/缺/写失败）→ 一律 False，未知不得当已证；
+        * 旧账迁移（LEGACY）且账上确有该终态事件 → 按迁移视为已证；
+        * 收据 OK → 必须有 ``persisted`` 收据，且按 (任务, 事件, 代次,
+          commit, 阶段) 关联到有效终态，不依赖 ``last_event``；
+        * 同一操作键出现**多个不同 commit** 的收据时（R22-EVAL §4.1
+          「重放借别的提交清 pending」），必须精确匹配 ``commit_id``，
+          不许拿别的提交的持久化收据借证。
         """
-        for r in self._read_receipts():
-            if (
-                r.get("task_id") == task_id
-                and r.get("event") == event
-                and str(r.get("attempt_id")) == str(attempt_id)
-                and r.get("epoch") == epoch
-            ):
-                return r.get("outcome") == WriteOutcome.PERSISTED
-        return False
+        receipts, loaded = self._load_receipts()
+        if loaded == ReceiptState.UNKNOWN:
+            return False
+        key_head = (
+            str(task_id or ""), str(event or ""), str(attempt_id or ""), epoch
+        )
+        if loaded == ReceiptState.ABSENT:
+            try:
+                events = self.events(strict=True)
+            except Exception:
+                return False
+            if any(e.get("op_id") for e in events):
+                return False  # 新格式账缺收据 = 未知
+            return any(
+                e.get("event") == event
+                and str(e.get("attempt_id") or "") == str(attempt_id or "")
+                and e.get("epoch") == epoch
+                for e in events
+            )
+        candidates = [
+            r for r in receipts
+            if self._receipt_key(r)[:4] == key_head
+            and (op_id is None or r.get("op_id") == op_id)
+        ]
+        if commit_id is not None and len({str(r.get("commit_id") or "") for r in candidates}) > 1:
+            candidates = [
+                r for r in candidates if str(r.get("commit_id") or "") == str(commit_id)
+            ]
+        return any(r.get("outcome") == WriteOutcome.PERSISTED for r in candidates)
 
     # ------------------------------------------------------------------
     # writing
@@ -521,7 +648,6 @@ class Ledger:
             except (TypeError, ValueError):
                 pass
         record["detail"] = detail
-        line = json.dumps(record, ensure_ascii=False) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -533,6 +659,18 @@ class Ledger:
         # 释放，不会把账本冻死。
         with self._writer_lock():
             self._isolate_open_tail()
+            # R23-FIX（§7 第 1 条）：写前记录意图，主账那一行与收据共用
+            # 同一个 op_id 与 (任务/代次/commit/阶段) 键。意图写不下来就
+            # 不碰主账 —— 不能造出没有收据、永远无法证明的终态。
+            op_id = self.record_write_intent(task_id, event, fields)
+            if op_id is None:
+                self.last_write_outcome = WriteOutcome.NOT_WRITTEN
+                raise LedgerRepairError(
+                    self.path, "write intent could not be persisted"
+                )
+            record["op_id"] = op_id
+            detail["op_id"] = op_id
+            line = json.dumps(record, ensure_ascii=False) + "\n"
             outcome = WriteOutcome.NOT_WRITTEN
             try:
                 with open(self.path, "a", encoding="utf-8") as handle:
@@ -541,20 +679,30 @@ class Ledger:
                     handle.flush()
                     os.fsync(handle.fileno())
             except OSError as exc:
-                # R20-FIX: append 的持久化结果不再是不确定的 OSError。
-                # 字节可能已可见但未证明持久化 → 已写待核实；一律转成
-                # strict-read 错误族，让上层挂起/核实，不签绿。
+                # R20-FIX/R23-FIX: 字节可能已可见但未证明持久化 → 已写待
+                # 核实；把同一 op_id 的意图收束为 NOT_WRITTEN /
+                # WRITTEN_PENDING（都不是证明），再转 strict-read 错误族。
                 self.last_write_outcome = outcome
-                # R22-FIX: 跨实例持久的“已写待核实”收据；新进程读同账也
-                # 不会把未证明的终态当成已提交。
-                self.record_write_outcome(task_id, event, fields, outcome)
+                self.record_write_outcome(
+                    op_id, task_id, event, fields, outcome
+                )
                 if task_id:
                     self._unverified.add((task_id, event))
                 raise LedgerRepairError(
                     self.path, f"append not verified: {exc}"
                 ) from exc
+            # 主账 fsync 成功还要把收据收束成 persisted；收据写失败 = 未知，
+            # 不得放行（R22-EVAL §4 的「收据 _OS_FSYNC 也失败」反例）。
+            if not self.record_write_outcome(
+                op_id, task_id, event, fields, WriteOutcome.PERSISTED
+            ):
+                self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
+                if task_id:
+                    self._unverified.add((task_id, event))
+                raise LedgerRepairError(
+                    self.path, "receipt could not be persisted"
+                )
             self.last_write_outcome = WriteOutcome.PERSISTED
-            self.record_write_outcome(task_id, event, fields, WriteOutcome.PERSISTED)
             if task_id:
                 self._unverified.discard((task_id, event))
         return record
@@ -1583,28 +1731,60 @@ class DecisionSnapshot:
         # 同一份事件 → 同一份折叠状态与图，保证 gate/ready/租约判决一致。
         self._states = ledger._fold(events)
         self._graph = ledger._graph_from_events(events)
-        # 冻结未证明写集合：判决期间的新 append 不能改变这次决定。
-        # R22-FIX（§7 第 1 条 / §4 进程间分叉）：除本实例的 _unverified 外，
-        # 还要并入持久收据里的 written_pending —— 新 Ledger/新进程读同账时，
-        # 字节可见的 done/pass 不能盖掉“fsync 未证明”的收据。只认与该任务
-        # 当前终态同代（attempt/epoch）且同一终态事件的收据，避免旧代残留
-        # 的收据把后来已证明持久化的终态永久挡住。
+        # R23-FIX（§7 第 1 条）：每个判决点同源取证。收据与事件按
+        # (任务, 事件, 代次, commit, 阶段) 关联有效终态，**不依赖
+        # last_event**：审计事件（closure_deferred 等）改 last_event 也
+        # 不能让未证 pass 重新生效。显式区分旧账迁移与未知：
+        #   LEGACY → 无 op_id 的旧账终态按迁移视为已证；
+        #   UNKNOWN（收据坏/缺/写失败）→ 没有任何终态算已证；
+        #   OK → 只有 persisted 收据按操作键核证。
+        receipts, loaded = ledger._load_receipts()
+        if loaded == ReceiptState.UNKNOWN:
+            self.receipt_state = ReceiptState.UNKNOWN
+        elif loaded == ReceiptState.ABSENT:
+            self.receipt_state = (
+                ReceiptState.UNKNOWN if any(e.get("op_id") for e in events)
+                else ReceiptState.LEGACY
+            )
+        else:
+            self.receipt_state = ReceiptState.OK
+        proven_keys = {
+            ledger._receipt_key(r) for r in receipts
+            if self.receipt_state == ReceiptState.OK
+            and r.get("outcome") == WriteOutcome.PERSISTED
+        }
+        self._proven_keys = frozenset(proven_keys)
         unverified = set(ledger._unverified)
-        for receipt in ledger._read_receipts():
-            if receipt.get("outcome") != WriteOutcome.WRITTEN_PENDING:
+        # 任何非 persisted 收据（intended / not_written / written_pending）
+        # 都是未知，不因 last_event 变化而消失。
+        for r in receipts:
+            if r.get("outcome") != WriteOutcome.PERSISTED and r.get("task_id") and r.get("event"):
+                unverified.add((r.get("task_id"), r.get("event")))
+        # 反过来逐条终态取证：账上每一个 done/superseded 都必须按操作键
+        # 找到对应 persisted 收据，否则视为未证（含收据域 UNKNOWN）。
+        for e in events:
+            if e.get("event") not in ("done", "superseded"):
                 continue
-            task_id, event = receipt.get("task_id"), receipt.get("event")
-            state = self._states.get(task_id)
-            if (
-                task_id
-                and event
-                and state
-                and state.get("last_event") == event
-                and str(state.get("attempt_id")) == str(receipt.get("attempt_id"))
-                and state.get("epoch") == receipt.get("epoch")
-            ):
-                unverified.add((task_id, event))
+            proven = (
+                (self.receipt_state == ReceiptState.LEGACY and not e.get("op_id"))
+                or (self.receipt_state == ReceiptState.OK and ledger._receipt_key(e) in self._proven_keys)
+            )
+            if not proven:
+                unverified.add((e.get("task_id"), e.get("event")))
         self._unverified = frozenset(unverified)
+
+    def terminal_is_proven(self, task_id: str, event: str) -> bool:
+        """R23-FIX：判决快照内该终态是否由同源收据证明（不读盘、不依赖 last_event）。"""
+        if self.receipt_state == ReceiptState.UNKNOWN:
+            return False
+        for e in self.events:
+            if e.get("task_id") != task_id or e.get("event") != event:
+                continue
+            if self.receipt_state == ReceiptState.LEGACY and not e.get("op_id"):
+                return True
+            if self.receipt_state == ReceiptState.OK and self.ledger._receipt_key(e) in self._proven_keys:
+                return True
+        return False
 
     @property
     def states(self) -> dict[str, dict]:
@@ -1624,6 +1804,10 @@ class DecisionSnapshot:
         if self.unreadable is not None:
             return False
         if self.unverified_terminal(dep_id, "done"):
+            return False
+        # R23-FIX：判决点同源取证 —— 当前 done 状态必须由这份快照里的
+        # 持久收据证明，不能只凭折叠出来的 status 放行。
+        if not self.terminal_is_proven(dep_id, "done"):
             return False
         state = self.state_of(dep_id)
         if not state or state.get("status") != "done":
