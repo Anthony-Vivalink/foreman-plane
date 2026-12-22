@@ -530,11 +530,24 @@ class TerminalClosureTests(_Case):
         manifest = {
             str(final): {"kind": "file", "exists": True, "sha256": _sha(b"NEW\n")}
         }
+        # A journal supplies the original verdict, never an inferred pass.
+        evidence = {"raw_verdict": "pass", "acceptance_ok": True}
+        meta = {"task_id": TASK, "attempt_id": "a1", "epoch": 1, "evidence": evidence}
+        manifest[str(final)]["closure"] = {
+            "evidence_sha256": Isolation.closure_digest(evidence), "rewrite_marks": {},
+            "plan_sha256": Isolation.closure_digest({}),
+        }
+        self.ledger.append("dispatch", TASK, attempt_id="a1", epoch=1,
+                           lease_expires_at="2099-01-01T00:00:00Z")
+        owner = self.dispatcher()
+        version = owner._manifest_version(manifest)
+        commit = owner._commit_id(TASK, "a1", 1, version)
+        self.assertTrue(owner._record_published_version(TASK, "a1", 1, version, commit)[0])
         jpath = self.journal(
             {
                 "version": 2,
                 "phase": "committed",
-                "meta": {"task_id": TASK, "attempt_id": f"{TASK}-a01", "epoch": 1},
+                "meta": meta,
                 "ops": [],
                 "temps": [],
                 "manifest": manifest,
@@ -545,7 +558,7 @@ class TerminalClosureTests(_Case):
                 "final": str(jpath),
                 "action": "committed_recovered",
                 "journal": str(jpath),
-                "meta": {"task_id": TASK, "attempt_id": f"{TASK}-a01", "epoch": 1},
+                "meta": meta,
                 "ops": [],
                 "manifest": manifest,
             }

@@ -134,6 +134,7 @@ class AcceptedRegistry:
         self.revoked: set[str] = set()
         # (event index, final, commit id) of every accepted write
         self.writes: list[tuple[int, str, str | None]] = []
+        self._rewrite_marks: dict[tuple[int, str], int] = {}
         # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) —
         # (event index, **子项路径**, commit id)：每一次写入的**子项身份**。
         # 父目录的一次登记能消掉**它自己写过的那个子项**上的标记，别的
@@ -339,15 +340,23 @@ class AcceptedRegistry:
                 "commit_id": record.get("commit_id"),
             }
         )
-        self.writes.append((index, final, record.get("commit_id")))
-        # R18-FIX (R17-EVAL §6-1 第 1 条「消标按精确子项覆盖」) — 这一代
-        # 写过的**每一个子项**（含删除项）都按子项身份记一笔。
-        for rel, entry in written.items():
-            item_path = str(entry.get("item_path") or "")
-            if item_path:
-                self.item_writes.append(
-                    (index, item_path, record.get("commit_id"))
-                )
+        # Coverage (including inferred tombstones) is not a write. Only
+        # explicitly rewritten items with a frozen seed sequence may clear
+        # a mark. Legacy full manifests without this proof remain readable
+        # as versions, but do not authorize removing isolation marks.
+        rewrites = spec.get("rewrite_marks")
+        if not isinstance(rewrites, dict):
+            return
+        for rel, seq in rewrites.items():
+            if type(seq) is not int or seq < 1 or not isinstance(rel, str):
+                continue
+            if rel and (rel not in items or not written[rel].get("exists")):
+                continue
+            if not rel and not spec.get("exists", True):
+                continue
+            key = _item_path(final, rel)
+            self._rewrite_marks[index, key] = seq
+            self.item_writes.append((index, key, record.get("commit_id")))
 
     def _deleted_items(
         self,
@@ -510,6 +519,7 @@ class AcceptedRegistry:
         commit_id: Any,
         index: int,
         until: int | None = None,
+        mark_seq: int | None = None,
     ) -> bool:
         """Did ``commit_id`` write an accepted version of **this** item
         **after** the event at ``index`` (and **before** ``until``)?
@@ -556,6 +566,9 @@ class AcceptedRegistry:
             if str(written_commit or "") in self.revoked:
                 continue
             if item_key != key:
+                continue
+            frozen = self._rewrite_marks.get((event_index, key))
+            if frozen is not None and frozen != mark_seq:
                 continue
             return True
         return False
@@ -710,7 +723,7 @@ def fold_source_proof(
                 # R16-FIX (§6-1) — 消标必须绑定**它要消的那一个标记**的
                 # 序号；没有序号的消标事件（旧的、重放的）什么也消不掉。
                 continue
-            if int(mark_seq) != int(mark.get("mark_seq") or 0):
+            if type(mark_seq) is not int or mark_seq != mark.get("mark_seq"):
                 continue
             # R17-FIX (R16-EVAL §4.5) — 这次写入必须落在**打标**与**消标**
             # 之间、写的是**同一个子项**、而且那个提交**没有被撤销**。
@@ -719,6 +732,7 @@ def fold_source_proof(
                 commit_id,
                 int(mark.get("index") or 0),
                 until=index,
+                mark_seq=mark_seq,
             ):
                 continue
             marks.pop(key, None)

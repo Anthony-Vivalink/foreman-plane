@@ -540,6 +540,7 @@ class Isolation:
         #: observation after the publish compares the live target with this
         #: manifest, never with the mutable staged copy.
         self.published_manifest: dict[str, dict] = {}
+        self.seed_marks: dict[str, int] = {}
         #: R8 — errors of freezing the accepted bytes.
         self.freeze_errors: list[dict] = []
         #: R8 — journals recovered by the last publish.
@@ -2120,15 +2121,14 @@ class Isolation:
         }
 
     @staticmethod
+    def closure_digest(value: dict) -> str:
+        return _sha256_text(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+    @staticmethod
     def _fsync_dir(path: Path) -> None:
-        try:
-            fd = os.open(str(path), os.O_RDONLY)
-        except OSError:
-            return
+        fd = os.open(str(path), os.O_RDONLY)
         try:
             os.fsync(fd)
-        except OSError:
-            pass
         finally:
             os.close(fd)
 
@@ -2399,15 +2399,8 @@ class Isolation:
             # A committed batch is complete: return its immutable manifest
             # so the caller can close the sidecar / done receipt (R10-FIX
             # §3.2-4), then discard the journal.
-            safe_temps = [
-                raw for raw in payload.get("temps") or []
-                if self._safe_temp(str(raw), allowed, self.control_root)
-            ]
-            for raw in safe_temps:
-                try:
-                    Path(str(raw)).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            # A committed batch already switched its temps. Never unlink a
+            # path now occupied by another writer during read-only discovery.
             # R11-FIX (§3.4) — the committed journal is the evidence of the
             # published batch: it is **not** deleted before the receipt is
             # closed.  The caller deletes it once the receipt exists.
@@ -2722,6 +2715,10 @@ class Isolation:
         self.recovered_journals = self._recover_journal(
             jpath, write_set=write_set, meta=journal_meta
         )
+        if any(r.get("action") == "committed_recovered" for r in self.recovered_journals):
+            # Only the dispatcher can verify the winner. Never replace the
+            # previous committed journal with the next prepared batch.
+            self.publish_errors.append({"final": str(jpath), "error": "closure_pending"})
         if self.publish_errors:
             return []
         if direct != self._direct_manifest:
@@ -3044,6 +3041,34 @@ class Isolation:
         all_ops: list[tuple[Path, bytes, str | None]] = [
             item for _, _, items in plan for item in items
         ]
+
+        # Bind the seed-time mark numbers to the actual switch set, not to
+        # the (larger) coverage manifest. A committed journal is the first
+        # point at which the whole plan can be treated as executed.
+        if journal_meta and "evidence" in journal_meta:
+            journal_meta = dict(journal_meta)
+            seed_marks = journal_meta.pop("seed_marks", {})
+            switched = {_canonical(str(dst)) for dst, _, _ in all_ops}
+            evidence_sha = self.closure_digest(journal_meta["evidence"])
+            plan_sha = self.closure_digest({str(dst): _sha256_bytes(data) for dst, data, _ in all_ops})
+            for final, entry in expected.items():
+                is_dir = entry["kind"] == "dir"
+                items = entry["files"] if is_dir else {"": entry.get("sha256")}
+                rewritten = {
+                    rel for rel in items
+                    if rel in entry.get("direct_stats", {})
+                    or _canonical(str(Path(final) / rel)) in switched
+                }
+                # A directory-level mark requires a whole fresh tree.
+                if is_dir and rewritten and rewritten == set(items):
+                    rewritten.add("")
+                clear = {}
+                for rel in sorted(rewritten):
+                    key = _canonical(str(Path(final) / rel))
+                    if key in seed_marks:
+                        clear[rel] = seed_marks[key]
+                entry["closure"] = {"evidence_sha256": evidence_sha,
+                                    "plan_sha256": plan_sha, "rewrite_marks": clear}
 
         # R13-FIX (§5-2) — the trusted copies (the state of the finals before
         # the body ran) are the restore baseline of the batch.

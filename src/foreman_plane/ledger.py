@@ -385,18 +385,13 @@ class WriteOutcome:
 
 
 class ReceiptState:
-    """R23-FIX（§7 第 1 条）—— 显式区分「旧账迁移」与「未知」。
+    """Only a validated view may resolve ABSENT or PRE_ANCHOR to a proof.
 
-    ``LEGACY``  : 没有收据文件且账上没有任何 ``op_id`` —— R22 之前的旧账，
-                  终态可按迁移视为已证（不凭空制造未知，也不凭空签绿）。
-    ``OK``      : 收据文件可读且结构合法；每个终态仍要按操作键逐项核证。
-    ``UNKNOWN`` : 收据坏（坏 JSON / 非法 UTF-8 / 元素类型错）、缺（新格式
-                  账却没有收据）、或写失败 —— **不得当已证**，一律挂起。
-
-    ``ABSENT`` 是 ``_load_receipts`` 的内部中间态，须结合事件里的 ``op_id``
-    才能判成 LEGACY 或 UNKNOWN，不得直接外泄。
+    LEGACY is reserved for bare legacy records. R22 generated envelopes
+    need their old receipts, and R23 also needs exact operation ids.
     """
 
+    PRE_ANCHOR = "pre_anchor"
     OK = "receipts_ok"
     LEGACY = "legacy_migration"
     UNKNOWN = "unknown"
@@ -407,16 +402,29 @@ class ReceiptState:
     MIGRATION_OUTCOME = "migration_boundary"
 
 
+# Unlike leases and task outcomes, provenance influences future generations
+# and other tasks. Superseding a task cannot retire a missing source proof.
+_SOURCE_EVENTS = frozenset({
+    "accepted_version", "accepted_generation", "accepted_revoked",
+    "final_proven", "final_unproven",
+})
+
+
+class _Fold(dict[str, dict]):
+    """Keep provenance alongside the fold, out of public task payloads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.effective: dict[tuple[str, str], int] = {}
+        self.starts: dict[str, int] = {}
+
+
 class Ledger:
     """Append-only JSONL ledger."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
         self.last_write_outcome: str = WriteOutcome.NOT_WRITTEN
-        # R21-FIX（§7 第 1 条）：按 (操作 ID, 写入阶段) 记录可恢复结果。
-        # fsync 未证明的终态写（部分写）保守按“待核实”留存，不因字节可见
-        # 就放行依赖。成功持久化同一操作时清除该待核实项。
-        self._unverified: set[tuple[str, str]] = set()
         self._op_seq = 0
 
     # ------------------------------------------------------------------
@@ -436,93 +444,168 @@ class Ledger:
         拿后一次操作的证明给前一次操作借证。
         """
         return (
-            str(entry.get("op_id") or ""),
-            str(entry.get("task_id") or ""),
-            str(entry.get("event") or ""),
-            str(entry.get("attempt_id") or ""),
-            entry.get("epoch"),
-            str(entry.get("commit_id") or ""),
-            str(entry.get("stage") or "append"),
+            entry.get("op_id"), entry.get("task_id"), entry.get("event"),
+            entry.get("attempt_id"), entry.get("epoch"), entry.get("commit_id"),
+            entry.get("stage", "append"),
         )
+
+    @staticmethod
+    def _source_digest(fields: dict) -> str:
+        """Distinct items, marks and full manifests are not interchangeable."""
+        payload = {k: fields[k] for k in (
+            "generation", "final", "rel", "kind", "exists", "sha256", "mark_seq",
+        ) if k in fields}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     @classmethod
     def _operation_key(cls, entry: dict) -> tuple:
-        """一次「操作」的六元身份（不含 op_id）——重试替代关系的分组键。"""
-        return cls._receipt_key(entry)[1:]
+        """A retry replaces one operation, never another manifest item."""
+        key = cls._receipt_key(entry)[1:]
+        if entry.get("event") in _SOURCE_EVENTS:
+            digest = entry.get("source_digest") if "outcome" in entry else cls._source_digest(entry)
+            key += (digest,)
+        return key
 
-    @staticmethod
-    def _operation_head(entry: dict) -> tuple:
-        """粗查询用的 (任务, 事件, attempt, epoch) 前缀，不是取证键。"""
-        return (
-            str(entry.get("task_id") or ""),
-            str(entry.get("event") or ""),
-            str(entry.get("attempt_id") or ""),
-            entry.get("epoch"),
-        )
+    def _sync_fence_path(self) -> Path:
+        return self.path.with_name(self._receipt_path().name + ".syncing")
 
     def _sync_anchor_path(self) -> Path:
         """R24-FIX：结果收据目录同步的耐久证明锚点。"""
         return self.path.with_name(self._receipt_path().name + ".synced")
 
-    def _anchor_matches(self, raw: bytes) -> bool:
-        """收据字节必须有「文件 fsync + 目录 fsync 均成功」的锚点才算已知。"""
-        try:
-            anchor = json.loads(self._sync_anchor_path().read_bytes().decode("utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            return False
+    @staticmethod
+    def _valid_receipt(row: dict) -> bool:
+        if row.get("event") == ReceiptState.MIGRATION_EVENT:
+            return (
+                row.get("outcome") == ReceiptState.MIGRATION_OUTCOME
+                and type(row.get("legacy_event_count")) is int
+                and type(row.get("pre_anchor_event_count", 0)) is int
+                and not row.get("op_id")
+            )
         return (
-            isinstance(anchor, dict)
-            and anchor.get("sha256") == hashlib.sha256(raw).hexdigest()
+            isinstance(row.get("event"), str) and bool(row["event"])
+            and row.get("stage") == "append"
+            and row.get("outcome") in (
+                WriteOutcome.INTENDED, WriteOutcome.NOT_WRITTEN,
+                WriteOutcome.WRITTEN_PENDING, WriteOutcome.PERSISTED,
+            )
+            and all(k in row for k in ("task_id", "attempt_id", "epoch", "commit_id", "ts"))
+            and all(row.get(k) is None or isinstance(row[k], str)
+                    for k in ("task_id", "attempt_id", "commit_id", "final", "rel"))
+            and (row["epoch"] is None or type(row["epoch"]) is int)
+            and ("op_id" not in row or (isinstance(row["op_id"], str) and bool(row["op_id"])))
+            and all(k not in row or isinstance(row[k], str)
+                    for k in ("superseded_by_op_id", "source_digest"))
         )
 
     def _load_receipts(self) -> tuple[list[dict], str]:
-        """读收据并返回 ``(收据, 状态)``；坏/缺/类型错一律显式标 UNKNOWN。"""
-        path = self._receipt_path()
+        """Decode storage only. Never infer a legacy ledger from a bad anchor."""
         try:
-            raw = path.read_bytes()
-        except FileNotFoundError:
-            return [], ReceiptState.ABSENT
-        except OSError:
+            try:
+                self._sync_fence_path().stat()
+            except FileNotFoundError:
+                pass
+            else:
+                return [], ReceiptState.UNKNOWN
+            try:
+                anchor = json.loads(self._sync_anchor_path().read_bytes().decode("utf-8"))
+                if not isinstance(anchor, dict):
+                    return [], ReceiptState.UNKNOWN
+            except FileNotFoundError:
+                anchor = None
+            try:
+                raw = self._receipt_path().read_bytes()
+            except FileNotFoundError:
+                return [], ReceiptState.ABSENT if anchor is None else ReceiptState.UNKNOWN
+            rows = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
             return [], ReceiptState.UNKNOWN
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        if not isinstance(rows, list) or not rows or not all(
+            isinstance(r, dict) and self._valid_receipt(r) for r in rows
+        ):
             return [], ReceiptState.UNKNOWN
-        if not isinstance(payload, list):
+        ids = [r["op_id"] for r in rows if r.get("op_id")]
+        if len(ids) != len(set(ids)):
             return [], ReceiptState.UNKNOWN
-        receipts = [r for r in payload if isinstance(r, dict)]
-        # R22-EVAL §4：合法 JSON `[null]` 会让 gate / append 抛 AttributeError；
-        # 有非 dict 元素即整份判 UNKNOWN（未知不得当已证）。
-        if len(receipts) != len(payload):
-            return receipts, ReceiptState.UNKNOWN
-        # R24-FIX（§7 第 1 条）：结果目录同步属于可恢复证明的一部分。
-        # 锚点不匹配说明最后一次收据写没有证明「目录项已耐久」，新实例
-        # 不得据此放行（§3.1 收据目录同步失败后判决分裂）。旧格式收据域
-        # （全无 op_id）按迁移界线处理，不凭空制造未知。
-        if not self._anchor_matches(raw):
-            if any(r.get("op_id") for r in receipts):
-                return receipts, ReceiptState.UNKNOWN
-            return receipts, ReceiptState.LEGACY
-        return receipts, ReceiptState.OK
+        markers = sum(r.get("event") == ReceiptState.MIGRATION_EVENT for r in rows)
+        if anchor is None:
+            # R22/R23 never emitted a marker or retry links. A lost R24
+            # anchor must not silently downgrade a modern receipt table.
+            if markers or any("superseded_by_op_id" in r or "replaces_op_id" in r for r in rows):
+                return [], ReceiptState.UNKNOWN
+            return rows, ReceiptState.PRE_ANCHOR
+        if markers != 1 or anchor.get("sha256") != hashlib.sha256(raw).hexdigest():
+            return [], ReceiptState.UNKNOWN
+        return rows, ReceiptState.OK
+
+    @staticmethod
+    def _needs_receipt(event: dict) -> bool:
+        # R22 and earlier generated envelopes are indistinguishable when
+        # copied without their table. Only bare pre-receipt records migrate
+        # by convention; a count of no-id events is NOT proof of an envelope.
+        return "op_id" in event or ("actor" in event and "detail" in event)
+
+    def _resolve_receipts(
+        self, events: list[dict], rows: list[dict], state: str,
+    ) -> tuple[list[dict], str]:
+        """Validate old evidence without writing during reads.
+
+        R22/23 stored the last receipt per six-field key, not a history.
+        Require a matching row for every generated key, and the actual
+        last op_id for R23. Freeze that prefix on the first locked append.
+        """
+        if state == ReceiptState.UNKNOWN:
+            return [], state
+        if state == ReceiptState.OK:
+            marker = next(r for r in rows if r["event"] == ReceiptState.MIGRATION_EVENT)
+            boundary = marker["legacy_event_count"]
+            if not (0 <= boundary <= len(events)
+                    and 0 <= marker.get("pre_anchor_event_count", 0) <= len(events)):
+                return [], ReceiptState.UNKNOWN
+            if any("op_id" in e for e in events[:boundary]):
+                return [], ReceiptState.UNKNOWN
+            return rows, state
+        if state == ReceiptState.ABSENT:
+            if any(self._needs_receipt(e) for e in events):
+                return [], ReceiptState.UNKNOWN
+            return [], ReceiptState.LEGACY
+        heads = {}
+        boundary = len(events)
+        for index, e in enumerate(events):
+            if "op_id" in e:
+                if not e["op_id"] or (e.get("detail") or {}).get("op_id") != e["op_id"]:
+                    return [], ReceiptState.UNKNOWN
+                boundary = min(boundary, index)
+            elif index >= boundary:
+                return [], ReceiptState.UNKNOWN
+            if self._needs_receipt(e):
+                heads[self._receipt_key(e)[1:]] = e
+        by_key = {self._receipt_key(r)[1:]: r for r in rows}
+        if len(rows) != len(by_key) or heads.keys() != by_key.keys():
+            return [], ReceiptState.UNKNOWN
+        if any(self._receipt_key(e) != self._receipt_key(by_key[key]) for key, e in heads.items()):
+            return [], ReceiptState.UNKNOWN
+        return [self._migration_marker(boundary, len(events)), *rows], ReceiptState.OK
+
+    @staticmethod
+    def _migration_marker(boundary: int, pre_anchor: int = 0) -> dict:
+        return {
+            "op_id": "", "task_id": "", "stage": "append",
+            "event": ReceiptState.MIGRATION_EVENT,
+            "outcome": ReceiptState.MIGRATION_OUTCOME,
+            "legacy_event_count": boundary, "pre_anchor_event_count": pre_anchor,
+            "ts": iso(utcnow()),
+        }
 
     def _read_receipts(self) -> list[dict]:
         return self._load_receipts()[0]
 
     def receipt_state(self, events: list[dict] | None = None) -> str:
-        """当前收据域的状态：LEGACY / OK / UNKNOWN（见 :class:`ReceiptState`）。"""
-        _receipts, state = self._load_receipts()
-        if state != ReceiptState.ABSENT:
-            return state
-        if events is None:
-            try:
-                events = self.events(strict=True)
-            except Exception:
-                return ReceiptState.UNKNOWN
-        # 新格式账（事件带 op_id）却没有收据 = 收据缺失 = 未知；
-        # 只有完全没有 op_id 的旧账才按「旧账迁移」处理。
-        if any(e.get("op_id") for e in events):
+        """Use the same stable view as proof queries, not a detached event list."""
+        try:
+            return self.read_view(strict=True)[2]
+        except (LedgerUnreadable, OSError, ValueError, TypeError, AttributeError):
             return ReceiptState.UNKNOWN
-        return ReceiptState.LEGACY
 
     def _new_op_id(self, task_id: str | None, event: str, fields: dict) -> str:
         """主账操作与收据共用的操作 ID（写前生成，随事件一起落账）。"""
@@ -555,41 +638,38 @@ class Ledger:
                 pass
 
     def _write_receipts(self, receipts: list[dict]) -> None:
-        """R24-FIX：只有收据与其目录同步锚点都耐久，整次写才算成功。
+        """Publish only after BOTH directory syncs, never upon rename.
 
-        锚点在收据的目录 fsync **之后**再写；若期间任一步失败，锚点仍是
-        上一版收据的摘要，新实例读到当前收据会判 UNKNOWN 而一致拒绝，
-        不会出现「本实例拒绝、新实例放行」的分裂（§3.1）。
+        The fence is created before replacing the table. Its directory
+        entry is synced by the table's own directory fsync, before the new
+        anchor can be visible. Remove it only after successful publication
+        or successful rollback. A crash or failed rollback can leave a
+        stale fence (requiring reconciliation), never a false positive.
         """
-        path = self._receipt_path()
+        path, anchor = self._receipt_path(), self._sync_anchor_path()
+        fence = self._sync_fence_path()
         data = json.dumps(receipts, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        try:
-            previous: bytes | None = path.read_bytes()
-        except OSError:
-            previous = None
-        anchor = json.dumps(
-            {"sha256": hashlib.sha256(data).hexdigest(), "ts": iso(utcnow())},
-            ensure_ascii=False, sort_keys=True,
-        ).encode("utf-8")
+        proof = json.dumps({"sha256": hashlib.sha256(data).hexdigest(), "ts": iso(utcnow())}).encode()
+        previous = {}
+        for target in (path, anchor):
+            try:
+                previous[target] = target.read_bytes()
+            except FileNotFoundError:
+                previous[target] = None
+        fence.touch(exist_ok=False)
         try:
             self._write_durable(path, data)
-            self._write_durable(self._sync_anchor_path(), anchor)
+            self._write_durable(anchor, proof)
         except OSError:
-            # os.replace 可能已经让新收据可见，但目录同步没证明。把**上一版**
-            # 收据与它的锚点耐久写回，收据域回到已知状态：既不留下
-            # 「锚点不匹配的未知表」（会卡死后续重试），也不允许未知表被
-            # 一次无关写空表覆盖。恢复写失败则继续抛出，调用方一律挂起。
-            if previous is not None:
-                old_anchor = json.dumps(
-                    {"sha256": hashlib.sha256(previous).hexdigest(), "ts": iso(utcnow())},
-                    ensure_ascii=False, sort_keys=True,
-                ).encode("utf-8")
-                try:
-                    self._write_durable(path, previous)
-                    self._write_durable(self._sync_anchor_path(), old_anchor)
-                except OSError:
-                    pass
+            # Never mint an anchor for unanchored or unverified old bytes.
+            for target, old in previous.items():
+                if old is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    self._write_durable(target, old)
+            fence.unlink()
             raise
+        fence.unlink()
 
     def _receipt_entry(
         self, op_id: str, task_id: str | None, event: str, fields: dict,
@@ -605,63 +685,36 @@ class Ledger:
             "stage": stage,
             "outcome": outcome,
             "ts": iso(utcnow()),
+            **({"source_digest": self._source_digest(fields)} if event in _SOURCE_EVENTS else {}),
         }
 
     def _store_receipt(self, entry: dict) -> bool:
-        """R24-FIX：精确按 op_id 存证，显式记录重试替代与迁移界线。
-
-        * **未知表不得空表覆盖**：``_load_receipts`` 判 UNKNOWN（坏 JSON /
-          非法 UTF-8 / 目录同步锚点不匹配）时直接拒写，不许由一次无关
-          note 把未知表刷成只含 note 的 OK 表（§3.3）。
-        * **重试替代关系**：同一 (任务, 事件, 代次, commit, 阶段) 的旧
-          op_id 被新 op_id 取代时，旧条记 ``superseded_by_op_id``，新条记
-          ``replaces_op_id``；被取代的失败写不再算未证，合法重试成功后
-          不要求每条历史写都有独立成功证明（§3.2 末尾）。
-        * **旧账迁移界线**：收据域首次建立时，把当时主账上无 op_id 的
-          事件数记成一条 marker，界前按迁移视为已证，界后逐 op_id 取证。
-        """
-        receipts, state = self._load_receipts()
-        if state == ReceiptState.UNKNOWN:
-            return False
-        key = self._receipt_key(entry)
-        op_id = entry.get("op_id")
-        op_key = self._operation_key(entry)
-        if not any(
-            r.get("event") == ReceiptState.MIGRATION_EVENT for r in receipts
-        ):
+        """Keep one predecessor per operation, not a copy of the entire ancestry."""
+        rows, state = self._load_receipts()
+        if state in (ReceiptState.ABSENT, ReceiptState.PRE_ANCHOR):
             try:
-                legacy = len([e for e in self.events() if not e.get("op_id")])
-            except Exception:
+                events = self.events(strict=True)
+                rows, state = self._resolve_receipts(events, rows, state)
+            except (LedgerUnreadable, TypeError, ValueError, AttributeError):
                 return False
-            receipts.append({
-                "op_id": "",
-                "task_id": "",
-                "event": ReceiptState.MIGRATION_EVENT,
-                "outcome": ReceiptState.MIGRATION_OUTCOME,
-                "stage": "append",
-                "legacy_event_count": legacy,
-                "ts": iso(utcnow()),
-            })
-        replaced = [
-            r for r in receipts
-            if self._operation_key(r) == op_key and r.get("op_id") != op_id
-        ]
-        kept: list[dict] = []
-        for r in receipts:
-            if self._receipt_key(r) == key:
-                continue  # 同一 op_id 的意图 → 结果收束
-            if self._operation_key(r) == op_key and r.get("op_id") != op_id:
-                r = dict(r)
-                r["superseded_by_op_id"] = op_id
-                r["superseded_reason"] = "retry_replaces_operation"
-            kept.append(r)
-        stored = dict(entry)
-        if replaced:
-            stored["replaces_op_id"] = replaced[-1].get("op_id")
-            stored["retry_of_op_ids"] = [r.get("op_id") for r in replaced]
-        kept.append(stored)
+            if state == ReceiptState.LEGACY:
+                rows = [self._migration_marker(len(events))]
+        if state == ReceiptState.UNKNOWN or not self._valid_receipt(entry):
+            return False
+        key = self._operation_key(entry)
+        previous = next((r for r in reversed(rows) if self._operation_key(r) == key), None)
+        if entry["outcome"] == WriteOutcome.INTENDED:
+            if previous and previous.get("op_id"):
+                previous["superseded_by_op_id"] = entry["op_id"]
+                entry["replaces_op_id"] = previous["op_id"]
+            rows.append(entry)
+        else:
+            if (not previous or previous.get("op_id") != entry["op_id"]
+                    or previous["outcome"] != WriteOutcome.INTENDED):
+                return False
+            previous.update(entry)
         try:
-            self._write_receipts(kept)
+            self._write_receipts(rows)
         except OSError:
             return False
         return True
@@ -701,54 +754,10 @@ class Ledger:
         epoch: int | None = None, commit_id: str | None = None,
         op_id: str | None = None,
     ) -> bool:
-        """R23-FIX：该终态写是否被证明持久化（fsync 成功，跨实例可读）。
-
-        * 收据域为 UNKNOWN（坏/缺/写失败）→ 一律 False，未知不得当已证；
-        * 旧账迁移（LEGACY）且账上确有该终态事件 → 按迁移视为已证；
-        * 收据 OK → 必须有 ``persisted`` 收据，且按 (任务, 事件, 代次,
-          commit, 阶段) 关联到有效终态，不依赖 ``last_event``；
-        * 同一操作键出现**多个不同 commit** 的收据时（R22-EVAL §4.1
-          「重放借别的提交清 pending」），必须精确匹配 ``commit_id``，
-          不许拿别的提交的持久化收据借证。
-        """
-        receipts, loaded = self._load_receipts()
-        if loaded == ReceiptState.UNKNOWN:
-            return False
-        key_head = self._operation_head({
-            "task_id": task_id, "event": event,
-            "attempt_id": attempt_id, "epoch": epoch,
-        })
-        if loaded == ReceiptState.ABSENT:
-            try:
-                events = self.events(strict=True)
-            except Exception:
-                return False
-            if any(e.get("op_id") for e in events):
-                return False  # 新格式账缺收据 = 未知
-            return any(
-                e.get("event") == event
-                and str(e.get("attempt_id") or "") == str(attempt_id or "")
-                and e.get("epoch") == epoch
-                for e in events
-            )
-        candidates = [
-            r for r in receipts
-            if self._operation_head(r) == key_head
-            and self._receipt_key(r)[6] == "append"
-            and (op_id is None or r.get("op_id") == op_id)
-        ]
-        # R23-FIX：候选里出现多个不同 commit 时精确匹配，不许借别的提交。
-        # 单候选的错配契约仍属恢复重放支路（§4.2 / §7 第 2 条）：既有
-        # test_r22_unified_admission.py:255–284 依赖它，边界禁止改既有测试
-        # 期望；放行侧的精确绑定由 DecisionSnapshot 的全键完成。
-        if commit_id is not None and len({str(r.get("commit_id") or "") for r in candidates}) > 1:
-            candidates = [
-                r for r in candidates
-                if str(r.get("commit_id") or "") == str(commit_id)
-            ]
-        if op_id is not None:
-            candidates = [r for r in candidates if r.get("op_id") == op_id]
-        return any(r.get("outcome") == WriteOutcome.PERSISTED for r in candidates)
+        """Check the current folded operation in a single strict read view."""
+        return self.decision_snapshot().write_is_proven(
+            task_id, event, attempt_id, epoch, commit_id, op_id
+        )
 
     # ------------------------------------------------------------------
     # writing
@@ -769,7 +778,7 @@ class Ledger:
         # folded state never has a lease whose expiry is unknown.
         if (
             event in ("attempt", "dispatch", "running", "heartbeat", "retry", "stale")
-            and not record.get("lease_expires_at")
+            and "lease_expires_at" not in record
             and record.get("lease_s") is not None
         ):
             base = parse_timestamp(record.get("ts")) or utcnow()
@@ -806,8 +815,10 @@ class Ledger:
             outcome = WriteOutcome.NOT_WRITTEN
             try:
                 with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(line)
+                    # write() may have flushed a prefix before raising.
                     outcome = WriteOutcome.WRITTEN_PENDING
+                    if handle.write(line) != len(line):
+                        raise OSError("short ledger write")
                     handle.flush()
                     os.fsync(handle.fileno())
             except OSError as exc:
@@ -818,8 +829,6 @@ class Ledger:
                 self.record_write_outcome(
                     op_id, task_id, event, fields, outcome
                 )
-                if task_id:
-                    self._unverified.add((task_id, event))
                 raise LedgerRepairError(
                     self.path, f"append not verified: {exc}"
                 ) from exc
@@ -829,14 +838,10 @@ class Ledger:
                 op_id, task_id, event, fields, WriteOutcome.PERSISTED
             ):
                 self.last_write_outcome = WriteOutcome.WRITTEN_PENDING
-                if task_id:
-                    self._unverified.add((task_id, event))
                 raise LedgerRepairError(
                     self.path, "receipt could not be persisted"
                 )
             self.last_write_outcome = WriteOutcome.PERSISTED
-            if task_id:
-                self._unverified.discard((task_id, event))
         return record
 
     # ------------------------------------------------------------------
@@ -910,6 +915,10 @@ class Ledger:
         except RecursionError:
             return "overlimit", None
         except ValueError as exc:
+            # Extra data means JSON already consumed one whole value. A
+            # cancellation followed by a torn append is not a pure fragment.
+            if isinstance(exc, json.JSONDecodeError) and exc.msg == "Extra data":
+                return "ambiguous", None
             message = str(exc).lower()
             if "exceeds the limit" in message or "integer string conversion" in message:
                 # Python 3.10.12 的整数转换上限（4300 位）是资源超限，不是语法错。
@@ -960,14 +969,15 @@ class Ledger:
     def _view_version(self) -> tuple:
         """R24-FIX：主账、收据、同步锚点与锁文件的共同读版本指纹。"""
         out: list = []
-        for path in (self.path, self._receipt_path(), self._sync_anchor_path(), self._lock_path()):
+        for path in (self.path, self._receipt_path(), self._sync_anchor_path(),
+                     self._sync_fence_path(), self._lock_path()):
             try:
                 st = path.stat()
-                out.append((st.st_size, st.st_mtime_ns, st.st_ino))
+                out.append((st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
             except FileNotFoundError:
                 out.append(None)
             except OSError:
-                out.append(("error",))
+                raise LedgerUnreadable(path, detail="cannot stat decision view")
         return tuple(out)
 
     @contextmanager
@@ -1014,6 +1024,7 @@ class Ledger:
                 events = self.events(strict=strict)
                 receipts, loaded = self._load_receipts()
                 if self._view_version() == before:
+                    receipts, loaded = self._resolve_receipts(events, receipts, loaded)
                     return events, receipts, loaded, before
         raise LedgerUnreadable(
             self.path, "unreadable",
@@ -1128,8 +1139,18 @@ class Ledger:
         outcome = WriteOutcome.NOT_WRITTEN
         try:
             quarantine.parent.mkdir(parents=True, exist_ok=True)
-            with open(quarantine, "ab") as handle:
-                handle.write(tail if tail.endswith(b"\n") else tail + b"\n")
+            # On a retry of the same untruncated tail the sidecar bytes
+            # may already exist. Sync them again, don't append a second copy.
+            # Include its original offset so a later, identical torn write
+            # at a different position retains its own audit evidence.
+            fragment = f"# ledger offset {head_len}\n".encode() + tail + b"\n"
+            with open(quarantine, "a+b") as handle:
+                handle.seek(0, os.SEEK_END)
+                end = handle.tell()
+                handle.seek(max(0, end - len(fragment) - 1))
+                suffix = handle.read()
+                if suffix not in (fragment, b"\n" + fragment):
+                    handle.write(fragment)
                 outcome = WriteOutcome.WRITTEN_PENDING
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1273,15 +1294,15 @@ class Ledger:
     # ------------------------------------------------------------------
     # folding
     # ------------------------------------------------------------------
-    def _fold(self, events: list[dict]) -> dict[str, dict]:
+    def _fold(self, events: list[dict]) -> _Fold:
         """Fold a ready-made event list into ``task_id -> state``.
 
         R22-FIX（§7 第 1 条）—— 把折叠逻辑与读账解耦：gate / 图 / ready /
         租约 / 失权 / 恢复都从**同一份严格事件快照**折叠，避免两次读之间
         账本变化导致判决分叉（R21-EVAL §4 检查时间窗）。
         """
-        folded: dict[str, dict] = {}
-        for record in events:
+        folded = _Fold()
+        for index, record in enumerate(events):
             task_id = record.get("task_id")
             if not task_id:
                 continue
@@ -1348,7 +1369,26 @@ class Ledger:
             event_epoch = _as_int(field("epoch"))
             current_epoch = _as_int(state.get("epoch"))
 
+            attempt_id = field("attempt_id")
+            current_attempt = state.get("attempt_id")
+            different_attempt = bool(current_attempt and attempt_id and current_attempt != attempt_id)
+            terminal = state["status"] in ("done", "cancelled", "refused", "stale")
             if kind in ("dispatch", "attempt"):
+                if current_epoch is not None and (
+                    event_epoch is None or event_epoch < current_epoch
+                    or (event_epoch == current_epoch and (different_attempt or terminal))
+                ):
+                    continue  # neither rewind nor reopen a finished generation
+                if (event_epoch != current_epoch or different_attempt
+                        or (attempt_id and not current_attempt and current_epoch is None)):
+                    # An attempt is visible before its dispatch. It cannot
+                    # inherit the previous terminal or the old owner's lease.
+                    folded.starts[task_id] = index
+                    state.update(
+                        status="attempt", attempt_id=None, verdict=None, acceptance_ok=None,
+                        exit_code=None, acceptance_evidence=None, lease_expires_at=None,
+                        lease_s=None, last_heartbeat_at=None, attempt_dir=None,
+                    )
                 if kind == "dispatch":
                     state["status"] = "dispatched"
                     state["verdict"] = None
@@ -1357,7 +1397,6 @@ class Ledger:
                     state["needs_api"] = list(field("needs_api") or [])
                     state["acceptance"] = field("acceptance")
                     state["needs_api_pending"] = bool(field("needs_api_pending"))
-                attempt_id = field("attempt_id")
                 epoch = event_epoch
                 if attempt_id is not None or epoch is not None:
                     state["attempt_aware"] = True
@@ -1373,15 +1412,17 @@ class Ledger:
                         int(state.get("last_attempt") or 0), epoch
                     )
                 state["attempt_dir"] = field("attempt_dir") or state.get("attempt_dir")
-                state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                state["lease_expires_at"] = field("lease_expires_at", state.get("lease_expires_at"))
                 state["lease_s"] = field("lease_s") or state.get("lease_s")
             elif kind == "running":
-                if self._is_superseded(state, event_epoch):
+                if (self._is_superseded(state, event_epoch) or different_attempt
+                        or (terminal and state["attempt_aware"])):
                     self._count_late_receipt(state, record, field)
+                    continue
                 else:
                     state["status"] = "running"
                     state["agent"] = field("agent") or state.get("agent")
-                    state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                    state["lease_expires_at"] = field("lease_expires_at", state.get("lease_expires_at"))
                     state["lease_s"] = field("lease_s") or state.get("lease_s")
             elif kind == "blocked":
                 # A refusal belongs to the **request** that was refused, not
@@ -1412,8 +1453,9 @@ class Ledger:
                 # published nothing: the task is *not* done, it is
                 # ``refused`` — re-dispatchable, and no longer holding the
                 # plane (the lease dies with the attempt).
-                if self._is_superseded(state, event_epoch):
+                if terminal or self._is_superseded(state, event_epoch) or different_attempt:
                     self._count_late_receipt(state, record, field)
+                    continue
                 else:
                     state["status"] = "refused"
                     state["verdict"] = "fail"
@@ -1422,10 +1464,13 @@ class Ledger:
                     state["refused_at"] = record.get("ts")
                     state["refused_evidence"] = field("evidence")
             elif kind == "done":
-                if self._is_superseded(state, event_epoch):
+                if (self._is_superseded(state, event_epoch) or different_attempt
+                        or (current_epoch is not None and event_epoch is None)
+                        or (current_attempt and not attempt_id)):
                     # the receipt belongs to an attempt that was cancelled
                     # or superseded — it must not mark the task as done
                     self._count_late_receipt(state, record, field)
+                    continue
                 else:
                     state["status"] = "done"
                     state["verdict"] = field("verdict")
@@ -1459,9 +1504,7 @@ class Ledger:
                 # whose lease was taken over must not push the deadline of
                 # the attempt that took over (R4-FIX): the heartbeat of a
                 # superseded epoch is counted and ignored.
-                if self._is_superseded(state, event_epoch) or str(
-                    state.get("status") or ""
-                ) in ("done", "cancelled", "stale"):
+                if self._is_superseded(state, event_epoch) or different_attempt or terminal:
                     state["ignored_heartbeats"] = int(state.get("ignored_heartbeats") or 0) + 1
                     log = state.setdefault("ignored_heartbeat_log", [])
                     log.append(
@@ -1474,15 +1517,21 @@ class Ledger:
                         }
                     )
                     del log[:-20]
+                    continue
                 else:
                     state["last_heartbeat_at"] = record.get("ts")
-                    state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                    state["lease_expires_at"] = field("lease_expires_at", state.get("lease_expires_at"))
                     state["lease_s"] = field("lease_s") or state.get("lease_s")
             elif kind == "stale":
+                # A task-level reclaim allows a NEW attempt, never reopens
+                # this one. A scoped late worker cannot reclaim a winner.
+                if event_epoch is not None or attempt_id:
+                    if terminal or self._is_superseded(state, event_epoch) or different_attempt:
+                        continue
                 state["status"] = "stale"
                 state["stale_reason"] = field("reason")
                 state["recoveries"] = int(state.get("recoveries") or 0) + 1
-                state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                state["lease_expires_at"] = field("lease_expires_at", state.get("lease_expires_at"))
             elif kind == "checkpoint":
                 state["checkpoint_count"] = int(state.get("checkpoint_count") or 0) + 1
                 step = field("step")
@@ -1497,11 +1546,14 @@ class Ledger:
                     if artifact not in artifacts:
                         artifacts.append(str(artifact))
             elif kind == "retry":
+                if terminal or self._is_superseded(state, event_epoch) or different_attempt:
+                    continue
                 state["retries"] = int(state.get("retries") or 0) + 1
                 attempt = _as_int(field("attempt"))
                 if attempt is not None:
                     state["last_attempt"] = max(int(state.get("last_attempt") or 0), attempt)
-                state["lease_expires_at"] = field("lease_expires_at") or state.get("lease_expires_at")
+                state["lease_expires_at"] = field("lease_expires_at", state.get("lease_expires_at"))
+            folded.effective[task_id, kind] = index
             # An unknown kind is ignored on purpose: an old reader must stay
             # able to fold a ledger written by a newer plane.
         return folded
@@ -1540,7 +1592,7 @@ class Ledger:
             return False
         if event_epoch is not None and event_epoch != current:
             return True
-        if state.get("status") == "cancelled":
+        if state.get("status") in ("cancelled", "refused"):
             return True
         if state.get("status") == "stale":
             return True
@@ -1743,7 +1795,7 @@ class Ledger:
 
     def unverified_terminal(self, task_id: str, event: str = "done") -> bool:
         """R21-FIX：该任务是否有未证明持久化的终态写（部分写保守待核实）。"""
-        return (task_id, event) in self._unverified
+        return self.decision_snapshot().unverified_terminal(task_id, event)
 
     def decision_snapshot(self) -> "DecisionSnapshot":
         """R22-FIX（§7 第 1 条）：一次严格读喂给所有放行点的判决快照。
@@ -1918,111 +1970,225 @@ class DecisionSnapshot:
         self.ledger = ledger
         self.unreadable: BaseException | None = None
         try:
-            # R24-FIX（§7 第 1 条）：主账与收据共用同一读版本，变更则重取。
-            events, receipts, loaded, version = ledger.read_view(strict=True)
-        except Exception as exc:  # 严格读/版本不稳定一律 fail-closed，不签绿
-            self.unreadable = exc
-            events, receipts, loaded, version = [], [], ReceiptState.UNKNOWN, ()
-        self.events = events
-        self.version = version
-        # 同一份事件 → 同一份折叠状态与图，保证 gate/ready/租约判决一致。
-        self._states = ledger._fold(events)
-        self._graph = ledger._graph_from_events(events)
-        if loaded == ReceiptState.UNKNOWN:
-            self.receipt_state = ReceiptState.UNKNOWN
-        elif loaded == ReceiptState.ABSENT:
-            self.receipt_state = (
-                ReceiptState.UNKNOWN if any(e.get("op_id") for e in events)
-                else ReceiptState.LEGACY
-            )
-        else:
+            for _ in range(5):
+                events, rows, loaded, version = ledger.read_view(strict=True)
+                states = ledger._fold(events)
+                graph = ledger._graph_from_events(events)
+                # A writer can finish between releasing the view lock and
+                # the end of the fold. Reconcile from disk, not an instance
+                # cache that would miss another writer's retry.
+                if ledger._view_version() == version:
+                    break
+            else:
+                raise LedgerUnreadable(ledger.path, detail="unstable decision fold")
+            self.events, self.version = events, version
+            self._states, self._graph = states, graph
             self.receipt_state = loaded
-        # R24-FIX：旧账迁移界线。marker 显式记录了收据域建立时账上无
-        # op_id 的事件数；界前的旧格式事件按迁移视为已证，界后的每个
-        # 操作必须逐 op_id 取证。无 marker 时按「首个 op_id 事件」推界。
-        marker = next(
-            (r for r in receipts if r.get("event") == ReceiptState.MIGRATION_EVENT),
-            None,
-        )
-        first_new = next(
-            (i for i, e in enumerate(events) if e.get("op_id")), len(events)
-        )
-        self.migration_boundary = (
-            int(marker.get("legacy_event_count") or 0)
-            if marker is not None else first_new
-        )
-        self._proven_keys = frozenset(
-            ledger._receipt_key(r) for r in receipts
-            if self.receipt_state == ReceiptState.OK
-            and r.get("outcome") == WriteOutcome.PERSISTED
-        )
-        unverified = set(ledger._unverified)
-        # 被合法重试取代的旧操作（收据里有 superseded_by_op_id）不再要求
-        # 独立成功证明；主账里那一行仍在，但不能因此把当前有效操作卡死。
-        superseded_op_ids = {
-            r.get("op_id") for r in receipts if r.get("superseded_by_op_id")
+            self._index_proofs(rows)
+        except Exception as exc:  # malformed or unreadable evidence cannot grant authority
+            self.unreadable = exc
+            self.events, self.version = [], ()
+            self._states, self._graph = _Fold(), {}
+            self.receipt_state = ReceiptState.UNKNOWN
+            self._index_proofs([])
+
+    def _closed_legacy_batches(self, end: int, by_id: dict) -> set[int]:
+        """R23 stored only the last detail receipt per commit.
+
+        Never treat it as a receipt for its siblings. An independently
+        persisted *later* done can, however, attest the atomic generation:
+        require its exact version, recomputed commit and full detail set.
+        This grants no individual write proof for the discarded receipts.
+        """
+        batches = {}
+        covered = set()
+        identity = ("task_id", "attempt_id", "epoch")
+        for i, event in enumerate(self.events[:end]):
+            commit = event.get("commit_id")
+            if not commit or not event.get("op_id"):
+                continue
+            if event.get("event") == "accepted_version":
+                batches.setdefault(commit, []).append(i)
+                continue
+            if event.get("event") != "done" or commit not in batches:
+                continue
+            indices = batches.pop(commit)
+            version = event.get("published_version")
+            if (len(indices) < 2 or event.get("verdict") != "pass" or event.get("superseded")
+                    or event.get("acceptance_ok") is False or event.get("commit") != "published"
+                    or not isinstance(version, dict) or set(version) != {"files", "dirs"}):
+                continue
+            head = self.events[indices[-1]]
+            for line in (head, event):
+                row = by_id.get(line["op_id"], {})
+                if (row.get("outcome") != WriteOutcome.PERSISTED or row.get("superseded_by_op_id")
+                        or self.ledger._receipt_key(row) != self.ledger._receipt_key(line)):
+                    break
+            else:
+                owner = {k: event.get(k) for k in identity}
+                material = json.dumps({**owner, "version": version}, ensure_ascii=False,
+                                      sort_keys=True, separators=(",", ":"))
+                if commit != "commit-" + hashlib.sha256(material.encode()).hexdigest()[:24]:
+                    continue
+                finals, details = {}, {}
+                for root, item in version["files"].items():
+                    finals[root] = {"kind": "file", "exists": item["exists"], "items": {"": item}}
+                    details[root, ""] = ("file", item["exists"], item["sha256"])
+                for root, files in version["dirs"].items():
+                    items = {rel: {"exists": True, "sha256": sha} for rel, sha in files.items()}
+                    finals[root] = {"kind": "dir", "exists": True, "items": items}
+                    if not files:
+                        details[root, ""] = ("dir", True, None)
+                    for rel, sha in files.items():
+                        details[root, rel] = ("dir_item", True, sha)
+                if self.events[indices[0]].get("generation") != {"finals": finals}:
+                    continue
+                for index in indices:
+                    line = self.events[index]
+                    if (any(line.get(k) != v for k, v in owner.items())
+                            or (index != indices[0] and "generation" in line)
+                            or details.pop((line.get("final"), line.get("rel")), None)
+                            != (line.get("kind"), line.get("exists"), line.get("sha256"))):
+                        break
+                else:
+                    if not details:
+                        covered.update(indices[:-1])
+        return covered
+
+    def _index_proofs(self, rows: list[dict]) -> None:
+        """Join the event and receipt streams in both directions, once.
+
+        A newer receipt alone is not a retry: its operation must actually
+        occur in this ledger. Generation cutoffs apply to events AND intents
+        so a partial cancel remains blocking even without a parseable line.
+        """
+        marker = next((r for r in rows if r["event"] == ReceiptState.MIGRATION_EVENT), {})
+        self.migration_boundary = marker.get("legacy_event_count", len(self.events))
+        pre_anchor = marker.get("pre_anchor_event_count", 0)
+        by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
+        row_index = {r["op_id"]: i for i, r in enumerate(rows) if r.get("op_id")}
+        legacy = {self.ledger._receipt_key(r)[1:]: r for r in rows if "op_id" not in r}
+        events_by_id = {}
+        for i, event in enumerate(self.events):
+            if "op_id" in event:
+                op_id = event["op_id"]
+                if not op_id or op_id in events_by_id:
+                    raise LedgerUnreadable(self.ledger.path, "corrupt", "invalid operation id")
+                events_by_id[op_id] = i
+        starts = self._states.starts
+        first_rows = {
+            task: row_index.get(self.events[start].get("op_id"), 0)
+            for task, start in starts.items()
         }
-        # 非 persisted 收据是未知；被显式重试取代的旧写不再算未证。
-        for r in receipts:
-            if (
-                r.get("outcome") != WriteOutcome.PERSISTED
-                and not r.get("superseded_by_op_id")
-                and r.get("task_id") and r.get("event")
-                and r.get("event") != ReceiptState.MIGRATION_EVENT
-            ):
-                unverified.add((r.get("task_id"), r.get("event")))
-        # 反过来逐条取证：账上**每一个**新格式操作（不只 done/superseded，
-        # 含取消、续租、短写残留）都必须按 (op_id/任务/事件/代次/commit/
-        # 阶段) 精确找到 persisted 收据，否则视为未证。§3 反例中的短取消、
-        # 收据丢失后的续租因此被纳入可恢复证明。
-        for e in events:
-            if not e.get("op_id") or e.get("op_id") in superseded_op_ids:
+        pending = set()
+        proven = set()
+        self.source_proven = self.receipt_state != ReceiptState.UNKNOWN
+
+        def unverified(task, kind, current):
+            if current:
+                pending.add((task, kind))
+            if kind in _SOURCE_EVENTS:
+                self.source_proven = False
+
+        # A replacement must itself be proven, be later, and belong to the
+        # same operation (including the exact item and registration payload).
+        replacements = {}
+        old_heads = set()
+        batch_proof = self._closed_legacy_batches(pre_anchor, by_id)
+        for index in range(len(self.events) - 1, -1, -1):
+            if index in batch_proof:
                 continue
-            if (
-                self.receipt_state == ReceiptState.OK
-                and ledger._receipt_key(e) in self._proven_keys
-            ):
+            event = self.events[index]
+            task, kind = event.get("task_id"), event.get("event")
+            current = index >= starts.get(task, 0)
+            if not current and kind not in _SOURCE_EVENTS:
                 continue
-            if e.get("task_id") and e.get("event"):
-                unverified.add((e.get("task_id"), e.get("event")))
-        self._unverified = frozenset(unverified)
+            key = self.ledger._receipt_key(event)
+            op_key = self.ledger._operation_key(event)
+            op_id = event.get("op_id")
+            if index < pre_anchor:
+                # R23 retained only the last row per six-part key. The
+                # migration check verified those heads before freezing it.
+                if op_key in old_heads:
+                    continue
+                old_heads.add(op_key)
+            if index < self.migration_boundary and not self.ledger._needs_receipt(event):
+                proven.add(index)
+                continue
+            if op_id:
+                row = by_id.get(op_id)
+            else:
+                row = legacy.get(key[1:]) if index < self.migration_boundary else None
+            if (not row or self.ledger._receipt_key(row) != key
+                    or ("source_digest" in row and self.ledger._operation_key(row) != op_key)):
+                unverified(task, kind, current)
+                continue
+            successor = row.get("superseded_by_op_id")
+            if row["outcome"] == WriteOutcome.PERSISTED:
+                # R24 also marked persisted siblings superseded. Their own
+                # matched receipts remain evidence of the historical writes,
+                # but a superseded row never proves the effective operation.
+                if not successor:
+                    proven.add(index)
+                    replacements.setdefault(op_key, row_index.get(op_id, -1))
+                elif successor not in by_id:
+                    unverified(task, kind, current)
+            elif not (op_key in replacements and (not op_id or successor in by_id)
+                      and replacements[op_key] > row_index.get(op_id, -1)):
+                unverified(task, kind, current)
+        for i, row in enumerate(rows):
+            task, kind = row.get("task_id"), row["event"]
+            op_id = row.get("op_id")
+            if op_id in events_by_id or not op_id:
+                continue
+            # Written intent without a complete line (short write, open
+            # failure), or an orphaned persisted receipt. Neither is proof.
+            key = self.ledger._operation_key(row)
+            if replacements.get(key, -1) > i and row.get("superseded_by_op_id") in by_id:
+                continue
+            unverified(task, kind, i >= first_rows.get(task, 0))
+        self._proven = frozenset(proven)
+        self._unverified = frozenset(pending)
+        self._unproven_tasks = frozenset(t for t, _ in pending)
 
     def has_unproven_operation(self, task_id: str) -> bool:
-        """R23-FIX：该任务是否有任一操作未获证明（含未证续租/部分取消）。
+        return self.receipt_state == ReceiptState.UNKNOWN or task_id in self._unproven_tasks
 
-        提交锁内据此重验租约：只凭一份旧快照或一条字节可见但 fsync 未
-        证明的 heartbeat/cancelled 继续沿用权限，是不允许的。
-        """
-        if self.receipt_state == ReceiptState.UNKNOWN:
-            return True
-        return any(t == task_id for t, _e in self._unverified)
+    def _effective_index(self, task_id: str, event: str) -> int | None:
+        index = self._states.effective.get((task_id, event))
+        if index is None or index < self._states.starts.get(task_id, 0):
+            return None
+        if event in ("done", "refused", "cancelled") and self._states[task_id]["status"] != event:
+            return None
+        return index
 
     def effective_operation(self, task_id: str, event: str) -> dict | None:
-        """R24-FIX：该 (任务, 事件) 当前有效操作的那条主账事件。"""
-        for e in reversed(self.events):
-            if e.get("task_id") == task_id and e.get("event") == event:
-                return e
-        return None
+        """Return the line the fold used, never a late or previous-generation line."""
+        index = self._effective_index(task_id, event)
+        return None if index is None else self.events[index]
 
     def terminal_is_proven(self, task_id: str, event: str) -> bool:
-        """R24-FIX：只认**当前有效操作**的同一版证据（不读盘、不依赖 last_event）。
+        return (
+            self.receipt_state != ReceiptState.UNKNOWN
+            and (task_id, event) not in self._unverified
+            and self._effective_index(task_id, event) in self._proven
+        )
 
-        ``op_id`` 进键后，另一个操作同键的 persisted 收据不能给这一行
-        借证；界前的旧账事件按显式迁移界线视为已证。
-        """
-        if self.receipt_state == ReceiptState.UNKNOWN:
-            return False
-        for index in range(len(self.events) - 1, -1, -1):
-            e = self.events[index]
-            if e.get("task_id") != task_id or e.get("event") != event:
-                continue
-            if not e.get("op_id"):
-                return index < self.migration_boundary
-            return (
-                self.receipt_state == ReceiptState.OK
-                and self.ledger._receipt_key(e) in self._proven_keys
-            )
-        return False
+    def write_is_proven(
+        self, task_id: str, event: str, attempt_id: str | None = None,
+        epoch: int | None = None, commit_id: str | None = None,
+        op_id: str | None = None,
+    ) -> bool:
+        """Exact query; omitting a commit means a commit-less operation only."""
+        record = self.effective_operation(task_id, event)
+        return (
+            record is not None and self.terminal_is_proven(task_id, event)
+            and record.get("attempt_id") == attempt_id
+            and record.get("epoch") == epoch and type(record.get("epoch")) is type(epoch)
+            and record.get("commit_id") == commit_id
+            and (op_id is None or record.get("op_id") == op_id)
+            and record.get("stage", "append") == "append"
+        )
 
     @property
     def states(self) -> dict[str, dict]:

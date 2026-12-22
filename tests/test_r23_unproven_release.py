@@ -278,6 +278,7 @@ class BorrowedCommitTests(_Base):
         led = dispatcher.ledger
         version = {"files": {}, "dirs": {}}
         commit_id = dispatcher._commit_id(TASK, "att1", 1, version)
+        self.assertTrue(dispatcher._record_published_version(TASK, "att1", 1, version, commit_id)[0])
         led.append("dispatch", TASK, attempt_id="att1", epoch=1)
         # 同代异提交、已证明持久化的 done/fail。
         led.append(
@@ -291,7 +292,7 @@ class BorrowedCommitTests(_Base):
                     "done", TASK, verdict="pass", acceptance_ok=True,
                     attempt_id="att1", epoch=1, commit_id=commit_id,
                 )
-        self.assertTrue(led.write_is_proven(TASK, "done", "att1", 1), "旧口径会借证为真")
+        self.assertFalse(led.write_is_proven(TASK, "done", "att1", 1), "缺 commit 也不得借旧证")
         self.assertFalse(
             led.write_is_proven(TASK, "done", "att1", 1, commit_id=str(commit_id)),
             "按 commit 精确核证必须仍为假",

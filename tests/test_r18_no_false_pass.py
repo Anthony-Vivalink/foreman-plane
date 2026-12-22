@@ -391,10 +391,10 @@ class ClosureReadErrorTests(_Case):
         original = dispatcher._source_proof
         state = {"fail": False}
 
-        def _failing():
+        def _failing(snapshot=None):
             if state["fail"]:
                 return None, {}, "ledger_unreadable"
-            return original()
+            return original(snapshot)
 
         dispatcher._source_proof = _failing  # type: ignore[method-assign]
         body = dispatcher.runner  # the body object
@@ -411,13 +411,16 @@ class ClosureReadErrorTests(_Case):
             [],
             "读不出账本就不许登记已接受版本",
         )
-        dones = self.events("done")
-        self.assertTrue(dones, "这一批仍然要落终态")
-        self.assertFalse(
-            dones[-1].get("acceptance_ok"),
-            "读不出账本就不许是绿色终态",
-        )
-        self.assertEqual(dones[-1].get("verdict"), "fail")
+        # R26: unknown is not a new verdict. Retain the original decision
+        # until another instance can prove the publication and the lease.
+        self.assertFalse(receipt["ok"])
+        self.assertTrue(receipt["terminal_deferred"])
+        self.assertEqual(self.events("done"), [])
+        self.assertEqual(self.events("superseded"), [])
+        self.assertTrue(dispatcher._pending_closure_path(TASK).exists())
+        self.assertFalse(self.ledger.is_dependency_satisfied(TASK))
+        self.assertTrue(self.dispatcher()._replay_pending_closures(TASK))
+        self.assertEqual([r["verdict"] for r in self.events("done")], ["pass"])
 
 
 # ----------------------------------------------------------------------

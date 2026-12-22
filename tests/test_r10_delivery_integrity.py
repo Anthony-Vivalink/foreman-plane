@@ -442,7 +442,7 @@ class TerminalClosureTests(_Case):
         self.assertEqual(done[0].get("commit_id"), record["commit_id"])
         self.assertFalse(pending.exists(), "the replay consumes the record")
 
-    def test_committed_journal_is_closed_with_a_done_receipt(self) -> None:
+    def test_committed_journal_alone_is_not_a_verdict(self) -> None:
         final = self.production / "out.md"
         final.write_text("NEW\n", encoding="utf-8")
         dispatcher = self.dispatcher()
@@ -481,10 +481,11 @@ class TerminalClosureTests(_Case):
             (r for r in recovered if r.get("action") == "committed_recovered"), None
         )
         self.assertIsNotNone(entry, recovered)
-        dispatcher._close_recovered_journal(entry, actor="tester")
-        done = self.events("done")
-        self.assertEqual(len(done), 1, done)
-        self.assertEqual(done[0].get("commit"), "published")
+        self.assertFalse(dispatcher._close_recovered_journal(entry, actor="tester"))
+        self.assertTrue(path.exists())
+        self.assertEqual(self.events("done"), [])
+        self.assertEqual(self.events("accepted_version"), [])
+        self.assertFalse(dispatcher._authority_path(TASK).exists())
 
 
 # ======================================================================

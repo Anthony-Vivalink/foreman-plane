@@ -245,6 +245,9 @@ class ReplayVerificationTests(_Base):
         dispatcher = self.dispatcher()
         ledger = dispatcher.ledger
         ledger.append("dispatch", TASK, attempt_id="att1", epoch=1)
+        version = {"files": {}, "dirs": {}}
+        commit_id = dispatcher._commit_id(TASK, "att1", 1, version)
+        self.assertTrue(dispatcher._record_published_version(TASK, "att1", 1, version, commit_id)[0])
         real_fsync = os.fsync
 
         def fail_once(fd: int) -> None:
@@ -254,10 +257,8 @@ class ReplayVerificationTests(_Base):
             with self.assertRaises(LedgerRepairError):
                 ledger.append(
                     "done", TASK, verdict="pass", acceptance_ok=True,
-                    attempt_id="att1", epoch=1, commit_id="c1",
+                    attempt_id="att1", epoch=1, commit_id=commit_id,
                 )
-        version = {"files": {}, "dirs": {}}
-        commit_id = dispatcher._commit_id(TASK, "att1", 1, version)
         dispatcher._write_pending_closure(
             TASK, "att1", 1, commit_id, version, manifest={},
             evidence={"raw_verdict": "pass", "acceptance_ok": True},
@@ -278,7 +279,7 @@ class ReplayVerificationTests(_Base):
         with mock.patch("foreman_plane.ledger.os.fsync", side_effect=real_fsync):
             ledger.append(
                 "done", TASK, verdict="pass", acceptance_ok=True,
-                attempt_id="att1", epoch=1, commit_id="c1",
+                attempt_id="att1", epoch=1, commit_id=commit_id,
             )
         dispatcher._replay_pending_closures(TASK)
         self.assertFalse(dispatcher._pending_closure_path(TASK).exists())

@@ -1,15 +1,4 @@
-"""R18-EVAL §4 新增回归 B（未重写子项误销标）—— 钉住，已知遗留。
-
-父目录只登记清单、并不真正重写某个子项，却用闭合时的最新标记序号
-（``final_proven(mark_seq=1)``）把「seed 之后才到、本批没碰过」的子项
-标记消掉；后继不重写它也能读到旧字节、依赖 True。
-
-**本轮不修**：这属于 §7 第 2 条「区分实际写集和沿用清单、冻结起始标记
-序号」，卡的边界明令本轮不做。此处用 ``expectedFailure`` 把它钉住，
-让它在 R20 修好后自动变成 ``unexpectedSuccess`` 提醒收口，绝不悄悄丢失。
-
-只用合成事件，不触碰生产账本。
-"""
+"""R26: parent manifest coverage alone cannot clear a child mark."""
 
 from __future__ import annotations
 
@@ -28,7 +17,6 @@ PARENT = "/x/tree"
 
 
 class KnownRegressionB(unittest.TestCase):
-    @unittest.expectedFailure
     def test_parent_manifest_must_not_clear_a_child_mark_it_did_not_rewrite(self) -> None:
         """父目录只发布报告、沿用子项清单，不得消掉后到的子项标记。"""
         events = [
@@ -58,7 +46,7 @@ class KnownRegressionB(unittest.TestCase):
         self.assertIn(
             normalise_resource(CHILD),
             marks,
-            "父目录没重写这个子项，就不许消掉它的标记（§7-2 待修）",
+            "父目录没重写这个子项，就不许消掉它的标记（§7-2）",
         )
 
 

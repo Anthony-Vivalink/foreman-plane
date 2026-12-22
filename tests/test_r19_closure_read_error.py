@@ -54,13 +54,16 @@ class ClosureReadErrorReplayTests(unittest.TestCase):
         """读错时同代已有的 fail 不得被重放成 pass。"""
         dispatcher = self.dispatcher
         ledger = dispatcher.ledger
+        version = {"files": {}, "dirs": {}}
+        commit = dispatcher._commit_id(TASK, "att1", 1, version)
+        self.assertTrue(dispatcher._record_published_version(TASK, "att1", 1, version, commit)[0])
         # 同代已有 fail 终态。
         ledger.append(
             "done",
             TASK,
             verdict="fail",
             raw_verdict="fail",
-            acceptance_ok=False,
+            acceptance_ok=False, commit_id=commit,
             attempt_id="att1",
             epoch=1,
         )
@@ -69,13 +72,13 @@ class ClosureReadErrorReplayTests(unittest.TestCase):
             TASK,
             "att1",
             1,
-            "c1",
+            commit,
             {"files": {}, "dirs": {}},
             manifest={},
             evidence={"raw_verdict": "pass", "acceptance_ok": True},
         )
 
-        original = ledger.events
+        original = ledger.read_view
         state = {"fail": True}
 
         def flaky(*args, **kwargs):
@@ -84,11 +87,12 @@ class ClosureReadErrorReplayTests(unittest.TestCase):
                 raise OSError("one-shot read failure")
             return original(*args, **kwargs)
 
-        ledger.events = flaky  # type: ignore[method-assign]
+        ledger.read_view = flaky  # type: ignore[method-assign]
         dispatcher._replay_pending_closures(TASK)
 
         # 没有写出新的 pass 终态：唯一的 done 仍是原来的 fail。
-        dones = [e for e in original(TASK) if e.get("event") == "done"]
+        self.assertFalse(state["fail"])
+        dones = [e for e in ledger.events(TASK) if e.get("event") == "done"]
         self.assertEqual(len(dones), 1)
         self.assertEqual(dones[0].get("raw_verdict"), "fail")
         self.assertFalse(dones[0].get("acceptance_ok"))
@@ -99,12 +103,15 @@ class ClosureReadErrorReplayTests(unittest.TestCase):
         """对照：同代已有 done/fail 时，正常重放也不会另写 pass。"""
         dispatcher = self.dispatcher
         ledger = dispatcher.ledger
+        version = {"files": {}, "dirs": {}}
+        commit = dispatcher._commit_id(TASK, "att1", 1, version)
+        self.assertTrue(dispatcher._record_published_version(TASK, "att1", 1, version, commit)[0])
         ledger.append(
             "done",
             TASK,
             verdict="fail",
             raw_verdict="fail",
-            acceptance_ok=False,
+            acceptance_ok=False, commit_id=commit,
             attempt_id="att1",
             epoch=1,
         )
@@ -112,7 +119,7 @@ class ClosureReadErrorReplayTests(unittest.TestCase):
             TASK,
             "att1",
             1,
-            "c1",
+            commit,
             {"files": {}, "dirs": {}},
             manifest={},
             evidence={"raw_verdict": "pass", "acceptance_ok": True},

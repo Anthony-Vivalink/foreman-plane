@@ -176,17 +176,21 @@ class SameVersionTests(_Base):
             op_id, DEP, "cancelled", {"epoch": 1}, WriteOutcome.WRITTEN_PENDING
         )
         with open(self.path, "ab") as handle:
-            handle.write(b'{"event":"can')
+            handle.write(b'{"event":"cance')
         snap = DecisionSnapshot(Ledger(self.path))
         self.assertTrue(snap.has_unproven_operation(DEP))
         self.assertTrue(snap.terminal_is_proven(DEP, "done"))
         self.blocked(Ledger(self.path))  # 门不再只查未证 done
-        # 合法重试取代这条取消写后恢复放行（短写尾仍不是一条有效事件）。
+        # 单造 persisted 收据而没有主账事件，并非合法重试，仍不得放行。
         new_op = led.record_write_intent(DEP, "cancelled", {"epoch": 1})
         led.record_write_outcome(
             new_op, DEP, "cancelled", {"epoch": 1}, WriteOutcome.PERSISTED
         )
-        self.allowed(Ledger(self.path))
+        self.blocked(Ledger(self.path))
+        led.append("cancelled", DEP, epoch=1)
+        self.assertEqual(Ledger(self.path).state_of(DEP)["status"], "cancelled")
+        self.assertTrue(Ledger(self.path).write_is_proven(DEP, "cancelled", None, 1))
+        self.blocked(Ledger(self.path))
 
     def test_lost_renewal_receipt_does_not_keep_commit_authority(self) -> None:
         """§3.3：续租事件可见但收据丢失，新实例提交权不得沿用。"""

@@ -240,6 +240,12 @@ LEASE_LOCK_WAIT_S = float(os.environ.get("FOREMAN_LEASE_LOCK_WAIT_S", "2.0") or 
 # fails closed.
 _LEASE_LOSS_FALLBACK: set[tuple[str, str, int]] = set()
 
+# Missing proof blocks an action; it does not prove a competing winner.
+_LEASE_UNCERTAIN = frozenset({
+    "unknown_state", "owner_unknown", "epoch_unknown", "epoch_invalid",
+    "lease_unknown", "lease_invalid", "task_lock_busy", "closure_pending",
+})
+
 
 @dataclass
 class RunResult:
@@ -1594,8 +1600,7 @@ class Dispatcher:
         model_fields, _ = self._model_evidence(card, agent_name)
 
         # --- idempotency / duplicate check (before anything is written)
-        if card.task_id and not force and self.ledger.is_already_dispatched(card.task_id, moment):
-            state = self.ledger.state_of(card.task_id) or {}
+        def reject_duplicate(state: dict) -> dict:
             remaining = lease_remaining_s(state, moment)
             status = state.get("status")
             notes = [f"task {card.task_id} was already dispatched"]
@@ -1633,6 +1638,14 @@ class Dispatcher:
                 "lease_expires_at": state.get("lease_expires_at"),
                 "lease_remaining_s": remaining,
             }
+
+        if card.task_id and not force and self.ledger.is_already_dispatched(card.task_id, moment):
+            # A caller retrying a lost receipt may encounter a live owner
+            # or an already-done owner. Help close it, never rerun its body.
+            if (self._pending_closure_path(card.task_id).exists()
+                    or self._commit_journal_path(card.task_id).exists()):
+                self._replay_pending_closures(card.task_id, who)
+            return reject_duplicate(self.ledger.state_of(card.task_id) or {})
 
         # --- gate
         decision = self.gate(card, workdir)
@@ -1749,9 +1762,34 @@ class Dispatcher:
                         "needs_api_pending": False,
                         "notes": ["the task lock is busy — try again"],
                     }
+                # Do not let a new dispatch erase the owner needed to
+                # resolve a previous publication, even with force=True.
+                if not self._recover_closures_locked(card.task_id, who):
+                    return {"ok": False, "blocked": True, "dispatched": False,
+                            "reason": "closure_pending", "task_id": card.task_id,
+                            "missing": [], "needs_api_pending": False,
+                            "notes": ["previous publication still needs proof"]}
+                # Two requests may both have passed preflight before either
+                # owned this lock. Recheck before allocating a generation or
+                # taking a claim, including when the first has already ended.
+                admission = self.ledger.decision_snapshot()
+                if admission.unreadable is not None or admission.has_unproven_operation(card.task_id):
+                    return {
+                        "ok": False, "blocked": True, "dispatched": False,
+                        "reason": "unknown_state", "task_id": card.task_id,
+                        "missing": [], "needs_api_pending": False,
+                        "notes": ["the current generation could not be verified"],
+                    }
+                previous = admission.state_of(card.task_id)
+                moment = now or utcnow()
+                if previous and not force and (
+                    previous.get("status") in ("done", "cancelled")
+                    or (previous.get("status") in ("running", "dispatched")
+                        and not lease_expired(previous, moment))
+                ):
+                    return reject_duplicate(previous)
                 # A previous worker died with an expired lease: record the recovery
                 # before the new attempt so the trail shows why we run again.
-                previous = self.ledger.state_of(card.task_id) if card.task_id else None
                 recovered = False
                 if (
                     previous
@@ -2081,6 +2119,8 @@ class Dispatcher:
                 proven_versions = (
                     source_proof[0].prove_map() if not source_proof[2] else {}
                 )
+                # Only an obligation present before seed can be discharged.
+                isolation.seed_marks = {k: m["mark_seq"] for k, m in source_proof[1].items()}
                 seeded_copies = isolation.seed(
                     write_set,
                     skip={
@@ -2376,17 +2416,6 @@ class Dispatcher:
                 alert_acceptance = acceptance
                 if commit_state in ("failed", "rejected", "unproven") and not commit_superseded_reason:
                     alert_acceptance = replace(acceptance, ok=False)
-                superseded, superseded_reason = self._superseded(
-                    card.task_id, epoch
-                )
-                if lease_lost and not superseded:
-                    superseded = True
-                    superseded_reason = "lease_lost_to_new_attempt"
-                if commit_superseded_reason and not superseded:
-                    superseded = True
-                    superseded_reason = (
-                        f"commit_refused_{commit_superseded_reason}"
-                    )
                 if release_outcome is not None:
                     release_drift = self.release_guard.check_drift(release_outcome)
                     if release_drift:
@@ -2406,7 +2435,62 @@ class Dispatcher:
                     commit_state, verdict, acceptance_ok = "failed", "fail", False
                     alert_acceptance = replace(acceptance, ok=False, reason="direct_version_changed")
                     commit_failed_note = "the direct output changed before terminal closure"
+
+                # Recheck after observation, registration and direct-output
+                # validation. Neither an earlier grant nor an unreadable view
+                # is proof of who owns the terminal now.
+                view = self.ledger.decision_snapshot()
+                granted, why, current = self._lease_authority(
+                    card.task_id, attempt_id, epoch, utcnow(), action="terminal", snapshot=view
+                )
+                if why in _LEASE_UNCERTAIN or (
+                    commit_state == "rejected" and values.get("commit_reason") in _LEASE_UNCERTAIN
+                ):
+                    if commit_state == "published":
+                        # finish() persists the original evidence for replay.
+                        raise OSError(f"terminal lease proof unavailable: {why}")
+                    values.update(terminal_deferred=True, terminal_error=why)
+                    return
+                superseded, superseded_reason = self._superseded(card.task_id, epoch, snapshot=view)
+                # Expiry detected on entry still yields the established red
+                # receipt, but only for our own, otherwise live generation.
+                expired_red = (
+                    values.get("commit_reason") == "lease_expired" and verdict == "fail"
+                    and current.get("status") in ("running", "dispatched")
+                    and current.get("attempt_id") == attempt_id and current.get("epoch") == epoch
+                )
+                if not granted and not expired_red:
+                    self._revoke_lost_lease(card.task_id, attempt_id, epoch, why, current)
+                    superseded = True
+                    superseded_reason = superseded_reason or f"commit_refused_{why}"
+                if lease_lost or commit_superseded_reason:
+                    superseded = True
+                    superseded_reason = superseded_reason or "lease_lost_to_new_attempt"
+                if granted and not superseded and commit_state == "published":
+                    record = {"commit_id": values["commit_id"], "manifest": isolation.published_manifest,
+                              "task_id": card.task_id, "attempt_id": attempt_id, "epoch": epoch,
+                              "version": values["published_version"]}
+                    try:
+                        matches = self._matches_authority(self._read_authority(card.task_id), record)
+                    except ValueError as exc:
+                        raise OSError("terminal authority unreadable") from exc
+                    if (not matches or not self._registered_publication(view, record)
+                            or self._verify_published_bytes(isolation.published_manifest)
+                            or not self._still_current(view, record)):
+                        raise OSError("terminal publication no longer proven")
+                if superseded and commit_state == "published":
+                    # Never remove a different winner's sidecar or revoke an
+                    # already recorded success for this exact publication.
+                    winner = view.effective_operation(card.task_id, "done") or {}
+                    if winner.get("commit_id") != values["commit_id"]:
+                        self._revoke_published_version(card.task_id, values["commit_id"])
+                        self.ledger.append(
+                            "accepted_revoked", card.task_id, attempt_id=attempt_id,
+                            epoch=epoch, commit_id=values["commit_id"], actor=who,
+                            reason=superseded_reason,
+                        )
                 append_terminal()
+                values["terminal_superseded"] = superseded
                 terminal_appended = True
 
             # --- R5-FIX: the commit endpoint --------------------------
@@ -2467,7 +2551,12 @@ class Dispatcher:
                 },
             )
             guard_fields.update(commit_fields)
-            if (
+            deferred = bool(commit_fields.get("terminal_deferred"))
+            if deferred:
+                # A suspended decision is neither a pass nor proof of loss.
+                superseded, superseded_reason = False, None
+                commit_failed_note = "terminal evidence is incomplete — closure deferred"
+            elif (
                 commit_fields.get("commit") == "rejected"
                 and commit_fields.get("commit_reason") == "task_lock_busy"
             ):
@@ -2485,7 +2574,7 @@ class Dispatcher:
             # --- step 2b: fail_alert right after a red done (24h dedup) ---
             # A receipt of an attempt that lost the plane is not the result
             # of the task — it must not raise a fail alert (R4-FIX).
-            if not superseded:
+            if not superseded and not deferred:
                 self._fail_alert(
                     card, agent_name, verdict, alert_acceptance, moment, who, attempt_id, result,
                     commit_reason=(
@@ -2513,11 +2602,11 @@ class Dispatcher:
                     "close the task"
                 )
             return {
-                "ok": verdict == "pass" and not superseded,
+                "ok": verdict == "pass" and not superseded and not deferred,
                 "blocked": False,
                 "dispatched": True,
                 "task_id": card.task_id,
-                "verdict": None if superseded else verdict,
+                "verdict": None if superseded or deferred else verdict,
                 "raw_verdict": verdict,
                 "acceptance_ok": acceptance_ok,
                 "acceptance_reason": alert_acceptance.reason,
@@ -2649,51 +2738,69 @@ class Dispatcher:
             action="commit",
             require_live_lease=True,
         )
-        if granted:
-            # R23-FIX（§7 第 1 条）：提交锁内**重验**版本与租约，不拿长
-            # 任务开始时那份旧快照盲判。新判决快照同源取证（含收据域）：
-            # 读不清、收据未知、代次/所有者变了或租约已过期，一律不授权。
-            snapshot = self.ledger.decision_snapshot()
-            if snapshot.unreadable is not None or snapshot.receipt_state == ReceiptState.UNKNOWN:
-                return False, "decision_snapshot_unreadable"
-            current = snapshot.state_of(task_id)
-            # R24-FIX（§7 第 1 条）：锁内以**新时刻**和完整状态重验；不沿用
-            # 任务启动时传入的 moment，不只比所有者/epoch/到期。
-            now = utcnow()
-            if (
-                not current
-                or str(current.get("attempt_id")) != str(attempt_id)
-                or current.get("epoch") != epoch
-                or current.get("status") not in ("running", "dispatched")
-                or lease_expired(current, moment)
-                or lease_expired(current, now)
-                or self._lease_is_lost(task_id, epoch)
-            ):
-                return False, "lease_recheck_failed"
-            if snapshot.has_unproven_operation(task_id):
-                return False, "unproven_lease_operation"
-            return True, "ok"
-        if reason == "unknown_state":
-            # no state at all → the attempt may not write
-            persisted = self._mark_lease_lost(task_id, epoch, reason)
-            if not persisted:
-                # R10-FIX (§3.3) — the revocation could not be persisted:
-                # the commit is blocked instead of continuing with a lease
-                # loss nobody else can see.
-                return False, "revocation_persist_failed"
-            return False, "unknown_state"
-        if reason != "task_lock_busy":
-            # R6-FIX (M1) — the loss of the lease is **irreversible**: the
-            # commit endpoint has seen that this attempt is no longer the
-            # owner of the task, so no later check may give the lease
-            # back to it.  Only a busy lock is transient.
-            persisted = self._mark_lease_lost(task_id, epoch, reason)
-            if not persisted:
-                # R10-FIX (§3.3) — a failed durable revocation blocks the
-                # commit: we may not publish bytes while the loss of the
-                # lease is invisible to the other instances.
-                return False, "revocation_persist_failed"
-        return False, reason
+        if granted and task_id:
+            # An unresolved publication is a fence, not proof that the
+            # generation lost. Only a strictly newer proven owner may pass
+            # this check; the publish endpoint also protects the evidence.
+            if self._publication_fenced(task_id, attempt_id, epoch):
+                return False, "closure_pending"
+            # Both decisions use the full predicate, *each* from a fresh
+            # view. 'Not expired' alone would admit an unparseable renewal.
+            granted, reason, _state = self._lease_authority(
+                task_id, attempt_id, epoch, moment, action="commit_recheck"
+            )
+        if not granted and not self._revoke_lost_lease(
+            task_id, attempt_id, epoch, reason, _state
+        ):
+            return False, "revocation_persist_failed"
+        return granted, reason
+
+    def _publication_fenced(self, task_id: str, attempt_id: str, epoch: int) -> bool:
+        """Pending or committed evidence prevents publishing the same generation twice."""
+        journal = self._commit_journal_path(task_id)
+        for path in (self._pending_closure_path(task_id), journal):
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            try:
+                record = json.loads(raw)
+                if path == journal:
+                    # Prepared is the active batch's own switch-time guard.
+                    if record.get("phase") == "prepared":
+                        continue
+                    if (record.get("phase") != "committed" or record.get("version") != 2
+                            or record.get("usable") is False):
+                        return True
+                    data = record
+                    meta, manifest = data["meta"], data["manifest"]
+                    version = self._manifest_version(manifest)
+                    commit = self._commit_id(task_id, meta["attempt_id"], meta["epoch"], version)
+                    record = {**meta, "manifest": manifest, "version": version, "commit_id": commit}
+                    if not self._journal_matches(data, record):
+                        return True
+                if (not self._pending_valid(task_id, record) or epoch <= record["epoch"]
+                        or attempt_id == record["attempt_id"]):
+                    return True
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                return True
+        return False
+
+    def _revoke_lost_lease(
+        self, task_id: str | None, attempt_id: str | None, epoch: int | None, reason: str, state: dict
+    ) -> bool:
+        # Never poison a live or future epoch by requesting the wrong owner
+        # or a generation that has not even been issued yet.
+        if reason in _LEASE_UNCERTAIN or epoch is None:
+            return True
+        current = state.get("epoch")
+        if current is not None and (
+            current < epoch or (current == epoch and state.get("attempt_id") != attempt_id)
+        ):
+            return True
+        return self._mark_lease_lost(task_id, epoch, reason)
 
     def _commit_journal_path(self, task_id: str) -> Path:
         """R8 — the durable write journal of a task's commit."""
@@ -2774,11 +2881,27 @@ class Dispatcher:
             except OSError:
                 pass
 
-    def _clear_pending_closure(self, task_id: str) -> None:
+    @staticmethod
+    def _consume_closure(path: Path, raw: str) -> None:
+        """Caller holds the task lock. Never consume a successor's record."""
+        if path.read_text(encoding="utf-8") != raw:
+            raise OSError("closure_changed")
+        fd = os.open(str(path.parent), os.O_RDONLY)
         try:
-            self._pending_closure_path(task_id).unlink(missing_ok=True)
-        except OSError:
-            pass
+            path.unlink()
+            try:
+                os.fsync(fd)
+            except OSError:
+                # The removal's durability is unknown. Leave a replayable
+                # copy even when the directory cannot currently be synced.
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(fd)
+                raise
+        finally:
+            os.close(fd)
 
     def _revoke_published_version(self, task_id: str, commit_id: str | None) -> bool:
         """Remove a sidecar that matches a commit we had to roll back.
@@ -2924,371 +3047,351 @@ class Dispatcher:
         """
         return self._validate_published_manifest(manifest)
 
-    def _replay_verified(
-        self,
-        task_id: str,
-        attempt_id: str | None,
-        epoch: int | None,
-        version: dict[str, Any],
-        commit_id: str,
-        record: dict[str, Any],
-        actor: str | None,
-    ) -> bool:
-        """R22-FIX（R21-EVAL §7 第 1 条 / §4）—— 清 pending 前的最后核实。
-
-        重放必须核实两件事才允许清除可恢复写入收据：
-
-        1. **提交**：按 (task, attempt, epoch, version) 重算 commit_id，必须与
-           收据里的 commit_id 一致（防调包）；
-        2. **同步**：终态写（done/superseded）的 fsync 必须已证明持久化 ——
-           读 ledger 的持久收据，``written_pending`` 或没有收据都挂起。
-
-        任一不满足即挂起（保留 pending，下次重放再核），绝不签绿。
-        """
-        expected = self._commit_id(task_id, attempt_id, epoch, version)
-        if expected != str(commit_id):
-            self._defer_closure(
-                task_id, "pending_closure_commit_mismatch", actor, record
-            )
+    @staticmethod
+    def _valid_evidence(evidence: Any) -> bool:
+        if not isinstance(evidence, dict) or "acceptance_ok" not in evidence:
             return False
-        # R23-FIX：核同步证明时把 commit 一起带进去 —— 同代另一提交的
-        # 持久化收据不得给本提交借证（R22-EVAL §4.1）。
-        if not (
-            self.ledger.write_is_proven(
-                task_id, "done", attempt_id, epoch, commit_id=str(commit_id)
-            )
-            or self.ledger.write_is_proven(
-                task_id, "superseded", attempt_id, epoch, commit_id=str(commit_id)
-            )
-        ):
-            self._defer_closure(task_id, "terminal_write_unverified", actor, record)
+        verdict, accepted = evidence.get("raw_verdict"), evidence["acceptance_ok"]
+        return (verdict in ("pass", "fail") and (accepted is None or type(accepted) is bool)
+                and not (verdict == "pass" and (accepted is False or evidence.get("exit_code", 0) != 0)))
+
+    def _pending_valid(self, task_id: str, record: Any) -> bool:
+        """Check the immutable binding without treating a live read as evidence."""
+        if not isinstance(record, dict) or record.get("task_id") != task_id:
             return False
+        attempt, epoch = record.get("attempt_id"), record.get("epoch")
+        manifest, evidence = record.get("manifest"), record.get("evidence")
+        if (not isinstance(attempt, str) or not attempt or type(epoch) is not int or epoch < 1
+                or not isinstance(manifest, dict) or not self._valid_evidence(evidence)):
+            return False
+        digest = Isolation.closure_digest(evidence)
+        for final, item in manifest.items():
+            if not isinstance(final, str) or not Path(final).is_absolute() or not isinstance(item, dict):
+                return False
+            if item.get("kind") not in ("file", "dir") or type(item.get("exists")) is not bool:
+                return False
+            if item["kind"] == "dir":
+                files = item.get("files")
+                if (not isinstance(files, dict) or not item["exists"]
+                        or not isinstance(item.get("excluded", []), list)
+                        or any(x not in manifest or x == final for x in item.get("excluded", []))
+                        or any(not rel or Path(rel).is_absolute() or ".." in Path(rel).parts
+                               for rel in files)):
+                    return False
+            else:
+                files = {"": item.get("sha256")} if item["exists"] else {}
+                if not item["exists"] and item.get("sha256") is not None:
+                    return False
+            if any(not isinstance(v, str) or len(v) != 64 for v in files.values()):
+                return False
+            closure = item.get("closure")
+            if closure is None:
+                # Pre-binding manifests may still corroborate an already
+                # proven terminal, never confer fresh registration rights.
+                if "closure_sha256" in record.get("version", {}):
+                    return False
+            else:
+                if not isinstance(closure, dict) or closure.get("evidence_sha256") != digest:
+                    return False
+                marks = closure.get("rewrite_marks")
+                if not isinstance(marks, dict) or any(
+                    (rel and rel not in files) or type(seq) is not int or seq < 1
+                    for rel, seq in marks.items()
+                ):
+                    return False
+        version = self._manifest_version(manifest)
+        return (version == record.get("version") and record.get("commit_id") ==
+                self._commit_id(task_id, attempt, epoch, version))
+
+    @staticmethod
+    def _journal_matches(data: dict, record: dict) -> bool:
+        meta, ops = data.get("meta"), data.get("ops")
+        if (data.get("version") != 2 or data.get("phase") != "committed"
+                or data.get("usable", True) is not True or not isinstance(meta, dict)
+                or not isinstance(ops, list) or data.get("manifest") != record["manifest"]
+                or any(meta.get(k) != record[k] for k in ("task_id", "attempt_id", "epoch", "evidence"))):
+            return False
+        plan = {}
+        for op in ops:
+            if not isinstance(op, dict) or not isinstance(op.get("dst"), str) or op["dst"] in plan:
+                return False
+            plan[op["dst"]] = op.get("new_sha256")
+        digest = Isolation.closure_digest(plan)
+        return all(item.get("closure", {}).get("plan_sha256") == digest
+                   for item in record["manifest"].values())
+
+    @staticmethod
+    def _registration_finals(manifest: dict) -> dict:
+        """Canonical projection for both the generation writer and its verifier."""
+        finals = {}
+        for final, entry in manifest.items():
+            exists = bool(entry.get("exists", True))
+            if entry["kind"] == "dir":
+                items = {rel: {"sha256": sha, "exists": True}
+                         for rel, sha in sorted(entry["files"].items())}
+            else:
+                items = {"": {"sha256": entry.get("sha256"), "exists": exists}}
+            finals[normalise_resource(final)] = {
+                "kind": entry["kind"], "exists": exists, "items": items,
+                "rewrite_marks": entry.get("closure", {}).get("rewrite_marks", {}),
+            }
+        return finals
+
+    def _registration_matches(self, view: DecisionSnapshot, record: dict, *, allow_absent=False) -> bool:
+        """A lone detail or a different generation bearing our id is not this batch."""
+        finals = self._registration_finals(record["manifest"])
+        found = False
+        for row in view.events:
+            if (row.get("commit_id") != record["commit_id"]
+                    or row.get("event") not in ("accepted_version", "accepted_generation")):
+                continue
+            if (row["event"] != "accepted_version"
+                    or any(row.get(k) != record[k] for k in ("task_id", "attempt_id", "epoch"))):
+                return False
+            if not found:
+                if row.get("generation") != {"finals": finals}:
+                    return False
+                found = True
+            elif "generation" in row:
+                return False
+            # Interrupted detail emission is fine; contradicting the first
+            # atomic generation or extending it with a foreign root is not.
+            spec = finals.get(row.get("final"))
+            if spec is None:
+                return False
+            rel = row.get("rel")
+            if spec["kind"] == "dir" and not spec["items"]:
+                if (row.get("kind"), rel, row.get("sha256"), row.get("exists")) != ("dir", "", None, True):
+                    return False
+            elif (row.get("kind") != ("dir_item" if rel else "file") or spec["items"].get(rel) !=
+                  {"sha256": row.get("sha256"), "exists": row.get("exists")}):
+                return False
+        return found or allow_absent or not finals
+
+    def _registered_publication(self, view: DecisionSnapshot, record: dict) -> bool:
+        registry, marks, error = self._source_proof(view)
+        commit = record["commit_id"]
+        if error or commit in registry.revoked or not self._registration_matches(view, record):
+            return False
+        for final in record["manifest"]:
+            root = normalise_resource(final)
+            if registry.commit_id(root) != commit or any(
+                    k == root or is_under(k, root) or is_under(root, k) for k in marks):
+                return False
         return True
 
-    def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> None:
-        """Close published versions whose terminal receipt was lost."""
-        path = self._pending_closure_path(task_id)
+    def _read_authority(self, task_id: str) -> dict | None:
         try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            return
-        try:
-            record = json.loads(raw)
-        except (ValueError, TypeError):
-            # R11-FIX (§3.4) — an unreadable record is still evidence of a
-            # lost receipt: it is kept, never dropped.
-            self._defer_closure(task_id, "pending_closure_unreadable", actor)
-            return
-        if not isinstance(record, dict) or str(record.get("task_id")) != str(task_id):
-            self._defer_closure(task_id, "pending_closure_foreign", actor)
-            return
-        attempt_id = record.get("attempt_id")
-        epoch = record.get("epoch")
-        commit_id = record.get("commit_id")
-        version = record.get("version")
-        if not isinstance(version, dict) or not commit_id:
-            self._defer_closure(task_id, "pending_closure_incomplete", actor, record)
-            return
-        manifest = record.get("manifest") or {}
-        if not isinstance(manifest, dict) or not all(isinstance(e, dict) for e in manifest.values()):
-            self._defer_closure(task_id, "pending_closure_incomplete", actor, record)
-            return
-        if "direct_stats" in version or any("direct_stats" in e for e in manifest.values()):
-            if (version != self._manifest_version(manifest)
-                    or self._commit_id(task_id, attempt_id, epoch, version) != commit_id
-                    or Isolation.direct_mismatches(manifest)):
-                self._defer_closure(task_id, "direct_version_changed", actor, record)
-                return
-        # R11-FIX (§3.4) — a closure may only be written from a complete
-        # evidence.  A record without the verdict/acceptance of the
-        # terminal event is deferred, never turned into a ``pass`` (E).
-        evidence = record.get("evidence")
-        if (
-            not isinstance(evidence, dict)
-            or evidence.get("raw_verdict") is None
-            or "acceptance_ok" not in evidence
-        ):
-            self._defer_closure(task_id, "pending_closure_without_evidence", actor, record)
-            return
-        # R19-FIX (R18-EVAL §7 第 1 条「所有闭合决策读错即挂起」) —
-        # 这一条查账在旧实现里是宽松读，读失败被吞成 ``already=False``，
-        # 于是继续往下走、把已有的 fail 重放成 pass（§4.4 的 fail→pass）。
-        # 闭合决策里**任何**读错都必须挂起，不签绿。
-        try:
-            checked_events = self.ledger.events(task_id, strict=True)
-        except Exception:
-            self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
-            return
-        already = any(
-            event.get("event") in ("done", "superseded")
-            and str(event.get("attempt_id")) == str(attempt_id)
-            and event.get("epoch") == epoch
-            for event in checked_events
-        )
-        if already:
-            # R18-FIX (R17-EVAL §6-1 第 1 条「三条路径共用一套校验集」)
-            # — 回执在，但登记可能还没有（旧版恢复路径只补回执）。登记
-            # 是幂等的：补一次，让「回执 ⇒ 已登记」重新成立。
-            #
-            # 但**先核对现物**：这一条分支以前**不核对**就登记并清掉
-            # 新标记 —— 现物已经被换掉（旧挂起记录 + 同代回执 + 重新标
-            # 记）时，它照样把新版本登记成已接受、并把新标记清掉
-            # （R17-EVAL §3.3 的第二条误放行链）。三条路径现在问同一
-            # 个问题：现物还是不是这份清单担保的那一版？不是就**挂起**
-            # （不登记、不消标、不清挂起记录）。
-            mismatched = self._validate_published_manifest(record.get("manifest") or {})
-            if mismatched:
-                self._defer_closure(task_id, "published_version_changed", actor, record)
-                return
-            closed = self._close_recovered_commit(
-                task_id,
-                attempt_id,
-                epoch,
-                version,
-                record.get("manifest") or {},
-                str(commit_id),
-                actor=actor,
-            )
-            if not closed:
-                # R18-FIX — 闭合时读账失败 = 缺证：这一代**没有**登记，
-                # 也不能签出绿色终态。挂起（记录留着，下次再试），不消标。
-                self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
-                return
-            # R22-FIX: 核实提交与写入持久化后才清 pending（§4 原例：仅字节
-            # 可见、fsync 失败的 done 不得被当成已提交）。
-            if not self._replay_verified(
-                task_id, attempt_id, epoch, version, str(commit_id), record, actor
-            ):
-                return
-            self._clear_pending_closure(task_id)
-            return
-        # R11-FIX (§3.4) — the published bytes must still be the ones the
-        # manifest vouched for; otherwise the closure is deferred.
-        mismatched = self._verify_published_bytes(record.get("manifest") or {})
-        if mismatched:
-            self._defer_closure(task_id, "published_version_changed", actor, record)
-            return
-        # sidecar: keep a newer winner's receipt; otherwise restore ours.
-        # R21-FIX（§7 第 1 条 / §4-§5 原例）：authority 读错**不能当不存在**。
-        # 旧实现把一次 OSError/JSON 错吞成 ``sidecar_payload = None``，走
-        # 下面的 else 分支按旧 epoch 补登、消标、清 pending、签绿，等于用
-        # 读错覆盖真实回执。现在只有“文件确实不存在”才算 absent；读错一律
-        # 挂起（保留 pending，不改 authority，不签绿）。
-        sidecar_path = self._authority_path(task_id)
-        sidecar_payload = None
-        try:
-            sidecar_text = sidecar_path.read_text(encoding="utf-8")
+            raw = self._authority_path(task_id).read_text(encoding="utf-8")
         except FileNotFoundError:
-            sidecar_text = None  # 真正不存在，才按 absent 处理
-        except (OSError, UnicodeDecodeError):
-            # R22-FIX: 非法 UTF-8 在 read_text 逸出 UnicodeDecodeError —— 与
-            # OSError 一样是“不可读”，绝不吞成“不存在”后重写回执、签绿。
-            self._defer_closure(
-                task_id, "authority_unreadable_at_recovery", actor, record
-            )
-            return
-        if sidecar_text is not None:
-            try:
-                sidecar_payload = json.loads(sidecar_text)
-            except ValueError:
-                self._defer_closure(
-                    task_id, "authority_unreadable_at_recovery", actor, record
-                )
-                return
-            if not isinstance(sidecar_payload, dict):
-                # R22-FIX: 可解析但错误类型（null / [] 等）不是“文件不存在”，
-                # 不能像缺失一样重写、清 pending、签绿。
-                self._defer_closure(
-                    task_id, "authority_unreadable_at_recovery", actor, record
-                )
-                return
-        if isinstance(sidecar_payload, dict):
-            if sidecar_payload.get("commit_id") != commit_id:
-                # R11-FIX (§3.4) — the record is the only receipt of our
-                # version: it is kept unless a **newer** closure exists.
-                # R19-FIX: 闭合决策的这一读同样必须严格 —— 读错即挂起，
-                # 不能吞成 ``newer_closed=False`` 而继续重放成 pass。
-                try:
-                    newer_events = self.ledger.events(task_id, strict=True)
-                except Exception:
-                    self._defer_closure(
-                        task_id, "ledger_unreadable_at_closure", actor, record
-                    )
-                    return
-                # R23-FIX（§4.2）：newer_closed 必须同代、且该终态写本身
-                # 有同提交的持久证明；不再凭一条无收据的异提交 done/fail
-                # 就清掉本提交的 pending。
-                newer_closed = any(
-                    event.get("event") in ("done", "superseded")
-                    and event.get("commit_id")
-                    and event.get("commit_id") != commit_id
-                    and str(event.get("attempt_id")) == str(attempt_id)
-                    and event.get("epoch") == epoch
-                    and self.ledger.write_is_proven(
-                        task_id, str(event.get("event")), attempt_id, epoch,
-                        commit_id=str(event.get("commit_id")),
-                    )
-                    for event in newer_events
-                )
-                if newer_closed:
-                    self._clear_pending_closure(task_id)
-                    return
-                self._defer_closure(task_id, "authority_changed", actor, record)
-                return
-            # R22-FIX: commit_id 相同也要重算绑定 —— 防止 attempt/epoch/version
-            # 被调包的权威字典仍被当作本版本回执签绿。
-            rebound = self._commit_id(
-                task_id,
-                sidecar_payload.get("attempt_id"),
-                sidecar_payload.get("epoch"),
-                sidecar_payload.get("version") or {},
-            )
-            if (
-                str(sidecar_payload.get("attempt_id")) != str(attempt_id)
-                or sidecar_payload.get("epoch") != epoch
-                or rebound != str(commit_id)
-            ):
-                self._defer_closure(task_id, "authority_changed", actor, record)
-                return
-        # R23-FIX（§4.3 先签后验）：任何有副作用的动作（补 authority、
-        # 登记、消标、签 done/pass）之前先核提交绑定；错提交直接挂起，
-        # 不能先签绿再记 mismatch 让下游已经放行。
-        if self._commit_id(task_id, attempt_id, epoch, version) != str(commit_id):
-            self._defer_closure(task_id, "pending_closure_commit_mismatch", actor, record)
-            return
-        else:
-            ok, _err = self._record_published_version(
-                task_id, attempt_id, epoch, version, commit_id
-            )
-            if not ok:
-                return  # keep the record for the next replay
-        # R17-FIX (R16-EVAL §6-1 第 5 条「恢复与正常路径共用登记、消标、
-        # 终态校验」) — 补回执的那条路也要走**同一个**登记步骤：旧实现
-        # 只写 ``done``，登记（``accepted_version``）和消标
-        # （``final_proven``）都丢了 —— 这一批的字节就没有成为已接受的
-        # 版本（R16-EVAL §4.3）。
-        closed = self._close_recovered_commit(
-            task_id,
-            attempt_id,
-            epoch,
-            version,
-            record.get("manifest") or {},
-            str(commit_id),
-            actor=actor,
-        )
-        if not closed:
-            # R18-FIX — 闭合时读账失败 = 缺证：不写绿色终态，挂起。
-            self._defer_closure(task_id, "ledger_unreadable_at_closure", actor, record)
-            return
-        superseded, reason = self._superseded(task_id, epoch) if epoch is not None else (False, None)
-        raw_verdict = str(evidence.get("raw_verdict") or "pass")
-        acceptance_ok = evidence.get("acceptance_ok")
-        fields = {
-            "commit": "published",
-            "commit_reason": "ok",
-            "commit_id": commit_id,
-            "published_version": version,
-            "observations": record.get("manifest") or {},
-            "notes": [
-                "terminal closure replayed from the pending-closure record "
-                "(previous finalize failed after the publish)"
-            ],
-        }
-        if not self._guard_direct_closure(task_id, attempt_id, epoch, fields, manifest, actor):
-            self._defer_closure(task_id, "direct_version_changed", actor, record)
-            return
-        try:
-            if superseded:
-                self.ledger.append(
-                    "superseded",
-                    task_id,
-                    verdict=None,
-                    raw_verdict=raw_verdict,
-                    acceptance_ok=acceptance_ok,
-                    superseded=True,
-                    superseded_reason=reason,
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    actor=actor,
-                    **fields,
-                )
-            else:
-                self.ledger.append(
-                    "done",
-                    task_id,
-                    verdict=raw_verdict,
-                    raw_verdict=raw_verdict,
-                    acceptance_ok=acceptance_ok,
-                    superseded=False,
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    actor=actor,
-                    **fields,
-                )
-        except Exception:
-            return
-        # R22-FIX: 终态写刚追加完，核实提交绑定与 fsync 持久化后才清 pending。
-        if not self._replay_verified(
-            task_id, attempt_id, epoch, version, str(commit_id), record, actor
-        ):
-            return
-        self._clear_pending_closure(task_id)
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("authority_unreadable_at_recovery")
+        return data
 
-    def _close_recovered_journal(self, entry: dict, actor: str | None = None) -> None:
-        """R10-FIX (§3.2-4) — close a committed journal whose done was lost."""
-        meta = entry.get("meta") or {}
-        task_id = meta.get("task_id")
+    @staticmethod
+    def _matches_authority(authority: dict | None, record: dict) -> bool:
+        return authority is not None and all(
+            key in authority and authority[key] == record[key]
+            for key in ("task_id", "attempt_id", "epoch", "version", "commit_id")
+        ) and type(authority["epoch"]) is int
+
+    @staticmethod
+    def _terminal_matches(view: DecisionSnapshot, record: dict) -> bool:
+        task = record["task_id"]
+        state = view.state_of(task) or {}
+        done = view.effective_operation(task, "done")
+        evidence = record["evidence"]
+        if (not done or view.has_unproven_operation(task) or state.get("status") != "done"
+                or any(state.get(k) != record[k] for k in ("attempt_id", "epoch"))
+                or any(done.get(k) != record[k] for k in ("attempt_id", "epoch", "commit_id"))
+                or done.get("verdict") != evidence["raw_verdict"]
+                or done.get("raw_verdict", done.get("verdict")) != evidence["raw_verdict"]
+                or "acceptance_ok" not in done or done["acceptance_ok"] is not evidence["acceptance_ok"]
+                or done.get("superseded") or not done.get("op_id")
+                or done.get("closure_evidence", evidence) != evidence
+                or done.get("closure_manifest", record["manifest"]) != record["manifest"]
+                or done.get("published_version", record["version"]) != record["version"]):
+            return False
+        return view.write_is_proven(task, "done", record["attempt_id"], record["epoch"],
+                                    commit_id=record["commit_id"], op_id=done["op_id"])
+
+    def _newer_winner(self, view: DecisionSnapshot, authority: dict, old: dict) -> bool:
+        """A different receipt is not enough: prove the actual later winner."""
+        task = old["task_id"]
+        done = view.effective_operation(task, "done") or {}
+        if (type(authority.get("epoch")) is not int or authority["epoch"] <= old["epoch"]
+                or done.get("verdict") != "pass" or not view.is_dependency_satisfied(task)):
+            return False
+        winner = {**authority, "manifest": done.get("closure_manifest"),
+                  "evidence": done.get("closure_evidence")}
+        if not self._pending_valid(task, winner) or not self._terminal_matches(view, winner):
+            return False
+        return (not self._verify_published_bytes(winner["manifest"])
+                and self._registered_publication(view, winner))
+
+    def _replay_pending_closures(self, task_id: str, actor: str | None = None) -> bool:
+        with self._lease_lock(task_id) as locked:
+            return bool(locked and self._recover_closures_locked(task_id, actor))
+
+    def _close_recovered_journal(self, entry: dict, actor: str | None = None) -> bool:
+        meta = entry.get("meta")
+        if not isinstance(meta, dict) or not meta.get("task_id") or not entry.get("journal"):
+            return False
+        task = meta["task_id"]
+        with self._lease_lock(task) as locked:
+            return bool(locked and self._recover_closures_locked(task, actor, entry))
+
+    def _recover_closures_locked(self, task_id: str, actor: str | None,
+                                 entry: dict | None = None) -> bool:
+        """Resolve both durable inputs before another attempt can replace either."""
         if not task_id:
-            return
-        manifest = entry.get("manifest") or {}
-        version = self._manifest_version(manifest)
-        attempt_id = meta.get("attempt_id")
-        epoch = meta.get("epoch")
-        commit_id = self._commit_id(task_id, attempt_id, epoch, version)
-        # R11-FIX (§3.4) — the live bytes must still be the ones the
-        # immutable manifest vouched for; a closure is never written from
-        # an unverified batch.
-        mismatched = self._verify_published_bytes(manifest)
-        if mismatched:
-            self._defer_closure(task_id, "recovered_journal_bytes_changed", actor, entry)
-            return
-        evidence = {
-            "raw_verdict": "pass",
-            "acceptance_ok": True,
-            "source": "committed_journal",
-        }
-        # R17-FIX (R16-EVAL §6-1 第 5 条) — 恢复路径和正常路径共用
-        # **登记**与**消标**：这一批的字节要成为已接受的版本，隔离标
-        # 记也要被消掉。旧实现只补回执，登记和消标都丢了。
-        closed = self._close_recovered_commit(
-            task_id,
-            attempt_id,
-            epoch,
-            version,
-            manifest,
-            str(commit_id),
-            actor=actor,
-        )
-        if not closed:
-            # R18-FIX — 闭合时读账失败 = 缺证：提交日志**留着**（下一次
-            # 恢复再试），不写绿色终态。
-            self._defer_closure(
-                task_id, "ledger_unreadable_at_closure", actor, entry
+            return True
+        pending = self._pending_closure_path(task_id)
+        journal = Path(entry["journal"]) if entry else self._commit_journal_path(task_id)
+        record = None
+        cleanup = []
+        try:
+            try:
+                raw = pending.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                pass
+            else:
+                record = json.loads(raw)
+                if not isinstance(record, dict) or record.get("task_id") != task_id:
+                    raise ValueError("pending_closure_foreign")
+                cleanup.append((pending, raw))
+            try:
+                raw = journal.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                if entry:
+                    raise ValueError("journal_missing")
+            else:
+                data = json.loads(raw)
+                if not isinstance(data, dict) or (entry and data.get("phase") != "committed"):
+                    raise ValueError("journal_invalid")
+                if data.get("phase") == "committed":
+                    meta, manifest = data["meta"], data["manifest"]
+                    if (data.get("version") != 2 or data.get("usable") is False
+                            or meta["task_id"] != task_id or not isinstance(manifest, dict)
+                            or (entry and any(entry.get(k) != data.get(k) for k in ("meta", "manifest", "ops")))):
+                        raise ValueError("journal_mismatch")
+                    version = self._manifest_version(manifest)
+                    candidate = {k: meta[k] for k in ("task_id", "attempt_id", "epoch")}
+                    candidate.update(manifest=manifest, evidence=meta.get("evidence"), version=version,
+                                     commit_id=self._commit_id(task_id, meta["attempt_id"], meta["epoch"], version))
+                    if record is None:
+                        record = candidate
+                    elif any(record.get(k) != v for k, v in candidate.items()
+                             if k != "evidence" or v is not None):
+                        raise ValueError("journal_pending_conflict")
+                    if not self._journal_matches(data, record):
+                        raise ValueError("journal_mismatch")
+                    cleanup.insert(0, (journal, raw))
+                elif record is not None or data.get("phase") != "prepared":
+                    raise ValueError("journal_pending_conflict")
+            if record is None:
+                return True  # prepared batches have a separate conditional rollback
+            if not self._valid_evidence(record.get("evidence")):
+                raise ValueError("pending_closure_without_evidence")
+            try:
+                authority = self._read_authority(task_id)
+            except (OSError, ValueError):
+                raise ValueError("authority_unreadable_at_recovery") from None
+            if not self._pending_valid(task_id, record):
+                if self._verify_published_bytes(record.get("manifest") or {}):
+                    raise ValueError("published_version_changed")
+                raise ValueError("pending_closure_commit_mismatch")
+            self._complete_closure(record, authority, actor)
+            # Prove completion first. A failed unlink or directory sync is
+            # retryable, not a reason to pretend the obligation disappeared.
+            for path, text in cleanup:
+                self._consume_closure(path, text)
+            return True
+        except (OSError, LedgerUnreadable, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            reason = str(exc) if type(exc) is ValueError else "pending_closure_unreadable"
+            self._defer_closure(task_id, reason, actor, record)
+            return False
+
+    def _still_current(self, view: DecisionSnapshot, record: dict) -> bool:
+        """Hashing live files can take time. Recheck immediately before done."""
+        return (self.ledger._view_version() == view.version and self._lease_authority(
+            record["task_id"], record["attempt_id"], record["epoch"], utcnow(),
+            action="terminal", snapshot=view,
+        )[0])
+
+    def _complete_closure(self, record: dict, authority: dict | None, actor: str | None) -> None:
+        task, attempt, epoch = (record[k] for k in ("task_id", "attempt_id", "epoch"))
+        version, commit = record["version"], record["commit_id"]
+        manifest, evidence = record["manifest"], record["evidence"]
+        initial = self.ledger.decision_snapshot()
+        if initial.unreadable or initial.has_unproven_operation(task):
+            raise ValueError("terminal_write_unverified")
+        if authority is not None and not self._matches_authority(authority, record):
+            if self._newer_winner(initial, authority, record):
+                check = self.ledger.decision_snapshot()
+                if (check.version == initial.version and self._newer_winner(check, authority, record)
+                        and self._read_authority(task) == authority):
+                    return
+            raise ValueError("authority_changed")
+        if self._verify_published_bytes(manifest):
+            raise ValueError("published_version_changed")
+        # Source proof and last lease recheck must see exactly the same
+        # version as winner selection. No side effects on any failed read.
+        sources = self.ledger.decision_snapshot()
+        proof = self._source_proof(sources)
+        view = self.ledger.decision_snapshot()
+        if (proof[2] or view.unreadable or view.has_unproven_operation(task)
+                or not (initial.version == sources.version == view.version)):
+            raise ValueError("ledger_unreadable_at_closure")
+        if commit in proof[0].revoked:
+            raise ValueError("accepted_version_revoked")
+        already = self._terminal_matches(view, record)
+        if not self._registration_matches(view, record, allow_absent=True):
+            raise ValueError("registration_mismatch")
+        if "closure_sha256" not in version and (manifest or not already):
+            raise ValueError("unbound_publication_evidence")
+        if not already:
+            if any(e.get("task_id") == task and e.get("epoch") == epoch
+                   and e.get("event") in ("done", "superseded", "refused", "cancelled")
+                   for e in view.events):
+                raise ValueError("terminal_write_unverified")
+            granted, reason, _ = self._lease_authority(task, attempt, epoch, utcnow(),
+                                                        action="recovery", snapshot=view)
+            if not granted:
+                raise ValueError(reason)
+        if authority is None:
+            raise ValueError("authority_missing")
+        if self._read_authority(task) != authority or self._verify_published_bytes(manifest):
+            raise ValueError("publication_changed")
+        if evidence["raw_verdict"] == "pass" and not self._close_accepted_version(
+                task, attempt, epoch, version, manifest, commit_id=commit, actor=actor, proof=proof):
+            raise ValueError("ledger_unreadable_at_closure")
+        if not already:
+            fresh = self.ledger.decision_snapshot()
+            granted, reason, _ = self._lease_authority(task, attempt, epoch, utcnow(),
+                                                        action="recovery", snapshot=fresh)
+            if not granted:
+                raise ValueError(reason)
+            if (self._read_authority(task) != authority or self._verify_published_bytes(manifest)
+                    or (evidence["raw_verdict"] == "pass" and not self._registered_publication(fresh, record))
+                    or not self._still_current(fresh, record)):
+                raise ValueError("publication_changed")
+            self.ledger.append(
+                "done", task, attempt_id=attempt, epoch=epoch, actor=actor,
+                verdict=evidence["raw_verdict"], raw_verdict=evidence["raw_verdict"],
+                acceptance_ok=evidence["acceptance_ok"], superseded=False,
+                commit="published", commit_reason="ok", commit_id=commit,
+                published_version=version, observations=manifest,
+                closure_manifest=manifest, closure_evidence=evidence,
+                notes=["terminal closure recovered from the original publication evidence"],
             )
-            return
-        if self._write_pending_closure(
-            task_id, attempt_id, epoch, commit_id, version, manifest, evidence=evidence
-        ):
-            self._replay_pending_closures(task_id, actor=actor)
-            # R11-FIX (§3.4) — the evidence is only removed once the
-            # receipt exists: the journal is deleted after the closure.
-            if not self._pending_closure_path(task_id).exists():
-                journal = entry.get("journal")
-                if journal:
-                    try:
-                        Path(str(journal)).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        final = self.ledger.decision_snapshot()
+        if (not self._terminal_matches(final, record)
+                or (evidence["raw_verdict"] == "pass" and not self._registered_publication(final, record))
+                or self._read_authority(task) != authority or self._verify_published_bytes(manifest)):
+            raise ValueError("terminal_write_unverified")
 
     def _commit_isolation(
         self,
@@ -3340,12 +3443,24 @@ class Dispatcher:
 
         journal_to_clear: Path | None = None
         journal_committed = False
+        journal_text = None
+        publication = None
+
+        def defer_publication(values: dict, error: Exception) -> dict:
+            saved = self._write_pending_closure(
+                card.task_id, attempt_id, epoch, str(values["commit_id"]),
+                dict(values["published_version"]), dict(isolation.published_manifest or {}),
+                evidence=dict(terminal_evidence or {}),
+            )
+            values.update(terminal_deferred=True, terminal_error=str(error),
+                          pending_saved=saved, commit_reason="terminal_deferred")
+            return values
 
         def finish(values: dict[str, Any]) -> dict[str, Any]:
             if finalize is not None:
                 try:
                     finalize(values)
-                except OSError as exc:
+                except (OSError, LedgerUnreadable) as exc:
                     # R10-FIX (§3.2-4) — the published bytes / sidecar are
                     # durable but the terminal receipt was lost.  Persist a
                     # replayable closure and never leave a false authority
@@ -3355,26 +3470,41 @@ class Dispatcher:
                         and values.get("commit_id")
                         and values.get("published_version")
                     ):
-                        self._write_pending_closure(
-                            card.task_id,
-                            attempt_id,
-                            epoch,
-                            str(values["commit_id"]),
-                            dict(values["published_version"]),
-                            dict(isolation.published_manifest or {}),
-                            evidence=dict(terminal_evidence or {}),
-                        )
-                        values["terminal_deferred"] = True
-                        values["terminal_error"] = str(exc)
-                        values["commit_reason"] = "terminal_deferred"
-                        return values
+                        return defer_publication(values, exc)
                     raise
-            # R9-FIX (§3.2) — the journal is removed only after the
-            # sidecar and the terminal receipt are durable.  A journal
-            # already marked ``committed`` is safe to discard even if the
-            # terminal append above failed: recovery only discards it.
-            if journal_to_clear is not None and journal_committed:
-                isolation.discard_journal(journal_to_clear)
+            if journal_to_clear is not None and journal_committed and finalize is not None:
+                try:
+                    if values.get("terminal_superseded"):
+                        # Known loss after registration is terminal for this
+                        # writer only. Do not mistake a competitor's done for
+                        # our own, or drop evidence on an unverified audit.
+                        view = self.ledger.decision_snapshot()
+                        if (view.has_unproven_operation(card.task_id)
+                                or not view.write_is_proven(card.task_id, "superseded", attempt_id,
+                                                            epoch, values.get("commit_id"))):
+                            return values
+                    elif values.get("commit") == "published":
+                        # An append that returned without proving this exact
+                        # decision is no reason to consume crash evidence.
+                        view = self.ledger.decision_snapshot()
+                        if (not self._terminal_matches(view, publication)
+                                or not self._registered_publication(view, publication)
+                                or not self._matches_authority(self._read_authority(card.task_id), publication)
+                                or self._verify_published_bytes(publication["manifest"])):
+                            raise OSError("terminal_write_unverified")
+                    elif values.get("terminal_deferred"):
+                        return values
+                    else:
+                        view = self.ledger.decision_snapshot()
+                        if (view.has_unproven_operation(card.task_id)
+                                or not view.write_is_proven(card.task_id, "done", attempt_id, epoch,
+                                                            values.get("commit_id"))):
+                            return values
+                    self._consume_closure(journal_to_clear, journal_text)
+                except (OSError, ValueError, LedgerUnreadable) as exc:
+                    if values.get("commit") == "published":
+                        return defer_publication(values, exc)
+                    values["cleanup_error"] = str(exc)
             return values
 
         with self._lease_lock(card.task_id) as locked:
@@ -3413,7 +3543,10 @@ class Dispatcher:
                 return fields
             # R10-FIX (§3.2-4) — close any previously published version
             # whose terminal receipt was lost, under the same task lock.
-            self._replay_pending_closures(card.task_id, actor=actor)
+            if not self._recover_closures_locked(card.task_id, actor):
+                fields.update(commit="rejected", commit_reason="closure_pending",
+                              terminal_deferred=True, commit_barrier=False)
+                return fields
             authorised, reason = self._commit_admission_locked(
                 card.task_id, attempt_id, epoch, effective_moment
             )
@@ -3911,6 +4044,8 @@ class Dispatcher:
                 # only), never switched/overwritten by publish.
                 direct_finals=direct_manifest,
                 journal_meta={
+                    "seed_marks": isolation.seed_marks,
+                    "evidence": dict(terminal_evidence or {}),
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
                     "epoch": epoch,
@@ -3922,7 +4057,9 @@ class Dispatcher:
             )
             for _entry in isolation.recovered_journals:
                 if _entry.get("action") == "committed_recovered":
-                    self._close_recovered_journal(_entry, actor=actor)
+                    fields.update(commit="rejected", commit_reason="closure_pending",
+                                  terminal_deferred=True, commit_barrier=False)
+                    return fields
             errors = list(isolation.publish_errors)
             fields.update(
                 {
@@ -4038,6 +4175,19 @@ class Dispatcher:
                         "publish_errors": errors,
                     }
                 )
+                if unproven_errors:
+                    # A refusal is terminal for this attempt, not for the task.
+                    # Revoke after the last permitted compensation but before
+                    # any diagnostic append can fail and strand a live writer.
+                    if not self._mark_lease_lost(
+                        card.task_id, epoch, "commit_refused:unproven_baseline"
+                    ):
+                        fields["revocation_persist_failed"] = True
+                    self.ledger.append(
+                        "refused", card.task_id, reason="unproven_baseline",
+                        attempt_id=attempt_id, epoch=epoch, verdict=None,
+                        acceptance_ok=False, evidence=unproven_errors, actor=actor,
+                    )
                 self.ledger.append(
                     "write_failed",
                     card.task_id,
@@ -4063,7 +4213,8 @@ class Dispatcher:
             fields["published_version"] = version
             observed = self._observe_targets(write_set, manifest)
             drift = set(isolation.direct_mismatches(direct_manifest))
-            drift.update(k for k, v in direct_manifest.items() if manifest.get(k) != v)
+            drift.update(k for k, v in direct_manifest.items()
+                         if {f: x for f, x in manifest.get(k, {}).items() if f != "closure"} != v)
             for item in observed:
                 if item["final"] in drift:
                     item.update(mismatch=True, reason="direct_version_changed")
@@ -4243,6 +4394,27 @@ class Dispatcher:
                         journal_to_clear = None
                 return finish(fields)
             journal_committed = True
+            fields["closure_manifest"] = manifest
+            fields["closure_evidence"] = dict(terminal_evidence or {})
+            publication = {"task_id": card.task_id, "attempt_id": attempt_id, "epoch": epoch,
+                           "version": version, "commit_id": commit_id, "manifest": manifest,
+                           "evidence": fields["closure_evidence"]}
+            try:
+                journal_text = journal_path.read_text(encoding="utf-8")
+                journal_data = json.loads(journal_text)
+                if (not isinstance(journal_data, dict) or not self._journal_matches(journal_data, publication)
+                        or not self._matches_authority(self._read_authority(card.task_id), publication)
+                        or (finalize is not None and not self._pending_valid(card.task_id, publication))):
+                    raise ValueError("publication_mismatch")
+                current = self.ledger.decision_snapshot()
+                if not self._registration_matches(current, publication, allow_absent=True):
+                    raise ValueError("registration_mismatch")
+                granted, why, _ = self._lease_authority(card.task_id, attempt_id, epoch,
+                                                        utcnow(), action="registration", snapshot=current)
+                if not granted:
+                    raise ValueError(why)
+            except (OSError, ValueError, LedgerUnreadable, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                return defer_publication(fields, exc)
             if not self._guard_direct_closure(card.task_id, attempt_id, epoch,
                                               fields, manifest, actor):
                 return finish(fields)
@@ -4254,26 +4426,18 @@ class Dispatcher:
             # 化、journal 已标记 committed。只有这一刻，这一批的字节才
             # 是「最近已接受的不可变版本」，也只有这一刻才可以消掉
             # 「未证明」的隔离标记。
-            registered = self._close_accepted_version(
-                card.task_id,
-                attempt_id,
-                epoch,
-                version,
-                manifest,
-                commit_id=commit_id,
-                actor=actor,
-            )
-            if not registered:
-                # R18-FIX (R17-EVAL §6-1「闭合读账失败一律不放行」) — 字节
-                # 已经切换，但闭合时**读账失败**：这一代**没有**登记成
-                # 已接受的版本（缺证即停），所以不能签绿色终态 —— 终态
-                # 记为 ``unproven``（不是成功），下一代仍可重来。
-                fields.update(
-                    {
-                        "commit": "unproven",
-                        "commit_reason": "ledger_unreadable_at_closure",
-                    }
+            try:
+                registered = self._close_accepted_version(
+                    card.task_id, attempt_id, epoch, version, manifest,
+                    commit_id=commit_id, actor=actor, proof=self._source_proof(current),
                 )
+            except (OSError, LedgerUnreadable) as exc:
+                return defer_publication(fields, exc)
+            if not registered:
+                # Committed bytes + an unknown source proof are a recovery
+                # obligation, not a newly invented negative verdict.
+                fields["commit"] = "unproven"
+                return defer_publication(fields, OSError("registration_unproven"))
             return finish(fields)
 
     # ------------------------------------------------------------------
@@ -4326,6 +4490,10 @@ class Dispatcher:
                 }
             if "direct_stats" in entry:
                 version.setdefault("direct_stats", {})[final] = entry["direct_stats"]
+        if any("closure" in entry for entry in manifest.values()):
+            # Includes exclusions, original verdict digest, observed identity
+            # and the intersection of seed marks with the actual write set.
+            version["closure_sha256"] = Isolation.closure_digest(manifest)
         return version
 
     @staticmethod
@@ -4450,7 +4618,7 @@ class Dispatcher:
     # R14-FIX-B (§5-1) — 来源证明：基线、taint、正证
     # ------------------------------------------------------------------
     def _source_proof(
-        self,
+        self, snapshot: DecisionSnapshot | None = None,
     ) -> tuple[AcceptedRegistry, dict[str, dict], str | None]:
         """Read the ledger **once** and fold it into the two conclusions.
 
@@ -4475,7 +4643,14 @@ class Dispatcher:
         * **损坏**（坏行）→ ``ledger_corrupt``。
         """
         try:
-            events = self.ledger.events(strict=True)
+            view = snapshot if snapshot is not None else self.ledger.decision_snapshot()
+            if view.unreadable is not None:
+                raise view.unreadable
+            events = view.events
+            # An unsynced registration, revocation or unmark is not usable
+            # source proof, even for a different task sharing this path.
+            if not view.source_proven:
+                return AcceptedRegistry(), {}, "ledger_unreadable:source_receipts"
         except LedgerUnreadable as exc:
             reason = getattr(exc, "reason", "unreadable") or "unreadable"
             return AcceptedRegistry(), {}, f"ledger_{reason}:{exc.path}"
@@ -4692,6 +4867,7 @@ class Dispatcher:
         *,
         commit_id: str | None,
         actor: str | None = None,
+        proof: tuple[AcceptedRegistry, dict[str, dict], str | None] | None = None,
     ) -> bool:
         """Write the **accepted version** of every final of a closed commit.
 
@@ -4719,7 +4895,7 @@ class Dispatcher:
         # 现在：**一次**严格读账（登记簿和标记来自同一次读，与 R16 的
         # 「一次一致读账」一致），读不出来就**不登记、不消标、不签绿
         # 色终态**，把这一批停在这里（缺证即停）。
-        registry, marks, error = self._source_proof()
+        registry, marks, error = proof if proof is not None else self._source_proof()
         if error:
             try:
                 self.ledger.append(
@@ -4739,6 +4915,20 @@ class Dispatcher:
             except Exception:
                 pass
             return False
+        if commit_id in registry.revoked:
+            return False
+        if "closure_sha256" in version:
+            if (self._manifest_version(manifest) != version
+                    or self._commit_id(task_id, attempt_id, epoch, version) != commit_id
+                    or self._verify_published_bytes(manifest)):
+                return False
+            rewrites = self._rewrite_marks(manifest)
+            for final, entry in manifest.items():
+                root = normalise_resource(final)
+                for key, mark in marks.items():
+                    if key == root or is_under(key, root) or is_under(root, key):
+                        if rewrites.get(key, (None,))[0] != mark["mark_seq"]:
+                            return False  # a late or unwritten mark blocks registration
         # R16-FIX (R15-EVAL §6-1「提交清单完整持久化后一次生效」) — 登记
         # 分两步，**顺序不能换**：
         #
@@ -4752,41 +4942,12 @@ class Dispatcher:
         #    清单；明细写一半也不会破坏登记。
         #
         # 清单**不另起一种事件名**：账本里事件的名字是别人的契约。
-        finals: dict[str, dict] = {}
-        # R16-FIX (§6-1「恢复可幂等补齐」) — 补齐是**幂等**的：这个提交
-        # 已经登记过的 final 不再重复登记（恢复重放一次、待决闭合重放
-        # 一次，账本里都是同一条记录）。
-        already: set[str] = set()
-        if registry is not None:
-            for final in (manifest or {}):
-                key = normalise_resource(final)
-                if key and registry.commit_id(key) == str(commit_id):
-                    already.add(key)
-        for final, entry in (manifest or {}).items():
-            key = normalise_resource(final)
-            if not key or key in already:
-                continue
-            if entry.get("kind") == "dir":
-                items = {
-                    str(rel): {"sha256": sha, "exists": True}
-                    for rel, sha in sorted((entry.get("files") or {}).items())
-                }
-                finals[key] = {
-                    "kind": "dir",
-                    "exists": bool(entry.get("exists", True)),
-                    "items": items,
-                }
-            else:
-                finals[key] = {
-                    "kind": "file",
-                    "exists": bool(entry.get("exists")),
-                    "items": {
-                        "": {
-                            "sha256": entry.get("sha256"),
-                            "exists": bool(entry.get("exists")),
-                        }
-                    },
-                }
+        finals = self._registration_finals(manifest)
+        # The generation was written atomically with the first detail. Do
+        # not fill a conflicting partial batch under an existing commit id.
+        already = {root for root in finals if registry.commit_id(root) == commit_id}
+        if already and len(already) != len(finals):
+            return False
         generation = {"finals": finals} if finals else None
         # R17-FIX (R16-EVAL §5「账本写放大 27.3 倍」) — 完整清单**只写
         # 一次**：清单随**第一条** ``accepted_version`` 事件落盘，后面的
@@ -4867,24 +5028,11 @@ class Dispatcher:
                 notes=["the resource was accepted by this commit"],
                 actor=actor,
             )
-        # 只有**确实被标过**的 final 才记消标 —— 正常的发布不产生额外
-        # 的账本噪音。
-        #
-        # R16-FIX (R15-EVAL §6-1「消标绑定更新的同资源提交和标记序号」) —
-        # 消标同时绑定三样东西：
-        #
-        # * ``commit_id`` —— 一个**确实闭合**的提交（单条先行事件消不掉
-        #   任何东西）；
-        # * ``mark_seq`` —— 它要消的那**一个**标记的序号（序号由账本顺序
-        #   决定，旧标记的序号重放一次什么也消不掉）；
-        # * 折叠时还会核对：这个提交确实在标记**之后**写过同一资源的
-        #   已接受版本（见 ``accepted.fold_source_proof``）。
-        # R18-FIX — 消标用的标记来自**同一次**读账（上面那一次）：登记
-        # 事件不会改变标记集合（只有 ``final_proven`` 才消标记），所以
-        # 不需要第二次读账 —— 少一次读账就少一次「读到一半失败」的机会。
-        for key, sha in self._covered_items(manifest):
+        # Never infer a rewrite from the coverage manifest. This is the
+        # same frozen intersection on normal, pending and journal replay.
+        for key, (seq, sha) in self._rewrite_marks(manifest).items():
             mark = marks.get(key)
-            if not mark:
+            if not mark or seq != mark.get("mark_seq"):
                 continue
             self.ledger.append(
                 "final_proven",
@@ -4904,74 +5052,13 @@ class Dispatcher:
         return True
 
     @staticmethod
-    def _covered_items(manifest: dict[str, dict] | None) -> list[tuple[str, str | None]]:
-        """The items this publication **covers** — with their digests.
-
-        A published **directory** resource covers the directory itself and
-        **every child item** it published (the child is an item of its own
-        in the ledger).
-
-        R18-FIX (R17-EVAL §6-1 第 1 条「干净后继」) — 消标按**子项覆盖**
-        走：一次成功的发布把目录资源和它的每一个子项都产出了，那么这
-        些子项上的隔离标记也必须跟着消掉。否则「先标过子文件、后来声明
-        父目录并自产全部子项」这一种**干净后继**会留下一枚过期标记，下
-        一代单独声明那个子项时被误判成 ``unproven_baseline``
-        （R17-EVAL §3.3 的第四条误拒链）。
-
-        覆盖是**精确**的：只覆盖这一次真的发布出去的子项（清单里有的），
-        不多一个字节的覆盖。
-        """
-        covered: list[tuple[str, str | None]] = []
-        for final, entry in (manifest or {}).items():
-            key = normalise_resource(final)
-            if not key:
-                continue
-            if entry.get("kind") == "dir":
-                covered.append((key, None))
-                for rel, sha in sorted((entry.get("files") or {}).items()):
-                    child = normalise_resource(os.path.join(key, str(rel)))
-                    if child:
-                        covered.append((child, sha))
-            else:
-                covered.append((key, entry.get("sha256")))
-        return covered
-
-    def _close_recovered_commit(
-        self,
-        task_id: str,
-        attempt_id: Any,
-        epoch: Any,
-        version: dict[str, Any],
-        manifest: dict[str, Any],
-        commit_id: str,
-        actor: str | None = None,
-    ) -> bool:
-        """R17-FIX (R16-EVAL §6-1 第 5 条「恢复与正常路径共用登记、消标、
-        终态校验」) — 恢复路径走**同一个**登记步骤。
-
-        旧实现里，恢复（``_close_recovered_journal`` / 补回执）只补了
-        **回执**：登记（``accepted_version``）和消标（``final_proven``）
-        都没写 —— 于是这一批的字节**没有**成为「最近已接受的不可变
-        版本」，下一代既不能把它当基线（缺证），也不能消掉它的隔离标记
-        （R16-EVAL §4.3「首条登记中断后恢复只补回执」）。
-
-        登记是**幂等**的（``_close_accepted_version`` 内部按 commit 跳过
-        已登记的 final），所以正常路径和恢复路径都调它也不会重复登记。
-
-        R18-FIX — 返回**是否真的登记了**：闭合时读账失败就不能登记，
-        也不能签出绿色终态（调用方据此挂起或拒绝）。
-        """
-        return bool(
-            self._close_accepted_version(
-                task_id,
-                attempt_id,
-                epoch,
-                version,
-                manifest,
-                commit_id=commit_id,
-                actor=actor,
-            )
-        )
+    def _rewrite_marks(manifest: dict) -> dict[str, tuple[int, str | None]]:
+        result = {}
+        for final, entry in manifest.items():
+            for rel, seq in entry.get("closure", {}).get("rewrite_marks", {}).items():
+                sha = entry["files"][rel] if rel else entry.get("sha256")
+                result[normalise_resource(str(Path(final) / rel))] = (seq, sha)
+        return result
 
     def _record_unproven_finals(
         self,
@@ -5473,6 +5560,7 @@ class Dispatcher:
         *,
         action: str = "renew",
         require_live_lease: bool = True,
+        snapshot: DecisionSnapshot | None = None,
     ) -> tuple[bool, str, dict]:
         """The **one** conditional update of the lease (R6-FIX · M2).
 
@@ -5511,31 +5599,34 @@ class Dispatcher:
             # a card without a task number has no lease and no epoch:
             # nothing can supersede it
             return True, "no_task_id", {}
-        # R22-FIX（§7 第 1 条）—— 租约放行与 gate/ready/失权/恢复共用严格读；
-        # 读错账（歧义/坏账）fail-closed，绝不授予写入权。
-        # R23-FIX：租约点与 gate 点共用同一类判决快照取证（含收据域）：
-        # 读不清、收据未知、或该任务有未证操作，一律不授权。状态折叠仍
-        # 走 strict 读（保持既有租约判决语义），提交锁内会再用一份新快照
-        # 重验版本与租约，不盲用旧快照。
-        snapshot = self.ledger.decision_snapshot()
+        # Fold owner, deadline and status from the very view that proved
+        # the operations. A second state_of(strict=True) could see a newer,
+        # unproven renewal while retaining the earlier receipt evidence.
+        if snapshot is None:
+            snapshot = self.ledger.decision_snapshot()
         if (
             snapshot.unreadable is not None
             or snapshot.receipt_state == ReceiptState.UNKNOWN
             or snapshot.has_unproven_operation(task_id)
         ):
             return False, "unknown_state", {}
-        try:
-            state = self.ledger.state_of(task_id, strict=True)
-        except LedgerUnreadable:
-            return False, "unknown_state", {}
+        state = snapshot.state_of(task_id)
         if not state:
-            # unknown state — the authority is never granted
             return False, "unknown_state", {}
-        # R7-FIX (M1/M2) — the loss of the lease is irreversible and is
-        # checked on **every** action, not only on the renewal.
-        if epoch is not None and self._lease_is_lost(task_id, epoch):
+        if epoch is not None and (type(epoch) is not int or epoch <= 0):
+            return False, "epoch_invalid", state
+        # Loss is irreversible, including across instances.
+        loss = self._lease_loss_status(task_id, epoch)
+        if loss is None:
+            return False, "unknown_state", state
+        if loss:
             return False, "lease_lost", state
         status = str(state.get("status") or "")
+        # A proven newer attempt fences the old one even in the interval
+        # before dispatch; the successor itself is not yet allowed to act.
+        if (epoch is not None and type(state.get("epoch")) is int
+                and state["epoch"] > epoch):
+            return False, "epoch_moved", state
         # R7-FIX (M2) — only a live attempt state can carry authority.  A
         # missing status, a blocked task or any malformed state is an
         # unknown state and is refused (the old code accepted every state
@@ -5548,19 +5639,16 @@ class Dispatcher:
             return False, "unknown_state", state
         owner = state.get("attempt_id")
         # owner and epoch must both be present and match the contract
-        if attempt_id is None or owner is None:
+        if not owner or not attempt_id:
             return False, "owner_unknown", state
-        if str(owner) != str(attempt_id):
+        if owner != attempt_id:
             return False, "not_the_owner", state
         current = state.get("epoch")
         if epoch is None or current is None:
             return False, "epoch_unknown", state
-        try:
-            current_int = int(current)
-            wanted_int = int(epoch)
-        except (TypeError, ValueError):
+        if type(current) is not int or current <= 0:
             return False, "epoch_invalid", state
-        if current_int != wanted_int:
+        if current != epoch or current < (state.get("attempt_seq") or 0):
             # a newer attempt took over — this generation is old
             return False, "epoch_moved", state
         # R7-FIX (M2) — a missing or corrupt deadline is unknown, and an
@@ -5570,10 +5658,15 @@ class Dispatcher:
         raw_expiry = state.get("lease_expires_at")
         if raw_expiry is None or str(raw_expiry).strip() == "":
             return False, "lease_unknown", state
-        expiry = parse_timestamp(str(raw_expiry))
+        try:
+            expiry = parse_timestamp(str(raw_expiry))
+        except OverflowError:  # UTC conversion near the datetime limits
+            expiry = None
         if expiry is None:
             return False, "lease_invalid", state
-        if (expiry - moment).total_seconds() <= 0:
+        # Time spent waiting for the lock or reading the proof counts.
+        # A supplied later evaluation instant remains a conservative bound.
+        if expiry <= moment or expiry <= utcnow():
             return False, "lease_expired", state
         return True, "ok", state
 
@@ -5585,7 +5678,11 @@ class Dispatcher:
         return Path(self.config.home) / "lease_loss" / f"{key}.json"
 
     def _lease_is_lost(self, task_id: str | None, epoch: int | None) -> bool:
-        """True when this generation lost its lease (irreversible)."""
+        """A renewal may proceed only when absence of revocation is known."""
+        return self._lease_loss_status(task_id, epoch) is not False
+
+    def _lease_loss_status(self, task_id: str | None, epoch: int | None) -> bool | None:
+        """Only a verified loss can authorize an irreversible supersession."""
         if not task_id or epoch is None:
             return False
         key = (str(task_id), int(epoch))
@@ -5595,27 +5692,20 @@ class Dispatcher:
             return True
         path = self._lease_loss_path(key[0], key[1])
         candidates = [path, path.with_name(path.name + ".fallback")]
+        unknown = False
         for candidate in candidates:
             try:
-                if not candidate.exists():
-                    continue
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
-                # A marker we cannot read fails closed: the generation may
-                # not regain authority merely because the disk is unreadable.
-                try:
-                    if candidate.exists():
-                        return True
-                except OSError:
-                    return True
+            except FileNotFoundError:
                 continue
-            if (
-                isinstance(raw, dict)
-                and str(raw.get("task_id")) == key[0]
-                and raw.get("epoch") == key[1]
-            ):
+            except (OSError, ValueError, RecursionError):
+                unknown = True
+                continue
+            if (isinstance(raw, dict) and raw.get("task_id") == key[0]
+                    and type(raw.get("epoch")) is int and raw["epoch"] == key[1]):
                 return True
-        return False
+            unknown = True
+        return None if unknown else False
 
     def _mark_lease_lost(self, task_id: str | None, epoch: int | None, reason: str) -> bool:
         """Remember the loss of the lease — it can never be taken back.
@@ -5730,7 +5820,7 @@ class Dispatcher:
                 require_live_lease=True,
             )
             if not granted:
-                self._mark_lease_lost(task_id, epoch, reason)
+                self._revoke_lost_lease(task_id, attempt_id, epoch, reason, _state)
                 return False
             self.ledger.append(
                 "heartbeat",
@@ -5953,19 +6043,21 @@ class Dispatcher:
         so a generation whose epoch moved on or whose lease expired can
         not extend its own lease behind the plane's back.
         """
-        state = self.ledger.state_of(task_id)
-        if state is None:
-            raise UnknownTaskError(task_id)
         with self._lease_lock(task_id) as locked:
             if not locked:
                 return {
                     "ok": False,
                     "task_id": task_id,
-                    "status": state.get("status"),
+                    "status": None,
                     "reason": "task_lock_busy",
                     "notes": ["the task lock is busy — the lease was not refreshed"],
                 }
-            state = self.ledger.state_of(task_id) or {}
+            snapshot = self.ledger.decision_snapshot()
+            if snapshot.unreadable is not None or snapshot.has_unproven_operation(task_id):
+                return {"ok": False, "task_id": task_id, "status": None, "reason": "unknown_state"}
+            state = snapshot.state_of(task_id)
+            if state is None:
+                raise UnknownTaskError(task_id)
             status = state.get("status")
             if status not in ("running", "dispatched"):
                 return {
@@ -6005,6 +6097,7 @@ class Dispatcher:
                     moment,
                     action="heartbeat",
                     require_live_lease=True,
+                    snapshot=snapshot,
                 )
                 if not granted:
                     return {
@@ -6015,7 +6108,14 @@ class Dispatcher:
                         "notes": [f"the lease cannot be refreshed: {reason}"],
                     }
             else:
+                # Legacy tasks lack an attempt pair, not a deadline bypass.
                 moment = now or utcnow()
+                deadline = parse_timestamp(state.get("lease_expires_at"))
+                if deadline is None or deadline <= moment or deadline <= utcnow():
+                    return {
+                        "ok": False, "task_id": task_id, "status": status,
+                        "reason": "lease_invalid" if deadline is None else "lease_expired",
+                    }
             expiry = iso(moment + timedelta(seconds=self.config.lease_s))
             was_expired = lease_expired(state, moment)
             record = self.ledger.append(
@@ -6245,7 +6345,9 @@ class Dispatcher:
                 package_version=ExecutorSnapshot().package_version,
             )
 
-    def _superseded(self, task_id: str | None, epoch: int) -> tuple[bool, str | None]:
+    def _superseded(
+        self, task_id: str | None, epoch: int, *, snapshot: DecisionSnapshot | None = None
+    ) -> tuple[bool, str | None]:
         """Did the task move on while the worker was running?
 
         Two cases make the receipt of this attempt worthless as a result of
@@ -6260,14 +6362,14 @@ class Dispatcher:
         """
         if not task_id:
             return False, None
-        # R22-FIX（§7 第 1 条）—— 失权判定同样走严格读；读错账时保守认定
-        # 已失权（绝不把读错当成“未失权”而签绿或允许写入）。
-        try:
-            state = self.ledger.state_of(task_id, strict=True)
-        except LedgerUnreadable:
-            return True, "ledger_unreadable_at_supersede"
+        if snapshot is None:
+            snapshot = self.ledger.decision_snapshot()
+        if snapshot.unreadable is not None or snapshot.has_unproven_operation(task_id):
+            # The caller must defer, not invent a competing winner.
+            raise OSError("ledger_unreadable_at_supersede")
+        state = snapshot.state_of(task_id)
         if not state:
-            return False, None
+            raise OSError("unknown_generation_at_supersede")
         if state.get("status") == "cancelled":
             return True, "cancelled_during_run"
         if state.get("status") == "stale":
@@ -6280,6 +6382,9 @@ class Dispatcher:
         except (TypeError, ValueError):
             current_int = None
         if current_int is not None and current_int != int(epoch):
+            successor = snapshot.effective_operation(task_id, "attempt") or {}
+            if successor.get("epoch") == current_int and successor.get("reason") == "recovered":
+                return True, "lease_expired_reclaimed"
             return True, "superseded_by_new_attempt"
         return False, None
 

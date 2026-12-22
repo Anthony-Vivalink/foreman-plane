@@ -219,7 +219,10 @@ class M2LeaseTests(R7TestCase):
             "lease_s": 900,
             "lease_expires_at": iso(utcnow() + timedelta(minutes=10)),
         }
-        with mock.patch.object(dispatcher.ledger, "state_of", return_value=state):
+        # Lease authority must use the state from the same receipt view.
+        snapshot = dispatcher.ledger.decision_snapshot()
+        with mock.patch.object(dispatcher.ledger, "decision_snapshot", return_value=snapshot), \
+                mock.patch.object(snapshot, "state_of", return_value=state):
             granted, reason, _ = dispatcher._lease_authority(
                 TASK, TASK + "-a01", 1, utcnow(), action="heartbeat"
             )
