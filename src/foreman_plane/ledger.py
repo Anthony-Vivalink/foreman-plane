@@ -409,6 +409,25 @@ _SOURCE_EVENTS = frozenset({
     "final_proven", "final_unproven",
 })
 
+# R27-FIX: some writers (session bookkeeping) append observation lines outside
+# the write-intent protocol: no op_id, no actor, no detail, and no operation
+# that a decision can use. They occur both before and after the migration
+# boundary on the real ledger, and they must neither require a receipt nor
+# grant one to a line that does.
+_ANNOTATION_EVENTS = frozenset({"session"})
+# Isolation marks are not accepted versions: several marks for different
+# finals share one six-field key, and the old writers kept only the last
+# receipt for that key. A later persisted mark of the same key can attest
+# the older one; a manifest item (accepted_version) needs its exact digest.
+_MARK_EVENTS = frozenset({"final_unproven", "final_proven"})
+# r25's marker counted no-op_id events, r26's froze the first op_id index;
+# interleaved annotation lines can put the anchored marker a few lines into
+# the modern prefix. Keep that mixed zone explicitly bounded.
+_MIGRATION_MIXED_SLACK = 8
+# r25/r26-era tables carry ``retry_of_op_ids`` ancestry lists. Accept the
+# historical shape but never allow an unbounded list into a proof table.
+_MAX_RETRY_OF_OP_IDS = 1024
+
 
 class _Fold(dict[str, dict]):
     """Keep provenance alongside the fold, out of public task payloads."""
@@ -495,7 +514,21 @@ class Ledger:
             and (row["epoch"] is None or type(row["epoch"]) is int)
             and ("op_id" not in row or (isinstance(row["op_id"], str) and bool(row["op_id"])))
             and all(k not in row or isinstance(row[k], str)
-                    for k in ("superseded_by_op_id", "source_digest"))
+                    for k in ("superseded_by_op_id", "source_digest",
+                              "replaces_op_id", "superseded_reason"))
+            and ("retry_of_op_ids" not in row or (
+                isinstance(row["retry_of_op_ids"], list)
+                and len(row["retry_of_op_ids"]) <= _MAX_RETRY_OF_OP_IDS
+                and all(isinstance(v, str) for v in row["retry_of_op_ids"])
+            ))
+        )
+
+    @staticmethod
+    def _is_annotation(event: dict) -> bool:
+        """An observation line, not a write intent or an effective operation."""
+        return (
+            event.get("event") in _ANNOTATION_EVENTS
+            and "op_id" not in event and "actor" not in event and "detail" not in event
         )
 
     def _load_receipts(self) -> tuple[list[dict], str]:
@@ -562,8 +595,23 @@ class Ledger:
             if not (0 <= boundary <= len(events)
                     and 0 <= marker.get("pre_anchor_event_count", 0) <= len(events)):
                 return [], ReceiptState.UNKNOWN
-            if any("op_id" in e for e in events[:boundary]):
+            # R27-FIX (pitfall 1): the anchored boundary may sit a few lines
+            # inside the modern prefix when the first op_id events coexist
+            # with count-based legacy markers. Only a short mixed zone is
+            # tolerated, and every modern line in it must still have its own
+            # anchored receipt -- the marker never proves an op_id line.
+            first_modern = next(
+                (i for i, e in enumerate(events) if "op_id" in e), len(events)
+            )
+            if boundary > first_modern + _MIGRATION_MIXED_SLACK:
                 return [], ReceiptState.UNKNOWN
+            by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
+            for event in events[first_modern:min(boundary, first_modern + _MIGRATION_MIXED_SLACK)]:
+                if "op_id" not in event:
+                    continue
+                row = by_id.get(event["op_id"])
+                if not row or self._receipt_key(row) != self._receipt_key(event):
+                    return [], ReceiptState.UNKNOWN
             return rows, state
         if state == ReceiptState.ABSENT:
             if any(self._needs_receipt(e) for e in events):
@@ -576,7 +624,9 @@ class Ledger:
                 if not e["op_id"] or (e.get("detail") or {}).get("op_id") != e["op_id"]:
                     return [], ReceiptState.UNKNOWN
                 boundary = min(boundary, index)
-            elif index >= boundary:
+            elif index >= boundary and not self._is_annotation(e):
+                # R27-FIX (pitfall 3): session lines have no op_id even after
+                # the boundary; they are observations, not generated envelopes.
                 return [], ReceiptState.UNKNOWN
             if self._needs_receipt(e):
                 heads[self._receipt_key(e)[1:]] = e
@@ -688,6 +738,18 @@ class Ledger:
             **({"source_digest": self._source_digest(fields)} if event in _SOURCE_EVENTS else {}),
         }
 
+    @staticmethod
+    def _compact_receipt(row: dict) -> dict:
+        """R27-FIX (pitfall 4): retire r25's unbounded ``retry_of_op_ids``.
+
+        Ancestry is already recoverable from the one-predecessor chain
+        ``replaces_op_id`` / ``superseded_by_op_id``; a fresh write must not
+        keep copying the whole history of a repeated key into the table.
+        """
+        if "retry_of_op_ids" not in row:
+            return row
+        return {k: v for k, v in row.items() if k != "retry_of_op_ids"}
+
     def _store_receipt(self, entry: dict) -> bool:
         """Keep one predecessor per operation, not a copy of the entire ancestry."""
         rows, state = self._load_receipts()
@@ -714,7 +776,7 @@ class Ledger:
                 return False
             previous.update(entry)
         try:
-            self._write_receipts(rows)
+            self._write_receipts([self._compact_receipt(r) for r in rows])
         except OSError:
             return False
         return True
@@ -2093,6 +2155,8 @@ class DecisionSnapshot:
         # A replacement must itself be proven, be later, and belong to the
         # same operation (including the exact item and registration payload).
         replacements = {}
+        replacement_events = {}
+        mark_replacements = {}
         old_heads = set()
         batch_proof = self._closed_legacy_batches(pre_anchor, by_id)
         for index in range(len(self.events) - 1, -1, -1):
@@ -2112,13 +2176,42 @@ class DecisionSnapshot:
                 if op_key in old_heads:
                     continue
                 old_heads.add(op_key)
-            if index < self.migration_boundary and not self.ledger._needs_receipt(event):
+            pre_anchor_envelope = (
+                index < pre_anchor and self.ledger._needs_receipt(event)
+            )
+            if index < self.migration_boundary and not op_id and not pre_anchor_envelope:
+                # R27-FIX (pitfall 2): the anchored marker proves the legacy
+                # prefix, including actor/detail envelopes that also lack
+                # op_id. The pre-anchor prefix is different: R22/R23 kept one
+                # legacy receipt per six-field key, so those envelopes must
+                # still be matched to their own persisted row.
+                proven.add(index)
+                continue
+            if self.ledger._is_annotation(event):
+                # R27-FIX (pitfall 3): session observations are appended
+                # outside the write-intent protocol even after the boundary.
+                # They are not operations and cannot stand in for a receipt.
                 proven.add(index)
                 continue
             if op_id:
                 row = by_id.get(op_id)
+            elif pre_anchor_envelope:
+                row = legacy.get(key[1:])
             else:
-                row = legacy.get(key[1:]) if index < self.migration_boundary else None
+                row = None
+            if not row and op_id and (
+                replacement_events.get(op_key, -1) > index
+                or (kind in _MARK_EVENTS and mark_replacements.get(key[1:], -1) > index)
+            ):
+                # R27-FIX (pitfall 2/3): r25/R23 kept only one row per
+                # six-field key, so an older line can lose its intent row to
+                # a later persisted line of the exact same operation (or,
+                # for isolation marks only, the same mark group). The cover
+                # must be LATER in this ledger and backed by an anchored,
+                # non-superseded persisted row. The orphan stays out of
+                # _proven -- exact op_id proof is never borrowed, and a
+                # manifest item is never covered by a sibling item.
+                continue
             if (not row or self.ledger._receipt_key(row) != key
                     or ("source_digest" in row and self.ledger._operation_key(row) != op_key)):
                 unverified(task, kind, current)
@@ -2131,6 +2224,9 @@ class DecisionSnapshot:
                 if not successor:
                     proven.add(index)
                     replacements.setdefault(op_key, row_index.get(op_id, -1))
+                    replacement_events.setdefault(op_key, index)
+                    if kind in _MARK_EVENTS:
+                        mark_replacements.setdefault(key[1:], index)
                 elif successor not in by_id:
                     unverified(task, kind, current)
             elif not (op_key in replacements and (not op_id or successor in by_id)
