@@ -528,6 +528,7 @@ class Runner:
         tick: Callable[[], None] | None = None,
         tick_interval_s: float = 30.0,
         lease_state: dict | None = None,
+        write_receipt_fd: int | None = None,
     ) -> RunResult:
         """Run one task.  Never raises: failures become exit codes.
 
@@ -583,10 +584,14 @@ class Runner:
             str(Path(attempt_dir).expanduser()) if attempt_dir else ""
         )
         env["FOREMAN_WORKDIR"] = str(Path(workdir).expanduser()) if workdir else str(Path.cwd())
+        env.pop("FOREMAN_WRITE_RECEIPT_FD", None)
+        if write_receipt_fd is not None:
+            env["FOREMAN_WRITE_RECEIPT_FD"] = str(write_receipt_fd)
         started = time.monotonic()
         try:
             proc = subprocess.Popen(  # noqa: S603 - argv list, no shell
                 tokens,
+                pass_fds=() if write_receipt_fd is None else (write_receipt_fd,),
                 cwd=str(workdir) if workdir else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2194,6 +2199,8 @@ class Dispatcher:
                 body_task_text,
                 body_workdir,
                 completed,
+                isolation=isolation,
+                write_set=write_set,
                 attempt_id=attempt_id,
                 attempt_dir=attempt_dir,
                 token_map=token_map,
@@ -2221,9 +2228,14 @@ class Dispatcher:
             direct_candidates = self._direct_final_candidates(
                 card, write_set, isolation, isolation_snapshot, execution_window
             )
+            direct_candidates = {
+                final: basis for final, basis in direct_candidates.items()
+                if isolation.witnessed_basis(final, basis)
+            }
             acc_literal = parse_acceptance_path(card.acceptance)
             acc_final = os.path.normpath(str(acc_literal)) if acc_literal else None
-            direct_final = acc_final if acc_final in direct_candidates else None
+            direct_final = (acc_final if direct_candidates.get(acc_final, {}).get("target_kind") == "file"
+                            else None)
             acceptance = verify(
                 acceptance_input,
                 exit_code=result.exit_code,
@@ -2231,6 +2243,8 @@ class Dispatcher:
                 attempt_dir=attempt_dir,
                 direct_final_path=direct_final,
                 direct_final_authorized=direct_final is not None,
+                direct_final_sha256=(direct_candidates[direct_final]["live_sha256"]
+                                     if direct_final is not None else None),
             )
             acceptance_ok: bool | None = None if card.acceptance is None else acceptance.ok
             verdict = self._verdict(card, result, acceptance_ok, acceptance)
@@ -2385,6 +2399,13 @@ class Dispatcher:
                     # task stays open for an authorised attempt.
                     terminal_appended = True
                     return
+                if commit_state == "published" and not self._guard_direct_closure(
+                    card.task_id, attempt_id, epoch, values, isolation.published_manifest, who
+                ):
+                    guard_fields.update(values)
+                    commit_state, verdict, acceptance_ok = "failed", "fail", False
+                    alert_acceptance = replace(acceptance, ok=False, reason="direct_version_changed")
+                    commit_failed_note = "the direct output changed before terminal closure"
                 append_terminal()
                 terminal_appended = True
 
@@ -2848,7 +2869,7 @@ class Dispatcher:
         受管集合**（一个不多一个不少）、**摘要**、以及目录的排除项
         （嵌套的显式目标本来就不在受管范围里）。三条路径都用它。
         """
-        problems: list[str] = []
+        problems = Isolation.direct_mismatches(manifest or {})
         for final, entry in (manifest or {}).items():
             if not isinstance(entry, dict):
                 problems.append(str(final))
@@ -2968,6 +2989,16 @@ class Dispatcher:
         if not isinstance(version, dict) or not commit_id:
             self._defer_closure(task_id, "pending_closure_incomplete", actor, record)
             return
+        manifest = record.get("manifest") or {}
+        if not isinstance(manifest, dict) or not all(isinstance(e, dict) for e in manifest.values()):
+            self._defer_closure(task_id, "pending_closure_incomplete", actor, record)
+            return
+        if "direct_stats" in version or any("direct_stats" in e for e in manifest.values()):
+            if (version != self._manifest_version(manifest)
+                    or self._commit_id(task_id, attempt_id, epoch, version) != commit_id
+                    or Isolation.direct_mismatches(manifest)):
+                self._defer_closure(task_id, "direct_version_changed", actor, record)
+                return
         # R11-FIX (§3.4) — a closure may only be written from a complete
         # evidence.  A record without the verdict/acceptance of the
         # terminal event is deferred, never turned into a ``pass`` (E).
@@ -3163,6 +3194,9 @@ class Dispatcher:
                 "(previous finalize failed after the publish)"
             ],
         }
+        if not self._guard_direct_closure(task_id, attempt_id, epoch, fields, manifest, actor):
+            self._defer_closure(task_id, "direct_version_changed", actor, record)
+            return
         try:
             if superseded:
                 self.ledger.append(
@@ -3207,15 +3241,7 @@ class Dispatcher:
         if not task_id:
             return
         manifest = entry.get("manifest") or {}
-        version: dict[str, Any] = {"files": {}, "dirs": {}}
-        for final, item in manifest.items():
-            if item.get("kind") == "dir":
-                version["dirs"][final] = item.get("files") or {}
-            else:
-                version["files"][final] = {
-                    "exists": bool(item.get("exists")),
-                    "sha256": item.get("sha256"),
-                }
+        version = self._manifest_version(manifest)
         attempt_id = meta.get("attempt_id")
         epoch = meta.get("epoch")
         commit_id = self._commit_id(task_id, attempt_id, epoch, version)
@@ -3413,7 +3439,8 @@ class Dispatcher:
             # A file must be the accepted artefact itself; a declared directory
             # instead carries per-item evidence revalidated immediately below.
             direct_writes: dict[str, dict] = {}
-            if acceptance is not None and acceptance.ok is True:
+            if (direct_write_candidates and acceptance is not None and acceptance.ok is True
+                    and getattr(acceptance, "path", None) and getattr(acceptance, "sha256", None)):
                 for final, basis in (direct_write_candidates or {}).items():
                     if basis.get("target_kind") == "dir":
                         # A directory has no single acceptance digest.  Its
@@ -3439,28 +3466,10 @@ class Dispatcher:
                 for item in classification
                 if item.get("class") == "authorized_direct_write"
             ]
-            fields["direct_write_authorizations"] = authorised_direct
-            if authorised_direct:
-                self.ledger.append(
-                    "direct_write_authorized",
-                    card.task_id,
-                    reason="authorized_final_written_in_window",
-                    attempt_id=attempt_id,
-                    epoch=epoch,
-                    targets=[item.get("final") for item in authorised_direct],
-                    evidence=authorised_direct,
-                    notes=[
-                        "the body wrote a final that the card explicitly "
-                        "authorised as a writable path under a declared "
-                        "high-risk permission; snapshot difference and in-window "
-                        "stat credentials, plus matching acceptance bytes for "
-                        "a file or per-item digest/stat checks for a directory, "
-                        "attribute the write to this attempt — the commit "
-                        "endpoint adopts the bytes without overwriting the "
-                        "final and without publishing staged copies"
-                    ],
-                    actor=actor,
-                )
+            grants = {item["final"]: item["evidence"]["direct_write_basis"]
+                      for item in authorised_direct}
+            direct_manifest = isolation.freeze_direct(write_set, snapshot, grants)
+            fields["direct_write_authorizations"] = []
             violations = [
                 item
                 for item in classification
@@ -3511,6 +3520,10 @@ class Dispatcher:
             if isolation.seed_errors:
                 gate_ok, gate_reason = False, "seed_failed"
             accepted_errors = isolation.verify_frozen(write_set, frozen)
+            # A vanished new file or a reversion to the snapshot is absent
+            # from detect_changes. It must not disappear from the obligation.
+            if direct_manifest.keys() != direct_writes.keys():
+                accepted_errors.append({"error": "direct_grant_incomplete"})
             if accepted_errors:
                 gate_ok, gate_reason = False, "accepted_bytes_changed"
 
@@ -3795,11 +3808,25 @@ class Dispatcher:
                     rolled_back = isolation.restore(
                         write_set,
                         snapshot,
-                        isolation.claim_changes(changes),
+                        isolation.claim_changes(
+                            c for c in changes if c["final"] in direct_manifest
+                        ),
                         authoritative=authoritative,
                     )
                 else:
                     fields["rollback_skipped"] = grant_reason
+                if direct_manifest:
+                    restored = {r["final"] for r in rolled_back
+                                if r["action"] in ("restored", "removed")}
+                    unresolved = [str(Path(root) / rel)
+                                  for root, entry in direct_manifest.items()
+                                  for rel in entry["direct_stats"]
+                                  if str(Path(root) / rel) not in restored]
+                    if unresolved:
+                        self._record_unproven_finals(
+                            card.task_id, unresolved, reason="direct_rollback_unverified",
+                            attempt_id=attempt_id, epoch=epoch, actor=actor,
+                        )
                 fields.update(
                     {
                         "commit": "failed",
@@ -3882,7 +3909,7 @@ class Dispatcher:
                 first_use_authorized=self._first_use_authorised(),
                 # R24-FIX — attributed direct writes are adopted (manifest
                 # only), never switched/overwritten by publish.
-                direct_finals=[item.get("final") for item in authorised_direct],
+                direct_finals=direct_manifest,
                 journal_meta={
                     "task_id": card.task_id,
                     "attempt_id": attempt_id,
@@ -3963,11 +3990,13 @@ class Dispatcher:
                     authoritative=authoritative,
                     snapshot=snapshot,
                     body_digests=body_digests,
+                    direct_writes=grants,
                 )
                 ours: list[dict[str, Any]] = []
                 untouched: list[dict[str, Any]] = []
                 for change, item in zip(publish_changes, publish_classes):
-                    if item.get("class") == "confirmed_violation":
+                    if (item.get("class") == "confirmed_violation" and change in changes
+                            and change["final"] not in grants):
                         ours.append(change)
                     else:
                         untouched.append(
@@ -4030,17 +4059,14 @@ class Dispatcher:
             # 消标**不再在这里**写：这里离提交闭合还差观察、sidecar 和
             # journal 三步。消标事件改到提交真正闭合之后写，并且绑定
             # commit_id（见下面 ``_close_accepted_version``）。
-            version: dict[str, Any] = {"files": {}, "dirs": {}}
-            for final, entry in manifest.items():
-                if entry.get("kind") == "dir":
-                    version["dirs"][final] = entry.get("files") or {}
-                else:
-                    version["files"][final] = {
-                        "exists": bool(entry.get("exists")),
-                        "sha256": entry.get("sha256"),
-                    }
+            version = self._manifest_version(manifest)
             fields["published_version"] = version
             observed = self._observe_targets(write_set, manifest)
+            drift = set(isolation.direct_mismatches(direct_manifest))
+            drift.update(k for k, v in direct_manifest.items() if manifest.get(k) != v)
+            for item in observed:
+                if item["final"] in drift:
+                    item.update(mismatch=True, reason="direct_version_changed")
             fields["observed"] = observed
             mismatch = [item for item in observed if item.get("mismatch")]
             if mismatch:
@@ -4093,6 +4119,15 @@ class Dispatcher:
             # never publishes and the final is handed back to the commit
             # endpoint.  Nothing below this point may treat a bypassed
             # isolation as a published version.
+            if authorised_direct:
+                fields["direct_write_authorizations"] = authorised_direct
+                self.ledger.append(
+                    "direct_write_authorized", card.task_id,
+                    reason="authorized_final_written_in_window",
+                    attempt_id=attempt_id, epoch=epoch, targets=list(grants),
+                    evidence=authorised_direct, actor=actor,
+                    notes=["writer receipts, accepted digest and per-item grants verified"],
+                )
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id
             sidecar_ok, sidecar_error = self._record_published_version(
@@ -4208,6 +4243,9 @@ class Dispatcher:
                         journal_to_clear = None
                 return finish(fields)
             journal_committed = True
+            if not self._guard_direct_closure(card.task_id, attempt_id, epoch,
+                                              fields, manifest, actor):
+                return finish(fields)
             # R12-FIX (§5-1) — the isolation violation is judged *before* the
             # sidecar and the journal commit (see the refusal above): a
             # bypassing attempt never reaches this point.
@@ -4250,6 +4288,45 @@ class Dispatcher:
         """
         key = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:24]
         return Path(self.config.home) / "published" / f"{key}.json"
+
+    def _guard_direct_closure(
+        self, task_id: str, attempt_id: str | None, epoch: int | None,
+        fields: dict, manifest: dict, actor: str | None,
+    ) -> bool:
+        """A later owner cannot inherit our green terminal, even for equal bytes."""
+        version = fields.get("published_version") or {}
+        commit_id = fields.get("commit_id")
+        changed = Isolation.direct_mismatches(manifest)
+        if version.get("direct_stats") and (
+            self._manifest_version(manifest) != version
+            or self._commit_id(task_id, attempt_id, epoch, version) != commit_id
+        ):
+            changed = list(version["direct_stats"])
+        if not changed:
+            return True
+        fields.update(commit="failed", commit_reason="direct_version_changed",
+                      direct_version_changed=changed)
+        self._revoke_published_version(task_id, commit_id)
+        self.ledger.append("accepted_revoked", task_id, attempt_id=attempt_id,
+                           epoch=epoch, commit_id=commit_id, actor=actor,
+                           reason="direct_version_changed", targets=changed)
+        self._record_unproven_finals(task_id, changed, reason="direct_version_changed",
+                                     attempt_id=attempt_id, epoch=epoch, actor=actor)
+        return False
+
+    @staticmethod
+    def _manifest_version(manifest: dict) -> dict:
+        version: dict[str, Any] = {"files": {}, "dirs": {}}
+        for final, entry in manifest.items():
+            if entry.get("kind") == "dir":
+                version["dirs"][final] = dict(entry.get("files") or {})
+            else:
+                version["files"][final] = {
+                    "exists": bool(entry.get("exists")), "sha256": entry.get("sha256"),
+                }
+            if "direct_stats" in entry:
+                version.setdefault("direct_stats", {})[final] = entry["direct_stats"]
+        return version
 
     @staticmethod
     def _commit_id(
@@ -5077,6 +5154,7 @@ class Dispatcher:
                 target_kind="file",
                 snapshot_sha256=entry.get("sha256"),
                 live_sha256=digest,
+                stat=stat,
                 mtime_ns=stat.get("mtime_ns"),
             )
         return candidates
@@ -5237,6 +5315,8 @@ class Dispatcher:
         tick: Callable[[], None] | None = None,
         tick_interval_s: float = 30.0,
         lease_state: dict | None = None,
+        isolation: Isolation | None = None,
+        write_set: WriteSet | None = None,
     ) -> RunResult:
         kwargs: dict[str, Any] = {
             "workdir": workdir,
@@ -5257,7 +5337,13 @@ class Dispatcher:
             kwargs["tick_interval_s"] = tick_interval_s
         if lease_state is not None and self._runner_takes("lease_state"):
             kwargs["lease_state"] = lease_state
-        return self.runner.run(task_text, **kwargs)
+        if isolation is None or write_set is None:
+            return self.runner.run(task_text, **kwargs)
+        cli = isinstance(self.runner, Runner) and self._runner_takes("write_receipt_fd")
+        with isolation.capture_writes(write_set, subprocess_body=cli) as fd:
+            if fd is not None:
+                kwargs["write_receipt_fd"] = fd
+            return self.runner.run(task_text, **kwargs)
 
     def _live_holder(self, task_id: str | None, moment: datetime) -> dict | None:
         """The attempt that currently holds the task (R4-FIX).
@@ -5668,6 +5754,8 @@ class Dispatcher:
         attempt_dir: str | os.PathLike[str] | None = None,
         token_map: dict[str, str] | None = None,
         epoch: int | None = None,
+        isolation: Isolation | None = None,
+        write_set: WriteSet | None = None,
     ) -> tuple[RunResult, int, bool]:
         """Run the execution body, retrying with exponential backoff.
 
@@ -5721,6 +5809,8 @@ class Dispatcher:
                 tick=tick,
                 tick_interval_s=tick_interval,
                 lease_state=lease_state,
+                isolation=isolation,
+                write_set=write_set,
             )
             if lease_lost or lease_state.get("lost"):
                 # R5-FIX: the plane was lost while the worker ran (a newer

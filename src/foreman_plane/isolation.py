@@ -45,11 +45,17 @@ The isolation is two-layered:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import stat as stat_module
+import sys
+import tempfile
 import time
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -63,6 +69,7 @@ __all__ = [
     "parse_acceptance_path",
     "paths_overlap",
     "staged_path_for",
+    "write_direct_bytes",
 ]
 
 
@@ -117,6 +124,46 @@ def _sha256_text(text: str) -> str:
     return _sha256_bytes(text.encode("utf-8"))
 
 
+def _identity(st: os.stat_result) -> dict[str, int]:
+    return {
+        "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
+    }
+
+
+def _writer_receipt(stream: Any, path: Path) -> dict:
+    """Bind the bytes to the writer's still-open file, not a later path lookup."""
+    stream.flush()
+    st = os.fstat(stream.fileno())
+    if not stat_module.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError("not a private regular file")
+    identity = _identity(st)
+    if _identity(path.lstat()) != identity:
+        raise OSError("writer displaced")
+    digest = _sha256_bytes(path.read_bytes())
+    if _identity(os.fstat(stream.fileno())) != identity or _identity(path.lstat()) != identity:
+        raise OSError("writer changed during receipt")
+    return {"path": str(path), "sha256": digest, "stat": identity}
+
+
+def write_direct_bytes(path: str | os.PathLike[str], data: bytes) -> None:
+    """Opt-in API for cooperative CLI writers; ordinary agents should use stage.
+
+    The private inherited descriptor belongs to this invocation, unlike a
+    receipt discovered by scanning the workspace or parsing agent prose.
+    """
+    fd = int(os.environ["FOREMAN_WRITE_RECEIPT_FD"])
+    final = Path(os.path.abspath(path))
+    with final.open("wb") as stream:
+        stream.write(data)
+        receipt = _writer_receipt(stream, final)
+    if receipt["sha256"] != _sha256_bytes(data):
+        raise OSError("direct write changed")
+    record = (json.dumps(receipt) + "\n").encode()
+    if os.write(fd, record) != len(record):
+        raise OSError("short write receipt")
+
+
 def _normalise(path: str) -> str:
     return os.path.normpath(path)
 
@@ -160,8 +207,8 @@ def is_managed_rel(rel: str) -> bool:
 
     The path is relative to the root of the directory resource (the
     separator is ``/`` or the platform one).  Everything that is not
-    managed is a build artefact or a backup copy — it is never signed
-    into a manifest, never published and never compared.
+    managed is a build artefact or a backup copy — never signed into
+    the delivery manifest or published. Bypass monitoring still sees it.
     """
     text = str(rel or "").replace("\\", "/")
     parts = [part for part in text.split("/") if part not in ("", ".")]
@@ -505,6 +552,100 @@ class Isolation:
         #: R11-FIX (§3.4) — the per-file digests of the published directory
         #: targets (final directory → {relative path: sha256}).
         self._published_files: dict[str, dict[str, str]] = {}
+        # None = standalone diagnostic API. Dispatch always starts a fresh,
+        # initially empty receipt set. Only receipts can confer write-back rights.
+        self._body_writes: dict[str, dict] | None = None
+        self._direct_manifest: dict[str, dict] = {}
+
+    @contextmanager
+    def capture_writes(self, write_set: WriteSet, *, subprocess_body: bool):
+        """Witness only the current runner invocation, never the collection window.
+
+        Embedded Python runners need no change to their file API: c_return
+        identifies the actual stream on this thread after a successful write.
+        No process-wide open hook, no inference from an open-for-write alone.
+        Unsupported writers must stage or send a receipt via the CLI channel.
+        """
+        self._body_writes = {}
+        if write_set.empty:
+            yield None
+            return
+        if subprocess_body:
+            with tempfile.TemporaryFile() as channel:
+                yield channel.fileno()
+                channel.seek(0)
+                try:
+                    raw = channel.read(4 * 1024 * 1024 + 1)
+                    if len(raw) > 4 * 1024 * 1024:
+                        return
+                    receipts = [json.loads(row) for row in raw.splitlines()]
+                    self._body_writes = {r["path"]: r for r in receipts}
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    self._body_writes = {}
+            return
+
+        files = {t.final for t in write_set.targets if not t.scope}
+        roots = tuple(t.final.rstrip(os.sep) + os.sep for t in write_set.targets if t.scope)
+        previous = sys.getprofile()
+        if previous is not None and not callable(previous):
+            yield None  # do not disturb a native profiler
+            return
+
+        positions = {}
+
+        def witness(frame, event, method):
+            if previous is not None:
+                previous(frame, event, method)
+            if event not in ("c_call", "c_return", "c_exception") or method.__name__ != "write":
+                return
+            stream = method.__self__
+            if not isinstance(stream, (io.TextIOWrapper, io.BufferedWriter, io.BufferedRandom, io.FileIO)):
+                return
+            try:
+                if event == "c_call":
+                    name = os.path.abspath(os.fsdecode(stream.name))
+                    if name in files or name.startswith(roots):
+                        self._body_writes.pop(name, None)
+                        positions[id(stream)] = (name, stream.tell())
+                    return
+                started = positions.pop(id(stream), None)
+                if started and event == "c_return" and stream.tell() > started[1]:
+                    name = started[0]
+                    self._body_writes[name] = _writer_receipt(stream, Path(name))
+            except (OSError, TypeError, ValueError, AttributeError):
+                pass  # no stable, named descriptor: no receipt
+
+        sys.setprofile(witness)
+        try:
+            yield None
+        finally:
+            sys.setprofile(previous)
+
+    def witnessed(self, final: str, digest: str, identity: dict | None) -> bool:
+        receipt = (self._body_writes or {}).get(final)
+        return bool(identity and digest and receipt and receipt.get("sha256") == digest
+                    and receipt.get("stat") == identity)
+
+    def witnessed_basis(self, final: str, basis: dict) -> bool:
+        if basis.get("target_kind") == "file":
+            return self.witnessed(final, basis.get("live_sha256"), basis.get("stat"))
+        return self._owns_change({
+            "kind": "dir_written", "final": final, "files": basis.get("live_files"),
+            "stats": basis.get("file_stats"), "removed": basis.get("removed"),
+        })
+
+    def _owns_change(self, change: dict) -> bool:
+        final = change["final"]
+        if change.get("kind") == "written":
+            return self.witnessed(final, change.get("sha256"), change.get("stat"))
+        files = change.get("files") or {}
+        stats = change.get("stats") or {}
+        return bool(change.get("kind") == "dir_written" and not change.get("removed")
+                    and files and files.keys() == stats.keys() and all(
+                        is_managed_rel(rel) and self.witnessed(
+                            os.path.join(final, rel), sha, stats[rel]
+                        ) for rel, sha in files.items()
+                    ))
 
     # ------------------------------------------------------------------
     # the staged copies
@@ -611,12 +752,7 @@ class Isolation:
             stat = path.stat()
         except OSError:
             return None
-        return {
-            "ino": stat.st_ino,
-            "mtime_ns": stat.st_mtime_ns,
-            "ctime_ns": stat.st_ctime_ns,
-            "size": stat.st_size,
-        }
+        return _identity(stat)
 
     @staticmethod
     def _explicit_files(write_set: WriteSet) -> set[str]:
@@ -650,7 +786,9 @@ class Isolation:
         *,
         final_root: str | None = None,
         excluded: set[str] | None = None,
+        monitor: bool = False,
     ) -> dict[str, str]:
+        """Monitoring sees backups and caches too; only delivery filters them."""
         manifest: dict[str, str] = {}
         if not root.is_dir():
             return manifest
@@ -658,10 +796,7 @@ class Isolation:
             if not path.is_file():
                 continue
             rel = str(path.relative_to(root))
-            # R17-FIX (§1a) — 受管交付范围：缓存和备份不是受管文件，
-            # 它们不进这一代的清单（快照、冻结、发布、观察、恢复共用
-            # 这一个范围）。
-            if not is_managed_rel(rel):
+            if not monitor and not is_managed_rel(rel):
                 continue
             if excluded and final_root is not None:
                 final_path = _normalise(os.path.join(final_root, rel))
@@ -697,9 +832,11 @@ class Isolation:
                     "copy": None,
                     "manifest": {},
                 }
-                manifest = self._tree_manifest(
-                    final, final_root=target.final, excluded=excluded
+                monitored = self._tree_manifest(
+                    final, final_root=target.final, excluded=excluded, monitor=True
                 )
+                entry["monitored"] = monitored
+                manifest = {k: v for k, v in monitored.items() if is_managed_rel(k)}
                 entry["manifest"] = manifest
                 if final.is_dir():
                     copy_root = self.snapshot_root / (
@@ -806,10 +943,10 @@ class Isolation:
                         }
                     )
                     continue
-                old = entry.get("manifest") or {}
+                old = entry.get("monitored", entry.get("manifest")) or {}
                 excluded = self._excluded_for(write_set, target)
                 current = self._tree_manifest(
-                    final, final_root=target.final, excluded=excluded
+                    final, final_root=target.final, excluded=excluded, monitor=True
                 )
                 if current != old:
                     files = {
@@ -913,7 +1050,10 @@ class Isolation:
         the isolation: it can also be the work of *another* writer (an
         external process, a parallel generation, an operator).  The
         commit endpoint therefore sorts every detected change into one
-        of five classes **before** it touches the final:
+        of six classes **before** it touches the final. In dispatch both
+        positive classes additionally require the execution's original
+        per-item writer receipts; an arbitrary digest match cannot grant
+        authorship or rollback rights:
 
         ``confirmed_violation``
             the change carries **positive evidence** that it is the
@@ -1023,11 +1163,20 @@ class Isolation:
                     evidence["window_start"] = None
                     evidence["window_end"] = None
 
+            # Standalone classification can still evaluate supplied stage
+            # evidence, but cannot confer a write capability. In dispatch a
+            # digest collision (including an aux) never substitutes for the
+            # actual writer's file receipt.
+            witnessed = self._owns_change(change)
+            attributable = witnessed or (
+                self._body_writes is None and live_digests and live_digests <= body_set
+            )
+            evidence["writer_verified"] = witnessed
             if kind in ("unreadable", "dir_removed"):
                 klass, reason = "read_error", "final_unreadable"
             elif self._matches_published_version(change, published):
                 klass, reason = "external_conflict", "published_version_present"
-            elif final in direct_map and self._authorized_direct_write(
+            elif attributable and final in direct_map and self._authorized_direct_write(
                 change, direct_map[final], evidence, tolerance_s
             ):
                 # R26-FIX — 分类优先级：已声明且四证齐全的验收件直写先判。
@@ -1041,7 +1190,7 @@ class Isolation:
                 evidence["attributed"] = True
                 evidence["author"] = "execution_body"
                 evidence["direct_write_basis"] = dict(direct_map[final])
-            elif live_digests and live_digests <= body_set:
+            elif attributable and live_digests and live_digests <= body_set:
                 # R14-FIX-B (§5-1) — 正证：final 上的字节就是这一代
                 # 执行体产出的字节 —— 隔离确实被绕过了，而且作者可证。
                 klass, reason = "confirmed_violation", "body_bytes_in_final"
@@ -1110,8 +1259,16 @@ class Isolation:
         if kind == "written":
             if basis.get("acceptance_sha256") != change.get("sha256"):
                 return False
-            if not isinstance(change.get("stat"), dict):
+            if not change.get("sha256") or not isinstance(change.get("stat"), dict):
                 return False
+            # A diagnostic caller may supply only stage evidence. Real
+            # candidates always carry the full pre-acceptance identity.
+            if evidence.get("writer_verified") or "live_sha256" in basis:
+                if (basis.get("target_kind") != "file"
+                        or basis.get("live_sha256") != change["sha256"]
+                        or basis.get("stat") != change["stat"]
+                        or basis.get("mtime_ns") != evidence.get("mtime_ns")):
+                    return False
         else:
             files = change.get("files")
             stats = change.get("stats")
@@ -1239,53 +1396,48 @@ class Isolation:
     # ------------------------------------------------------------------
     # the rollback (an unauthorised generation leaves nothing behind)
     # ------------------------------------------------------------------
-    @staticmethod
-    def _restore_file(copy: Path, final: Path) -> bool:
+    def _restore_file(self, copy: Path | None, final: Path, old_sha: str | None,
+                      digest: str, identity: dict) -> str:
+        """Compensate one witnessed write; never infer ownership of a deletion."""
+        tmp = None
         try:
-            data = copy.read_bytes()
-            final.parent.mkdir(parents=True, exist_ok=True)
-            tmp = final.with_name(f".foreman-rollback-{final.name}.{os.getpid()}")
-            tmp.write_bytes(data)
+            if old_sha is not None:
+                if copy is None:
+                    return "skipped_unreadable"
+                data = copy.read_bytes()
+                if _sha256_bytes(data) != old_sha:
+                    return "skipped_unverified_snapshot"
+                with tempfile.NamedTemporaryFile(dir=final.parent, delete=False) as stream:
+                    tmp = Path(stream.name)
+                    stream.write(data)
+            # The baseline copy and temporary write may be slow. Recheck
+            # both halves of the original receipt *after* preparing them.
+            if (final.is_symlink() or not final.is_file()
+                    or _sha256_bytes(final.read_bytes()) != digest
+                    or self._stat_fields(final) != identity):
+                return "skipped_unknown_author"
+            if tmp is None:
+                final.unlink()
+                return "removed"
             os.replace(tmp, final)
-            return True
+            tmp = None
+            return "restored"
         except OSError:
-            return False
+            return "skipped_unreadable"
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def _credential_matches(self, change: dict) -> bool:
-        """R11-FIX (§3.4) — does the credential of a change still hold?
+        final = Path(change["final"])
+        stats = (change["stats"] if change["kind"] == "dir_written"
+                 else {"": change["stat"]})
+        return all(self._stat_fields(final / rel) == identity
+                   for rel, identity in stats.items())
 
-        A written file is proven by the inode/mtime the detection
-        captured; a removal by the inode of the parent directory (the
-        file itself is gone).  A change without a credential is never
-        owned.
-        """
-        final = Path(str(change.get("final") or ""))
-        if not str(final):
-            return False
-        kind = str(change.get("kind") or "")
-        if kind in ("removed", "dir_removed"):
-            parent = change.get("parent_stat")
-            if not isinstance(parent, dict):
-                return False
-            try:
-                current = final.parent.stat()
-            except OSError:
-                return False
-            return current.st_ino == parent.get("ino")
-        if kind == "dir_written":
-            stats = change.get("stats") or {}
-            if not isinstance(stats, dict) or not stats:
-                return False
-            for rel, recorded in stats.items():
-                if not isinstance(recorded, dict):
-                    return False
-                if self._stat_fields(final / rel) != recorded:
-                    return False
-            return True
-        recorded = change.get("stat")
-        if not isinstance(recorded, dict):
-            return False
-        return self._stat_fields(final) == recorded
+    @staticmethod
+    def _switch_matches(identity: list, actual: dict | None) -> bool:
+        return bool(actual and identity == [actual[k] for k in ("dev", "ino", "mtime_ns", "size")])
 
     def _target_unchanged(self, record: dict, dst: Path) -> bool:
         """R11-FIX (§3.4) — does the target still hold the backed-up state?
@@ -1322,7 +1474,7 @@ class Isolation:
         claimed: list[dict] = []
         for change in changes:
             item = dict(change)
-            item["owned"] = bool(self._credential_matches(item))
+            item["owned"] = self._owns_change(item) and self._credential_matches(item)
             claimed.append(item)
         return claimed
 
@@ -1344,228 +1496,34 @@ class Isolation:
         """
         authoritative = dict(authoritative or {})
         restored: list[dict] = []
+        allowed = {target.final for target in write_set.targets}
         for change in changes:
-            final = Path(str(change.get("final") or ""))
-            if not str(final):
+            final = change.get("final")
+            if final in self._published_digests:
+                restored.append({"final": final, "action": "skipped_published_batch"})
                 continue
-            entry = snapshot.get(str(final)) or {}
-            auth = authoritative.get(str(final))
-            kind = change.get("kind")
-            # R11-FIX (§3.4) — the ownership is granted by the **commit
-            # endpoint**, not by the observation.  A change that nobody
-            # claimed is an unknown author and must not be rolled back.
-            if change.get("owned") is not True:
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
+            if (final not in allowed or final not in snapshot or snapshot[final].get("read_error")
+                    or change.get("owned") is not True or not self._owns_change(change)):
+                restored.append({"final": final, "action": "skipped_unknown_author"})
                 continue
-            # R11-FIX (§3.4) — a batch this endpoint already published is
-            # never undone by the rollback of a later failure: the recovery
-            # of one attempt may not destroy the bytes of the attempt that
-            # won (F).
-            if str(final) in self._published_digests:
-                restored.append(
-                    {"final": str(final), "action": "skipped_published_batch"}
-                )
-                continue
-            # R10-FIX (§3.3) — a legacy/generic change without the explicit
-            # ``owned`` flag is only eligible when the per-file/final stat
-            # credential below proves the bytes are still the ones this
-            # detection captured.  Missing credentials never authorise a
-            # rollback.
-            if kind == "dir_removed":
-                # R11-FIX (§3.4) — the credential of a removal is the inode
-                # of the parent directory captured at detection time.
-                parent_stat = change.get("parent_stat")
-                if not isinstance(parent_stat, dict):
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                try:
-                    current_parent = final.parent.stat()
-                except OSError:
-                    current_parent = None
-                if (
-                    current_parent is None
-                    or current_parent.st_ino != parent_stat.get("ino")
-                ):
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                if final.exists():
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                copy = entry.get("copy")
-                try:
-                    if copy and Path(str(copy)).is_dir():
-                        shutil.copytree(Path(str(copy)), final, dirs_exist_ok=True)
-                        restored.append({"final": str(final), "action": "restored"})
-                except OSError:
-                    pass
-                continue
-            if kind == "dir_replaced":
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
-                continue
-            if kind == "dir_written":
-                old = entry.get("manifest") or {}
-                copy_root = Path(str(entry.get("copy") or ""))
-                auth_files = auth if isinstance(auth, dict) else {}
-                for rel, expected in (change.get("files") or {}).items():
-                    path = final / rel
-                    if not path.is_file():
-                        continue
-                    try:
-                        current = _sha256_bytes(path.read_bytes())
-                    except OSError:
-                        restored.append(
-                            {"final": str(path), "action": "skipped_unreadable"}
-                        )
-                        continue
-                    recorded_stat = (change.get("stats") or {}).get(rel)
-                    if (
-                        not isinstance(recorded_stat, dict)
-                        or self._stat_fields(path) != recorded_stat
-                    ):
-                        restored.append(
-                            {"final": str(path), "action": "skipped_unknown_author"}
-                        )
-                        continue
-                    # R11-FIX (§3.4) — bytes this endpoint already published
-                    # are never undone by a later rollback (F).
-                    published_files = self._published_files.get(str(final)) or {}
-                    if (
-                        published_files.get(rel) is not None
-                        and current == published_files[rel]
-                    ):
-                        restored.append(
-                            {"final": str(path), "action": "skipped_published_batch"}
-                        )
-                        continue
-                    if auth_files.get(rel) is not None and current == auth_files[rel]:
-                        restored.append(
-                            {"final": str(path), "action": "skipped_unknown_author"}
-                        )
-                        continue
-                    if current != expected:
-                        restored.append(
-                            {"final": str(path), "action": "skipped_unknown_author"}
-                        )
-                        continue
-                    try:
-                        if rel in old and copy_root.is_dir():
-                            if self._restore_file(copy_root / rel, path):
-                                restored.append({"final": str(path), "action": "restored"})
-                        else:
-                            path.unlink()
-                            restored.append({"final": str(path), "action": "removed"})
-                    except OSError:
-                        continue
-                for rel in change.get("removed") or []:
-                    path = final / rel
-                    if path.exists():
-                        restored.append(
-                            {"final": str(path), "action": "skipped_unknown_author"}
-                        )
-                        continue
-                    if rel in old and copy_root.is_dir():
-                        if self._restore_file(copy_root / rel, path):
-                            restored.append({"final": str(path), "action": "restored"})
-                continue
-            if kind == "unreadable":
-                restored.append(
-                    {"final": str(final), "action": "skipped_unreadable"}
-                )
-                continue
-            expected = change.get("sha256")
-            if kind == "removed":
-                # R11-FIX (§3.4) — the credential of a removal is the inode
-                # of the parent directory captured at detection time.
-                parent_stat = change.get("parent_stat")
-                if not isinstance(parent_stat, dict):
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                try:
-                    current_parent = final.parent.stat()
-                except OSError:
-                    current_parent = None
-                if (
-                    current_parent is None
-                    or current_parent.st_ino != parent_stat.get("ino")
-                ):
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                if final.exists():
-                    restored.append(
-                        {"final": str(final), "action": "skipped_unknown_author"}
-                    )
-                    continue
-                copy = entry.get("copy")
-                if entry.get("exists") and copy and Path(str(copy)).is_file():
-                    if self._restore_file(Path(str(copy)), final):
-                        restored.append({"final": str(final), "action": "restored"})
-                continue
-            # R6-FIX (M3) — only undo bytes that are **ours**.
-            if not final.is_file():
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
-                continue
-            try:
-                current = _sha256_bytes(final.read_bytes())
-            except OSError:
-                restored.append(
-                    {"final": str(final), "action": "skipped_unreadable"}
-                )
-                continue
-            # R8 — the inode/mtime captured by our detection is the
-            # ownership credential.  A later writer, even one that writes
-            # the same digest, replaced the inode and is not rolled back.
-            recorded_stat = change.get("stat")
-            if (
-                not isinstance(recorded_stat, dict)
-                or self._stat_fields(final) != recorded_stat
-            ):
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
-                continue
-            # R7-FIX (M3) — the digest read at detection time is not a
-            # proof of authorship.  The only proof that the bytes on disk
-            # belong to the published winner is the digest the commit
-            # endpoint published; the rollback never touches a target
-            # whose current digest equals it.
-            if isinstance(auth, str) and current == auth:
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
-                continue
-            if expected is None or current != expected:
-                restored.append(
-                    {"final": str(final), "action": "skipped_unknown_author"}
-                )
-                continue
-            try:
-                if not entry.get("exists"):
-                    final.unlink()
-                    restored.append({"final": str(final), "action": "removed"})
-                    continue
-                copy = entry.get("copy")
-                if not copy or not Path(str(copy)).is_file():
-                    continue
-                if self._restore_file(Path(str(copy)), final):
-                    restored.append({"final": str(final), "action": "restored"})
-            except OSError:
-                continue
+            entry = snapshot[final]
+            auth = authoritative.get(final)
+            directory = change["kind"] == "dir_written"
+            files = change["files"] if directory else {"": change["sha256"]}
+            stats = change["stats"] if directory else {"": change["stat"]}
+            old = entry["manifest"] if directory else {"": entry["sha256"]}
+            published = self._published_files.get(final, {})
+            for rel, digest in files.items():
+                path = Path(final) / rel
+                winner = auth.get(rel) if isinstance(auth, dict) else auth
+                if published.get(rel) == digest:
+                    action = "skipped_published_batch"
+                elif winner == digest:
+                    action = "skipped_unknown_author"
+                else:
+                    copy = Path(entry["copy"]) / rel if entry.get("copy") else None
+                    action = self._restore_file(copy, path, old.get(rel), digest, stats[rel])
+                restored.append({"final": str(path), "action": action})
         return restored
 
     def quarantine(self, changes: Iterable[dict]) -> list[dict]:
@@ -2104,10 +2062,9 @@ class Isolation:
     ) -> list[dict]:
         """R7-FIX (M4) — preflight the full deliverable list before a commit.
 
-        Every declared non-scope target needs a readable staged copy; a
-        target inside the attempt's own control area is reserved and can
-        never be published.  The method writes nothing, so a missing
-        deliverable blocks the commit before any final target is touched.
+        Missing declared writable targets are optional here. Acceptance and
+        the direct-grant barrier separately enforce the required artefact.
+        A target inside the attempt's own control area is reserved.
         """
         errors: list[dict] = []
         for target in write_set.targets:
@@ -2480,7 +2437,10 @@ class Isolation:
                 )
             except OSError:
                 current_sha = None
-            if current_sha != new_sha:
+            displaced = "switch_identity" in record and not self._switch_matches(
+                record["switch_identity"], self._stat_fields(dst)
+            )
+            if current_sha != new_sha or displaced:
                 if (existed and old_sha is not None and current_sha == old_sha) or (
                     not existed and current_sha is None and not dst.exists()
                 ):
@@ -2598,6 +2558,88 @@ class Isolation:
                 )
         return recovered
 
+    @staticmethod
+    def _unmanaged_digest(files: dict[str, str]) -> str:
+        # Detect out-of-scope mutations without delivering these files.
+        ignored = {k: v for k, v in files.items() if not is_managed_rel(k)}
+        return _sha256_text(json.dumps(ignored, sort_keys=True))
+
+    def freeze_direct(self, write_set: WriteSet, snapshot: dict, grants: dict) -> dict:
+        """No live reads: freeze snapshot + the exact classified, witnessed delta."""
+        result = {}
+        for target in write_set.targets:
+            final = target.final
+            if final not in grants:
+                continue
+            basis = grants[final]
+            if not target.declared or not self.witnessed_basis(final, basis):
+                continue
+            if basis["target_kind"] == "file":
+                if Path(target.staged).exists() or basis.get("acceptance_sha256") != basis["live_sha256"]:
+                    continue
+                result[final] = {
+                    "kind": "file", "exists": True, "sha256": basis["acceptance_sha256"],
+                    "direct_stats": {"": dict(basis["stat"])},
+                }
+            else:
+                baseline = snapshot[final]
+                staged = Path(target.staged)
+                excluded = self._excluded_for(write_set, target)
+                if staged.exists() and (not staged.is_dir() or self._tree_manifest(
+                        staged, final_root=final, excluded=excluded) != baseline["manifest"]):
+                    continue
+                result[final] = {
+                    "kind": "dir", "exists": True,
+                    "files": {**baseline["manifest"], **basis["live_files"]},
+                    "excluded": sorted(self._excluded_for(write_set, target)),
+                    "direct_stats": {k: dict(v) for k, v in basis["file_stats"].items()},
+                    "unmanaged_sha256": self._unmanaged_digest(baseline["monitored"]),
+                }
+        self._direct_manifest = deepcopy(result)
+        return result
+
+    @classmethod
+    def direct_mismatches(cls, manifest: dict) -> list[str]:
+        """Recheck the pinned set and writer identities, never learn new grants."""
+        problems = []
+        for final, entry in manifest.items():
+            if not isinstance(entry, dict) or "direct_stats" not in entry:
+                continue
+            root = Path(final)
+            stats = entry["direct_stats"]
+            if (not isinstance(stats, dict) or not stats or root.is_symlink()
+                    or entry.get("exists") is not True or entry.get("kind") not in ("file", "dir")):
+                problems.append(final)
+                continue
+            if entry.get("kind") == "dir":
+                excluded = entry.get("excluded")
+                if (not isinstance(excluded, list) or not all(isinstance(x, str) for x in excluded)
+                        or not isinstance(entry.get("files"), dict)):
+                    problems.append(final)
+                    continue
+                current = cls._tree_manifest(
+                    root, final_root=final, excluded=set(entry["excluded"]), monitor=True
+                )
+                managed = {k: v for k, v in current.items() if is_managed_rel(k)}
+                if (not root.is_dir() or managed != entry["files"]
+                        or not stats.keys() <= managed.keys()
+                        or cls._unmanaged_digest(current) != entry.get("unmanaged_sha256")):
+                    problems.append(final)
+                    continue
+            else:
+                try:
+                    if (set(stats) != {""} or not root.is_file()
+                            or _sha256_bytes(root.read_bytes()) != entry.get("sha256")):
+                        problems.append(final)
+                        continue
+                except OSError:
+                    problems.append(final)
+                    continue
+            if any(not identity or (root / rel).is_symlink()
+                   or cls._stat_fields(root / rel) != identity for rel, identity in stats.items()):
+                problems.append(final)
+        return problems
+
     def publish(
         self,
         write_set: WriteSet,
@@ -2614,7 +2656,7 @@ class Isolation:
         expected_live_items: dict[str, str] | None = None,
         proven: dict[str, str] | None = None,
         first_use_authorized: set[str] | None = None,
-        direct_finals: Iterable[str] | None = None,
+        direct_finals: dict[str, dict] | None = None,
     ) -> list[dict]:
         """Copy the accepted bytes to the final targets — as one batch.
 
@@ -2654,7 +2696,7 @@ class Isolation:
         # by the commit endpoint (authorised direct write).  Their bytes are
         # already on the final: publish signs them into the manifest but
         # never switches/overwrites them.
-        direct_final_set = {_normalise(str(path)) for path in (direct_finals or ())}
+        direct = direct_finals or {}
         self.publish_errors = []
         self.published_manifest = {}
         self.recovered_journals = []
@@ -2682,7 +2724,13 @@ class Isolation:
         )
         if self.publish_errors:
             return []
+        if direct != self._direct_manifest:
+            self.publish_errors.append({"final": "", "error": "direct_grant_mismatch"})
+            return []
+        direct = deepcopy(self._direct_manifest)
         errors = self.precheck(write_set, seeded)
+        errors.extend({"final": path, "error": "direct_version_changed"}
+                      for path in self.direct_mismatches(direct))
         if errors:
             self.publish_errors = errors
             return []
@@ -2697,7 +2745,7 @@ class Isolation:
                 staged = Path(target.staged)
                 final = Path(target.final)
                 excluded = self._excluded_for(write_set, target)
-                if _normalise(target.final) in direct_final_set:
+                if target.final in direct:
                     # The attributed bytes are already live.  In particular,
                     # never publish the directory's stale seeded/frozen copy
                     # over the direct writes that were just authorised.
@@ -2829,18 +2877,18 @@ class Isolation:
                 final = Path(target.final)
                 excluded = self._excluded_for(write_set, target)
                 entry = frozen.get(target.final) if frozen is not None else None
-                direct_dir = (
-                    _normalise(target.final) in direct_final_set and final.is_dir()
-                )
+                if target.final in direct:
+                    pinned = direct[target.final]
+                    if pinned["kind"] == "dir":
+                        for rel, sha in pinned["files"].items():
+                            _check_provenance(_canonical(str(final / rel)), sha,
+                                              rel not in pinned["direct_stats"])
+                    elif target.final in untrusted_map:
+                        raise _UnprovenBaseline(target.final, untrusted_map[target.final])
+                    expected[target.final] = pinned
+                    continue
                 if target.scope or (entry is not None and entry.get("kind") == "dir") or final.is_dir():
-                    if direct_dir:
-                        # Adopt the exact live directory manifest.  The commit
-                        # classifier has already checked every changed item
-                        # against the snapshot and the execution window.
-                        files = self._tree_manifest(
-                            final, final_root=target.final, excluded=excluded
-                        )
-                    elif entry is not None and entry.get("kind") == "dir":
+                    if entry is not None and entry.get("kind") == "dir":
                         files = dict(entry.get("files") or {})
                     elif staged_is_dir := Path(target.staged).is_dir():
                         files = self._tree_manifest(
@@ -2909,10 +2957,6 @@ class Isolation:
                         # 只是把基线（seed 副本或现物）搬过来 → 沿用。
                         if seed_sha and seed_sha == sha:
                             carried = True
-                        elif direct_dir:
-                            # The digest differs from the trusted seed and was
-                            # authorised item-by-item by classify_changes.
-                            carried = False
                         elif child_staged.is_file():
                             carried = False
                         else:
@@ -2930,18 +2974,6 @@ class Isolation:
                             "kind": "file",
                             "exists": True,
                             "sha256": _sha256_bytes(Path(target.staged).read_bytes()),
-                        }
-                    elif (
-                        _normalise(target.final) in direct_final_set
-                        and target.final not in untrusted_map
-                        and final.is_file()
-                    ):
-                        # R24-FIX — adopt the attributed direct write: the
-                        # accepted bytes are on the final, not in the stage.
-                        expected[target.final] = {
-                            "kind": "file",
-                            "exists": True,
-                            "sha256": _sha256_bytes(final.read_bytes()),
                         }
                     elif target.final in untrusted_map:
                         # R14-FIX-B (§5-1) — 未能证明来源的现物既不能
@@ -2989,10 +3021,6 @@ class Isolation:
                         if seeded.get(target.staged) == str(file_sha):
                             carried = True
                         elif staged_path.is_file():
-                            carried = False
-                        elif _normalise(target.final) in direct_final_set:
-                            # R24-FIX — attributed to this attempt by the
-                            # commit endpoint: this batch produced the bytes.
                             carried = False
                         else:
                             carried = True
@@ -3118,7 +3146,7 @@ class Isolation:
                         # somebody else is not ours: the inode captured by
                         # the switch is the second half of the credential.
                         new_stat = record.get("new_stat")
-                        if isinstance(new_stat, dict) and self._stat_fields(dst) != new_stat:
+                        if not isinstance(new_stat, dict) or self._stat_fields(dst) != new_stat:
                             rollback_errors.append(
                                 {
                                     "final": str(dst),
@@ -3187,6 +3215,10 @@ class Isolation:
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
+                    st = os.fstat(stream.fileno())
+                    # Rename changes ctime. Pin the remaining writer fields
+                    # before the switch, including for prepared journal replay.
+                    backups[index]["switch_identity"] = [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size]
                 pending.append((tmp, dst, data, rel))
         except BaseException as exc:
             for tmp, _dst, _data, _rel in pending:
@@ -3214,6 +3246,7 @@ class Isolation:
                 "trusted_sha256": record.get("trusted_sha256"),
                 "baseline": record.get("baseline", "live"),
                 "new_sha256": _sha256_bytes(data),
+                "switch_identity": record["switch_identity"],
                 "switched": False,
             }
             for record, (_dst, data, _rel) in zip(backups, all_ops)
@@ -3315,7 +3348,10 @@ class Isolation:
                         raise OSError(f"pre_switch_version_changed:{dst}")
                 os.replace(tmp, dst)
                 if record is not None:
-                    record["new_stat"] = self._stat_fields(dst)
+                    switched = self._stat_fields(dst)
+                    if not self._switch_matches(record["switch_identity"], switched):
+                        raise OSError(f"switch_owner_changed:{dst}")
+                    record["new_stat"] = switched
                 try:
                     observed = _sha256_bytes(dst.read_bytes())
                 except OSError:
@@ -3436,8 +3472,8 @@ class Isolation:
                     # written by somebody else is not ours to undo (F).
                     new_stat = record.get("new_stat")
                     if (
-                        isinstance(new_stat, dict)
-                        and self._stat_fields(dst) != new_stat
+                        not isinstance(new_stat, dict)
+                        or self._stat_fields(dst) != new_stat
                     ):
                         results.append(
                             {

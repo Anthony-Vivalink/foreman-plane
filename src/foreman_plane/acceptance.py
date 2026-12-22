@@ -96,14 +96,15 @@ def verify(
     attempt_dir: str | os.PathLike[str] | None = None,
     direct_final_path: str | os.PathLike[str] | None = None,
     direct_final_authorized: bool = False,
+    direct_final_sha256: str | None = None,
 ) -> AcceptanceResult:
     """Verify an artefact against an acceptance string.
 
     ``direct_final_path`` is the *final* (production) path of the artefact.
     When the staged copy is missing but the caller proved (``direct_final_authorized``)
     that a write to that final belongs to this attempt, the acceptance reads
-    the final bytes instead.  A missing staged copy **and** a missing final
-    is the only ``artifact_missing``.
+    the final bytes instead. Without that proof a missing staged copy is
+    still missing. Dispatch pins the fallback to the witnessed digest.
     """
     if acceptance is None or not str(acceptance).strip():
         return AcceptanceResult(ok=True, path=None, checks=[], reason=None)
@@ -157,6 +158,10 @@ def verify(
     digest = hashlib.sha256(data).hexdigest()
     size = len(data)
 
+    if (direct_final_sha256 is not None and direct_final_path
+            and target == Path(direct_final_path).expanduser() and digest != direct_final_sha256):
+        return AcceptanceResult(ok=False, path=str(target), checks=checks,
+                                reason="direct_bytes_changed", sha256=digest, size_bytes=size)
     ok = True
     reason: str | None = None
     for name, expected in criteria:
