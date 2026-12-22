@@ -556,6 +556,10 @@ class Isolation:
         # None = standalone diagnostic API. Dispatch always starts a fresh,
         # initially empty receipt set. Only receipts can confer write-back rights.
         self._body_writes: dict[str, dict] | None = None
+        # R28-FIX — shape of the execution body.  A CLIRunner subprocess
+        # cannot emit writer receipts (the FOREMAN_WRITE_RECEIPT_FD channel
+        # has no emitter in the harness), so its _body_writes stays empty.
+        self._subprocess_body: bool = False
         self._direct_manifest: dict[str, dict] = {}
 
     @contextmanager
@@ -568,6 +572,7 @@ class Isolation:
         Unsupported writers must stage or send a receipt via the CLI channel.
         """
         self._body_writes = {}
+        self._subprocess_body = bool(subprocess_body)
         if write_set.empty:
             yield None
             return
@@ -623,17 +628,108 @@ class Isolation:
             sys.setprofile(previous)
 
     def witnessed(self, final: str, digest: str, identity: dict | None) -> bool:
+        """Strict r25 writer receipt.  Never inferred from a basis or stat."""
         receipt = (self._body_writes or {}).get(final)
         return bool(identity and digest and receipt and receipt.get("sha256") == digest
                     and receipt.get("stat") == identity)
 
-    def witnessed_basis(self, final: str, basis: dict) -> bool:
+    def _cli_body_no_receipt_channel(self) -> bool:
+        """R28-FIX — a subprocess CLI body whose receipt channel was silent.
+
+        The FOREMAN_WRITE_RECEIPT_FD channel has no emitter in the CLI
+        harness, so ``_body_writes`` is exactly ``{}`` for every external
+        CLI dispatch.  An embedded Python body (r25 profiler receipts) and
+        a CLI body that really did emit receipts are *not* this shape.
+        """
+        return bool(self._subprocess_body and self._body_writes == {})
+
+    def _strict_basis(self, final: str, basis: dict) -> bool:
+        """The r25 witness applied to a collected direct-write basis."""
         if basis.get("target_kind") == "file":
             return self.witnessed(final, basis.get("live_sha256"), basis.get("stat"))
         return self._owns_change({
             "kind": "dir_written", "final": final, "files": basis.get("live_files"),
             "stats": basis.get("file_stats"), "removed": basis.get("removed"),
         })
+
+    @staticmethod
+    def _cli_basis_evidence(basis: dict) -> bool:
+        """R28-FIX — positive evidence replacing the missing CLI receipts.
+
+        Only the r24-08/r24-09 four-factor evidence qualifies: declared
+        high-risk permission, readable snapshot with a delta, in-window
+        stat credential, and (for a file) staged bytes equal to the live
+        bytes; for a directory every changed item's own digest, snapshot
+        delta and stat credential.  A basis that fails any factor never
+        reaches the commit endpoint's ``direct_writes`` map.
+        """
+        if not isinstance(basis, dict):
+            return False
+        if not (
+            basis.get("permission_basis") == "declared_high_risk"
+            and basis.get("declared") is True
+            and basis.get("permission_declared") is True
+            and basis.get("scope") == "system"
+            and basis.get("permission") == "danger-full-access"
+            and basis.get("snapshot_readable") is True
+        ):
+            return False
+        start, end = basis.get("window_start"), basis.get("window_end")
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            return False
+        lo, hi = float(start) - 2.0, float(end) + 2.0
+        if basis.get("target_kind") == "file":
+            stat = basis.get("stat")
+            if (not isinstance(stat, dict) or stat.get("mtime_ns") is None
+                    or not isinstance(basis.get("live_sha256"), str)
+                    or basis.get("live_sha256") == basis.get("snapshot_sha256")):
+                return False
+            if basis.get("staged_bytes_match") is False:
+                return False
+            moment = int(stat["mtime_ns"]) / 1_000_000_000.0
+            return (lo <= moment <= hi
+                    and basis.get("mtime_ns") == stat.get("mtime_ns"))
+        if basis.get("target_kind") != "dir":
+            return False
+        files = basis.get("live_files")
+        stats = basis.get("file_stats")
+        snapshot_files = basis.get("snapshot_files")
+        if (not isinstance(files, dict) or not files or not isinstance(stats, dict)
+                or not isinstance(snapshot_files, dict) or basis.get("removed")):
+            return False
+        if set(stats) != set(files) or any(not is_managed_rel(rel) for rel in files):
+            return False
+        if basis.get("mtime_ns") is None:
+            return False
+        for rel, digest in files.items():
+            stat = stats.get(rel)
+            if not isinstance(stat, dict) or stat.get("mtime_ns") is None:
+                return False
+            if snapshot_files.get(rel) == digest:
+                return False  # no snapshot delta: external bytes, not ours
+            if not (lo <= int(stat["mtime_ns"]) / 1_000_000_000.0 <= hi):
+                return False
+        return True
+
+    def witnessed_basis(self, final: str, basis: dict) -> bool:
+        """R28-FIX — strict witness, or CLI no-receipt positive evidence.
+
+        Embedded Python bodies keep the r25 strict witness unchanged.  A
+        subprocess CLI body has no receipt emitter, so its empty receipt set
+        must not erase the four-factor evidence that the collection endpoint
+        already proved; that evidence is re-checked here under the lock.
+        """
+        if self._strict_basis(final, basis):
+            return True
+        return self._cli_body_no_receipt_channel() and self._cli_basis_evidence(basis)
+
+    def attribution_basis_for(self, final: str, basis: dict) -> str:
+        """Which kind of author evidence admitted one direct candidate."""
+        if self._strict_basis(final, basis):
+            return "writer_receipt"
+        if self._cli_body_no_receipt_channel() and self._cli_basis_evidence(basis):
+            return "cli_body_no_receipt_channel"
+        return "unproven"
 
     def _owns_change(self, change: dict) -> bool:
         final = change["final"]
@@ -1148,6 +1244,10 @@ class Isolation:
                 "body_digest_match": bool(live_digests & body_set)
                 if live_digests
                 else False,
+                # R28-FIX — the audit field says *which* author evidence
+                # was used: a writer receipt, or a CLI body with no receipt
+                # channel plus the four-factor positive evidence.
+                "attribution_basis": "none",
             }
             published = auth.get(final)
             if isinstance(published, str):
@@ -1169,10 +1269,34 @@ class Isolation:
             # digest collision (including an aux) never substitutes for the
             # actual writer's file receipt.
             witnessed = self._owns_change(change)
-            attributable = witnessed or (
+            # R28-FIX — a subprocess CLI body has no writer receipts.  Its
+            # declared direct write is attributable only on positive
+            # evidence: the four-factor basis revalidated under the lock,
+            # a green acceptance, and (for a file) stage bytes == live
+            # bytes.  A directory uses the r24-08 per-item evidence
+            # instead of a digest match.  External bytes (stage mismatch,
+            # out-of-window stat, no snapshot delta) never qualify.
+            cli_fallback = bool(
+                self._cli_body_no_receipt_channel()
+                and final in direct_map
+                and direct_map[final].get("attribution_basis") == "cli_body_no_receipt_channel"
+                and direct_map[final].get("acceptance_ok") is True
+                and (kind != "written" or evidence["body_digest_match"] is True)
+                and self._cli_basis_evidence(direct_map[final])
+                and self._authorized_direct_write(
+                    change, direct_map[final], evidence, tolerance_s
+                )
+            )
+            attributable = witnessed or cli_fallback or (
                 self._body_writes is None and live_digests and live_digests <= body_set
             )
             evidence["writer_verified"] = witnessed
+            if witnessed:
+                evidence["attribution_basis"] = "writer_receipt"
+            elif cli_fallback:
+                evidence["attribution_basis"] = "cli_body_no_receipt_channel"
+            elif attributable:
+                evidence["attribution_basis"] = "stage_digest_diagnostic"
             if kind in ("unreadable", "dir_removed"):
                 klass, reason = "read_error", "final_unreadable"
             elif self._matches_published_version(change, published):
@@ -2568,8 +2692,22 @@ class Isolation:
             if not target.declared or not self.witnessed_basis(final, basis):
                 continue
             if basis["target_kind"] == "file":
-                if Path(target.staged).exists() or basis.get("acceptance_sha256") != basis["live_sha256"]:
+                if basis.get("acceptance_sha256") != basis["live_sha256"]:
                     continue
+                staged = Path(target.staged)
+                if staged.exists():
+                    # R28-FIX — a CLI body with no receipt channel may leave
+                    # the same bytes in the stage (thin-shell shape).  The
+                    # frozen/accepted digest must still equal the staged
+                    # bytes; a mismatch is an external change and no grant.
+                    if not self._cli_body_no_receipt_channel() or not staged.is_file():
+                        continue
+                    try:
+                        if (_sha256_bytes(staged.read_bytes())
+                                != basis.get("acceptance_sha256")):
+                            continue
+                    except OSError:
+                        continue
                 result[final] = {
                     "kind": "file", "exists": True, "sha256": basis["acceptance_sha256"],
                     "direct_stats": {"": dict(basis["stat"])},

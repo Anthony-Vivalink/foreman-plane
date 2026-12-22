@@ -2268,8 +2268,17 @@ class Dispatcher:
             direct_candidates = self._direct_final_candidates(
                 card, write_set, isolation, isolation_snapshot, execution_window
             )
+            # R28-FIX — embedded Python bodies keep the r25 strict witness;
+            # subprocess CLI bodies have no receipt emitter, so an evidenced
+            # four-factor basis is admitted with an explicit audit label.
+            # classify_changes revalidates every factor under the task lock
+            # before it signs ``authorized_direct_write``.
             direct_candidates = {
-                final: basis for final, basis in direct_candidates.items()
+                final: dict(
+                    basis,
+                    attribution_basis=isolation.attribution_basis_for(final, basis),
+                )
+                for final, basis in direct_candidates.items()
                 if isolation.witnessed_basis(final, basis)
             }
             acc_literal = parse_acceptance_path(card.acceptance)
@@ -3579,10 +3588,27 @@ class Dispatcher:
                         # A directory has no single acceptance digest.  Its
                         # per-item live digests, snapshot delta and stat
                         # credentials are revalidated under the task lock.
-                        direct_writes[final] = dict(basis)
+                        direct_writes[final] = dict(basis, acceptance_ok=True)
                     elif str(acceptance.path) == final:
                         direct_writes[final] = dict(
-                            basis, acceptance_sha256=acceptance.sha256
+                            basis, acceptance_sha256=acceptance.sha256,
+                            acceptance_ok=True,
+                        )
+                    elif (
+                        basis.get("attribution_basis") == "cli_body_no_receipt_channel"
+                        and basis.get("staged") == str(acceptance.path)
+                        and basis.get("staged_bytes_match") is True
+                        and acceptance.sha256 == basis.get("live_sha256")
+                    ):
+                        # R28-FIX — the acceptance was verified against the
+                        # thin-shell staged copy, and those exact bytes are
+                        # live on the declared final (stage == live).  A
+                        # green acceptance plus the byte identity is the
+                        # positive evidence that replaces the missing CLI
+                        # writer receipt; no receipt is ever forged.
+                        direct_writes[final] = dict(
+                            basis, acceptance_sha256=acceptance.sha256,
+                            acceptance_ok=True,
                         )
             classification = isolation.classify_changes(
                 changes,
@@ -5145,6 +5171,7 @@ class Dispatcher:
             return {}
         candidates: dict[str, dict] = {}
         start, end = float(window[0]) - tolerance_s, float(window[1]) + tolerance_s
+        cli_no_receipts = isolation._cli_body_no_receipt_channel()
         for target in write_set.targets:
             if not target.declared:
                 continue
@@ -5222,7 +5249,7 @@ class Dispatcher:
                     mtime_ns=max(int(stat["mtime_ns"]) for stat in stats.values()),
                 )
                 continue
-            if target.scope or staged.exists() or not final.is_file():
+            if target.scope or not final.is_file():
                 continue
             stat = isolation._stat_fields(final)
             if not isinstance(stat, dict) or stat.get("mtime_ns") is None:
@@ -5236,6 +5263,22 @@ class Dispatcher:
                 continue
             if entry.get("exists") and entry.get("sha256") == digest:
                 continue  # no difference — not a direct write of this attempt
+            staged_bytes_match = None
+            if staged.exists():
+                # R28-FIX — a CLI body with no receipt channel writes the
+                # thin-shell stage mirror *and* the declared final.  Only
+                # equal bytes are positive evidence of authorship; a
+                # different staged copy is an external/unattributed change.
+                if not cli_no_receipts or not staged.is_file():
+                    continue
+                try:
+                    staged_bytes_match = (
+                        hashlib.sha256(staged.read_bytes()).hexdigest() == digest
+                    )
+                except OSError:
+                    continue
+                if not staged_bytes_match:
+                    continue
             candidates[target.final] = dict(
                 basis,
                 target_kind="file",
@@ -5243,6 +5286,7 @@ class Dispatcher:
                 live_sha256=digest,
                 stat=stat,
                 mtime_ns=stat.get("mtime_ns"),
+                staged_bytes_match=staged_bytes_match,
             )
         return candidates
 
