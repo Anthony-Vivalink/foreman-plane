@@ -2200,7 +2200,7 @@ class DecisionSnapshot:
         pre_anchor = marker.get("pre_anchor_event_count", 0)
         by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
         row_index = {r["op_id"]: i for i, r in enumerate(rows) if r.get("op_id")}
-        legacy = {self.ledger._receipt_key(r)[1:]: r for r in rows if "op_id" not in r}
+        legacy = self.ledger._legacy_receipt_index(rows)
         first_modern = self.ledger._first_modern_index(self.events)
         events_by_id = {}
         for i, event in enumerate(self.events):

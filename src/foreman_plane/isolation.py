@@ -154,6 +154,8 @@ def write_direct_bytes(path: str | os.PathLike[str], data: bytes) -> None:
     receipt discovered by scanning the workspace or parsing agent prose.
     """
     fd = int(os.environ["FOREMAN_WRITE_RECEIPT_FD"])
+    os.fstat(fd)
+    os.write(fd, b"")  # preflight writable receipt channel before opening target
     final = Path(os.path.abspath(path))
     with final.open("wb") as stream:
         stream.write(data)

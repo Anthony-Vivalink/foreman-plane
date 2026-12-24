@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from .acceptance import verify
+from .isolation import is_managed_rel, write_direct_bytes, write_direct_tree
 from .config import describe, load_config, resolve_default_agent
 from .errors import UnknownTaskError
 from .ledger import Ledger, parse_timestamp
@@ -190,7 +192,91 @@ def build_parser() -> argparse.ArgumentParser:
     _add_json(sub.choices["mcp"])
     _add_json(sub.choices["config"])
 
+    write = sub.add_parser(
+        "write",
+        help="write a file or copy a tree with writer receipts (cp replacement)",
+    )
+    write_sub = write.add_subparsers(dest="write_command")
+    write_file = write_sub.add_parser(
+        "file", help="copy SRC (or '-' stdin) bytes to DST emitting a writer receipt",
+    )
+    write_file.add_argument("src")
+    write_file.add_argument("dst")
+    _add_json(write_file)
+    write_tree = write_sub.add_parser(
+        "tree",
+        help="copy managed files of SRC_DIR into DST_DIR emitting per-file receipts",
+    )
+    write_tree.add_argument("src_dir")
+    write_tree.add_argument("dst_dir")
+    _add_json(write_tree)
+
     return parser
+
+
+def _receipt_fd_or_error() -> int | None:
+    """Preflight the inherited receipt fd before touching any destination."""
+    raw = os.environ.get("FOREMAN_WRITE_RECEIPT_FD")
+    try:
+        if raw is None or not str(raw).strip():
+            raise ValueError("unset")
+        fd = int(raw)
+        os.fstat(fd)
+        os.write(fd, b"")  # zero-byte write: checks writability, emits nothing
+    except (ValueError, OSError) as exc:
+        print(
+            "writer_receipt_fd_unavailable: FOREMAN_WRITE_RECEIPT_FD "
+            f"is not a writable inherited descriptor ({exc}); destination "
+            "left untouched. Run inside a foreman-plane execution body, or "
+            "write into the attempt stage instead.",
+            file=sys.stderr,
+        )
+        return None
+    return fd
+
+
+def _cmd_write(args: argparse.Namespace) -> int:
+    """``foreman-plane write file|tree`` — cp-like emitter CLI for shell bodies."""
+    mode = getattr(args, "write_command", None)
+    if mode not in ("file", "tree"):
+        print("usage: write {file SRC DST | tree SRC_DIR DST_DIR}", file=sys.stderr)
+        return EXIT_ERROR
+    if _receipt_fd_or_error() is None:
+        return EXIT_ERROR
+    try:
+        if mode == "file":
+            data = (
+                sys.stdin.buffer.read()
+                if args.src == "-"
+                else Path(args.src).read_bytes()
+            )
+            dst = Path(os.path.abspath(args.dst))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            write_direct_bytes(str(dst), data)
+            payload = {"mode": "file", "path": str(dst), "bytes": len(data)}
+        else:
+            src_root = Path(args.src_dir).resolve()
+            if not src_root.is_dir():
+                raise OSError(f"source directory not found: {src_root}")
+            dst_root = Path(os.path.abspath(args.dst_dir))
+            files: dict[str, bytes] = {}
+            for root, dirs, names in os.walk(src_root):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("__pycache__"))
+                for name in sorted(names):
+                    full = Path(root) / name
+                    rel = full.relative_to(src_root).as_posix()
+                    if not is_managed_rel(rel) or full.is_symlink() or not full.is_file():
+                        continue
+                    files[rel] = full.read_bytes()
+            write_direct_tree(str(dst_root), files)
+            payload = {
+                "mode": "tree", "path": str(dst_root), "files": len(files),
+            }
+    except (OSError, ValueError) as exc:
+        print(f"write_direct_failed: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    _emit(payload, bool(getattr(args, "json", False)), json.dumps(payload))
+    return EXIT_OK
 
 
 def _emit(payload: Any, as_json: bool, text: str = "") -> None:
@@ -593,6 +679,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "mcp":
         return _cmd_mcp()
+    if command == "write":
+        return _cmd_write(args)
 
     config = load_config()
     if command == "release":
