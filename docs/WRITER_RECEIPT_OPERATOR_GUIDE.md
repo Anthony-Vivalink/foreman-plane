@@ -1,4 +1,8 @@
-# Operator 迁移指南：Writer Receipt 与 `foreman-plane write`（R30-FIX）
+# Operator 迁移指南：Writer Receipt、`foreman-plane write` 与 stage 兜底（R30-FIX / R31-FIX 增补）
+
+> R31-FIX 增补摘要：`codebuddy` 执行体的 Bash 工具 shell 里 `FOREMAN_WRITE_RECEIPT_FD=3`
+> 环境变量在、但 fd 3 被 codebuddy 起子 shell 时关闭（丢在 codebuddy CLI 内部，wrapper 改不了）。
+> 这类执行体请**默认走 §7 路径 B（`foreman-plane stage-path`）**，不要退回裸 `cp` 直写 final。
 
 适用读者：任务卡面/薄壳执行器（shell harness、外部 CLI agent、运维脚本）的编写与排障人员。
 
@@ -33,17 +37,18 @@ R30-FIX **没有**重新打开无收据直写回退（默认仍然 fail-closed�
 | 路径 | 怎么写 | 结果 | 适用场景 |
 | --- | --- | --- | --- |
 | **A. Emitter 直写 final**（推荐用于必须直写 final 的报告 / 仓库 / venv） | `foreman-plane write file` / `foreman-plane write tree` / `write_direct_bytes` / `write_direct_tree` | `authorized_direct_write`，`attribution_basis="writer_receipt"`，`writer_verified=True` | 卡面是 `scope=system` + `permission=danger-full-access` 且已声明该 final |
-| **B. 写进 stage，由 plane 发布**（普通交付物的首选） | 写到 `$FOREMAN_ATTEMPT_DIR/_stage/<绝对路径去掉开头 / >`（相对路径则写当前工作目录，即 attempt 隔离区） | 走 plane 正常 stage → 验收 → 发布；无需 writer receipt，可回滚 | 非 `danger-full-access` 卡；执行体/工具链无法改用的普通文件产出 |
+| **B. 写进 stage，由 plane 发布**（普通交付物首选；**工具 shell 无收据 fd 时的默认兜底**） | 写到 `foreman-plane stage-path <final>` 输出的路径（等价于 `$FOREMAN_ATTEMPT_DIR/_stage/<绝对路径去掉开头 / >`；相对路径写当前工作目录即 attempt 隔离区） | 走 plane 正常 stage → 验收 → 发布；无需 writer receipt，可回滚 | 非 `danger-full-access` 卡；**codebuddy 等工具 shell 拿不到收据 fd 的 `danger-full-access` 卡** |
 | **C. 裸 `cp` 直写 final** | 普通 `cp`、脚本里直接 `open(final, "w")` | `unattributed` → 整批 refused（fail-closed） | **不要用于已声明的 final** |
 
 ### 选择建议
 
-1. 如果你的卡是 `danger-full-access` 且必须把报告写到真实 final（如 outbox 报告）、
-   同步代码仓库目录或 venv 目录：用 **路径 A**，把原来的 `cp` / `cp -r` 换成
-   `foreman-plane write`。
-2. 如果你的产出是普通文件、不必须落 final：用 **路径 B** 写 stage（卡面里
-   plane 会把 final 改写成 stage 路径；或自行写到
-   `<attempt_dir>/_stage/<final 去掉首斜杠>`）。
+1. 先判断工具 shell 能否拿到收据 fd（一行命令即可判）：
+   `python3 -c 'import os; os.fstat(int(os.environ.get("FOREMAN_WRITE_RECEIPT_FD","93")))'`。
+   若 fd 打开 → 用 **路径 A**，把 `cp` / `cp -r` 换成 `foreman-plane write`。
+   若报 `Bad file descriptor`（典型：codebuddy 的 Bash 工具 shell）→ **不要重试 emitter，也绝对不要裸 `cp` final**，
+   直接用 **路径 B**（`foreman-plane stage-path <final>` 或卡面已改写好的 `_stage` 路径）。
+2. 普通文件产出：用 **路径 B** 写 stage（卡面里 plane 会把 final 改写成 stage 路径；
+   需要程序里计算时调 `foreman-plane stage-path <final>`，不要手写 `_stage` 前缀以免拼错）。
 3. 不要为了「能用」在裸写后期待系统按 stage 字节相同来认领——R29 起这条回退
    已永久撤销，R30 也没有恢复。
 
@@ -173,8 +178,11 @@ writer_receipt_fd_unavailable: FOREMAN_WRITE_RECEIPT_FD is not a writable inheri
 - 环境变量未设置 → 你不在 plane 的执行体环境里运行；请改走 stage 或到执行体内运行。
 - 环境变量有值但 fd 未打开（Errno 9 Bad file descriptor）→ 常见于：
   (a) 手工 `export` 了一个 fd 号但当前 shell 并没有继承该 fd；
-  (b) 孙进程用了默认 `subprocess.run` 没带 `pass_fds`。
-  修复：在执行体 shell 中直接调用，或给孙进程传 `pass_fds`。
+  (b) 孙进程用了默认 `subprocess.run` 没带 `pass_fds`；
+  (c) **codebuddy 的 Bash 工具 shell**：codebuddy 主进程和 `run_cli_agent.sh` wrapper 都持有 fd 3，
+      但 codebuddy 起 `/bin/sh -c ...` 工具子进程时只传 stdio 0/1/2，关掉了 fd 3（见 §7，wrapper 侧无法修复）。
+  对 (a)(b) 修复：在执行体 shell 中直接调用或给孙进程传 `pass_fds`。
+  对 (c) 修复：**改走 §7 路径 B（`foreman-plane stage-path`）**，不要裸写 final。
 - 该预检（`os.fstat(fd)` + `os.write(fd, b"")` 零字节写）保证：**fd 无效时目标文件
   一个字节都不会被改动**。
 
@@ -221,3 +229,107 @@ writer_receipt_fd_unavailable: FOREMAN_WRITE_RECEIPT_FD is not a writable inheri
 这一模型边界自 R25 起就明确存在，R29 收紧无收据回退、R30 增加 emitter CLI 工具
 都**没有扩大**该边界。运维上应保证：任务卡只授予完成工作所需的最小权限与最小
 `【可写路径】` 集合；非必要直写的产出优先走 stage。
+
+---
+
+## 7. R31-FIX：codebuddy 工具 shell 丢 fd 的定位结论与 stage 默认兜底
+
+### 7.1 丢在哪一环（内核 `/proc` 现场证据）
+
+以 T-20261224-9654-a01 现场（`run_cli_agent.sh` → `codebuddy -p` → Bash 工具 shell）为例：
+
+| 进程 | 角色 | `/proc/<pid>/fd/3` |
+| --- | --- | --- |
+| runner 进程（`foreman-plane dispatch` 的 Python） | 开 `TemporaryFile` 收据通道，`pass_fds` + `FOREMAN_WRITE_RECEIPT_FD=3` | 打开（dev=64513, ino=2268665） |
+| `run_cli_agent.sh` 主 bash 与其 `( cd ... && "${ARGV[@]}" )` 子 shell | 纯 bash fork/exec 起 CLI，无 `exec 3>&-`、无 `close_fds` | 打开（同一 dev/ino） |
+| `codebuddy` 主进程（ELF） | 继承并一直保留 fd 3 | 打开（同一 dev/ino） |
+| codebuddy 的 Bash 工具 shell（`/bin/sh -c ...`） | codebuddy 内部按子进程 stdio 0/1/2 启动，未映射 fd 3 | **关闭**（`os.fstat(3)` → `Errno 9`） |
+
+结论：
+- **丢在 codebuddy CLI 内部（我们改不了）**，不是 `run_cli_agent.sh` 或 Python `pass_fds` 丢的；R31 **不改 `run_cli_agent.sh`**。
+- 环境变量 `FOREMAN_ATTEMPT_DIR` / `FOREMAN_ATTEMPT_ID` / `FOREMAN_WORKDIR` 在工具 shell 中**仍然存在且正确**（env 会传，只有非 stdio fd 被关）。
+- 收据通道是一次 dispatch 私有的匿名临时文件；`FOREMAN_WRITE_RECEIPT_FD` 只是它的 fd 编号。工具 shell 拿不到这个 fd，就不能合法发射 writer receipt；R29 门槛下也不允许伪造或绕过。
+
+只读诊断探针（不写收据 fd、不碰账本，任何工具 shell 可跑）：
+
+```bash
+python3 <repo>/scripts/check_receipt_fd_chain.py
+# 或机器可读：python3 <repo>/scripts/check_receipt_fd_chain.py --json
+```
+
+输出包含当前进程 `fd_open`、`fstat_error`、各层祖先进程 `fd_open` 与首个关 fd 的位置，以及下一步提示。
+
+### 7.2 `foreman-plane stage-path`：路径 B 地址解析小工具
+
+当工具 shell 拿不到收据 fd 时，**默认走路径 B**：把交付物写进本 attempt 的 stage 副本，由 plane 在验收通过后原子发布到 final（无需 writer receipt，也不产生 `unattributed_change`）。
+
+```bash
+# 纯地址计算：打印 <attempt_dir>/_stage/<final 去掉首斜杠>，不碰 final、不读账本
+foreman-plane stage-path /abs/path/to/final
+
+# JSON 输出（推荐脚本里用）
+foreman-plane stage-path /abs/path/to/final --json
+# {"final": "...", "staged": "...", "attempt_dir": "..."}
+
+# 顺手创建 stage 目标文件的父目录（只在 stage 内 mkdir，绝不碰 final）
+foreman-plane stage-path /abs/path/to/final --mkdir-parents
+
+# 未继承 FOREMAN_ATTEMPT_DIR 时可显式指定
+foreman-plane stage-path /abs/path/to/final --attempt-dir /abs/attempt_dir
+```
+
+行为保证：
+- `attempt_dir` 优先取 `--attempt-dir`，其次取环境变量 `FOREMAN_ATTEMPT_DIR`；两者都没有或不是绝对路径时返回退出码 1，stderr 打 `stage_path_error`，不写任何文件。
+- 与 `isolation.staged_path_for` 同一函数计算：绝对路径映射到 `_stage/<abs>`；相对路径映射到 `<attempt_dir>/<relative>`（含 `..` 越界时落到 `_stage/escape/<hash>/` 防逃逸）。
+- 它**不初始化 `Dispatcher`、不读 `FOREMAN_HOME` 账本、不需要收据 fd、绝不写 final**。
+- 在源码仓库未同步 venv 前也可直接运行：
+  `PYTHONPATH=<repo>/src python3 -m foreman_plane.cli stage-path <final> --json`。
+
+### 7.3 卡面与执行体的标准 Path B 模板（照抄即可）
+
+卡面【可写路径】照常写真实 final 路径（plane 的 `rewrite` 会自动把它们改写成 `_stage/...` 发给 agent），并补一句指引：
+
+```text
+【可写路径】/abs/path/to/repo_dir
+【可写路径】/abs/path/to/venv/foreman_plane
+【验收】/abs/path/to/report.md
+本卡若工具 shell 无收据 fd（os.fstat 报 Bad file descriptor），所有交付物一律写到
+foreman-plane stage-path <对应真实路径> 返回的 stage 路径（卡面中的 _stage 路径即为验收路径），
+不要直写真实 final，不要裸 cp 到真实 final。完成后正常结束，由 plane 验收并发布 stage。
+```
+
+执行体 shell 写法：
+
+```bash
+# 报告
+DST_REPORT=$(foreman-plane stage-path "$FINAL_REPORT")
+mkdir -p "$(dirname "$DST_REPORT")"
+# 生成报告到 "$DST_REPORT"
+
+# 目录（例：同步 17 个包文件到 stage 的 venv 目录，绝不碰真实 venv）
+DST_VENV=$(foreman-plane stage-path "$FINAL_VENV")
+mkdir -p "$DST_VENV"
+cp <已测试仓库>/src/foreman_plane/*.py "$DST_VENV"/
+rm -rf "$DST_VENV/__pycache__"
+```
+
+### 7.4 目录目标处于 `untrusted`（前单 `unattributed_change`）时的 stage 发布规则
+
+若上一单对某个目录 final 做过无收据裸写，该目录会在账本里被打上 `unattributed_change` 未证明标记，本单会出现两个现象：
+1. `untrusted_targets` 包含该目录，plane **不向 `_stage` 预拷贝（seed）它**，所以开局 `_stage/...` 下看不到该目录——这是设计行为，不是环境损坏。
+2. 本单**在 stage 里自产完整目录树**即可发布（`publish` 把 `staged` 中的文件视为本批自产，不要求 writer receipt），但有两条硬规则必须遵守，否则会被提交端门禁（`_validate_published_manifest`）整批拒掉或卡住：
+   - **受管文件集合必须完整**：发布后 plane 校验 `现物受管文件集合 == stage 受管文件集合`（一个不多、一个不少）。由于 stage 发布只写文件、不删除现物多余受管文件，往 stage 放目录树时**必须包含该 final 现物（或 `_control/snapshot` 里已验证副本）的全部受管文件**（只排除 `__pycache__`、`*.pyc`、`*.pyo`、名字含 `.bak-` 的文件），不能偷懒只放改过的几个文件，否则现物多余文件会导致集合不等。
+   - **权限位与缓存**：plane 的 `publish` 用临时文件替换写入（默认 umask 0644），**不会保留可执行位**，也不发布 `__pycache__`。因此 pytest、`git commit` 等需要在 stage 仓库副本里先做完再交给 plane；含 `.git` 的仓库目录在 commit 时建议加 `-c gc.auto=0` 防止自动打包清理松散对象造成 `.git` 受管文件集合变动。
+3. 绝对不要为了「帮 plane 省一步」去直写真实 final（那只会再次制造新的 `unattributed_change` 未证明标记并再次拒单）。
+
+---
+
+## 8. 已知边界与遗留项（如实说明）
+
+1. **`write_direct_tree` 不删多余文件与 `removed` 非空不可证**（R30 已述，R31 未改代码）：
+   - `write_direct_tree` 只新增/覆盖受管文件，不删除目标目录多余文件。若执行体改用其他方式删除了受管文件，`dir_written` 的 `removed` 非空，plane 对目录的 `author_proven` 判据要求 `removed` 为空，因此**含删除的目录直写无法靠 writer receipt 证明**，会落 `unattributed`。
+   - 解决方式：涉及删除/重命名受管文件的目录交付**走路径 B（stage）**——在 stage 树里删好后整树提交给 plane，由 plane 的 stage 发布机制处理；不要在 final 上先删文件再指望收据证明。
+2. **R29 复评 §7.4（`retry_of_op_ids` 资源级上限与独立错误码）仍未做代码改动（可选项）**：
+   - 目前 `ReceiptState` 取值与 `runner.py`（约 `:5657`）及 `ledger.py` 多处对 `ReceiptState.UNKNOWN` 的 fail-closed 拒单判断紧耦合。若单纯新增一个独立 `ReceiptState` 枚举值而不改 `runner` 准入判断，超限收据表会**绕过 UNKNOWN 拒单**（fail-open 风险）。
+   - 推荐未来落地方式（保持拒单行为不变）：超阈值（如 `10**6`）时 `receipt_state()` 仍返回 `ReceiptState.UNKNOWN` 以维持全链路 fail-closed，另外在 `Ledger` 上暴露独立诊断字段（如 `resource_error_code = "ledger_resource_limit"`）供状态页与排障展示；落地时必须配套「超限仍拒单」的端到端测试。
+3. **`foreman-plane stage-path` 的信任边界**：它与路径 B 本身一样是治理层协作协议的一部分，只负责算准隔离区路径、避免手写 `_stage` 路径出错，不会替代 plane 在 commit 阶段的验收、窗口检查与清单核验。

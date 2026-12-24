@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from .acceptance import verify
-from .isolation import is_managed_rel, write_direct_bytes, write_direct_tree
+from .isolation import (
+    is_managed_rel,
+    staged_path_for,
+    write_direct_bytes,
+    write_direct_tree,
+)
 from .config import describe, load_config, resolve_default_agent
 from .errors import UnknownTaskError
 from .ledger import Ledger, parse_timestamp
@@ -211,6 +216,25 @@ def build_parser() -> argparse.ArgumentParser:
     write_tree.add_argument("dst_dir")
     _add_json(write_tree)
 
+    stage_path = sub.add_parser(
+        "stage-path",
+        help="resolve the attempt staged path for a final path (Path B fallback)",
+    )
+    stage_path.add_argument(
+        "path", help="final path (absolute, or relative to the attempt directory)",
+    )
+    stage_path.add_argument(
+        "--attempt-dir",
+        default=None,
+        help="attempt isolation dir (defaults to FOREMAN_ATTEMPT_DIR)",
+    )
+    stage_path.add_argument(
+        "--mkdir-parents",
+        action="store_true",
+        help="create the parent directory of the staged path (never touches final)",
+    )
+    _add_json(stage_path)
+
     return parser
 
 
@@ -276,6 +300,53 @@ def _cmd_write(args: argparse.Namespace) -> int:
         print(f"write_direct_failed: {exc}", file=sys.stderr)
         return EXIT_ERROR
     _emit(payload, bool(getattr(args, "json", False)), json.dumps(payload))
+    return EXIT_OK
+
+
+def _cmd_stage_path(args: argparse.Namespace) -> int:
+    """``foreman-plane stage-path`` — pure Path B stage address lookup.
+
+    Reads no ledger, opens no receipt fd and never writes to a final path:
+    harnesses whose tool shells close non-stdio descriptors (e.g. codebuddy)
+    use it to learn where to write so plane publishes via normal stage commit.
+    """
+    attempt_dir = args.attempt_dir or os.environ.get("FOREMAN_ATTEMPT_DIR") or ""
+    attempt_dir = str(attempt_dir).strip()
+    if not attempt_dir or not os.path.isabs(attempt_dir):
+        print(
+            "stage_path_error: attempt dir required via --attempt-dir or "
+            "FOREMAN_ATTEMPT_DIR (absolute path); no file was written",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    raw = str(args.path or "")
+    if not raw:
+        print("stage_path_error: path must not be empty", file=sys.stderr)
+        return EXIT_ERROR
+    attempt = Path(attempt_dir).resolve()
+    if os.path.isabs(raw):
+        final = os.path.normpath(raw)
+        staged = staged_path_for(str(attempt), raw, final, False)
+    else:
+        final = os.path.normpath(str(attempt / raw))
+        staged = staged_path_for(str(attempt), raw, final, True)
+    staged_path = Path(staged).resolve()
+    try:
+        staged_path.relative_to(attempt)
+    except ValueError:
+        print(
+            f"stage_path_error: staged path escapes attempt dir: {staged_path}",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if args.mkdir_parents:
+        staged_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "final": final,
+        "staged": str(staged_path),
+        "attempt_dir": str(attempt),
+    }
+    _emit(payload, bool(getattr(args, "json", False)), str(staged_path))
     return EXIT_OK
 
 
@@ -681,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mcp()
     if command == "write":
         return _cmd_write(args)
+    if command == "stage-path":
+        return _cmd_stage_path(args)
 
     config = load_config()
     if command == "release":
