@@ -24,7 +24,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from foreman_plane.ledger import (  # noqa: E402
     DecisionSnapshot, Ledger, ReceiptState, WriteOutcome,
-    _MAX_RETRY_OF_OP_IDS, _MIGRATION_MIXED_SLACK,
 )
 
 TASK = "T-20261221-9754"
@@ -79,16 +78,16 @@ class _Shape(unittest.TestCase):
 
 
 class MixedBoundaryTests(_Shape):
-    def _mixed(self, boundary, with_rows=True):
+    def _mixed(self, boundary, with_rows=True, count=12):
         # 0-1: legacy prefix, no op_id (one of them a session observation).
         events = [
             {"event": "attempt", "task_id": TASK, "epoch": 1},
             {"event": "session", "task_id": TASK, "epoch": 1},
         ]
-        # 2-13: modern prefix starts at index 2; boundary can sit inside it.
-        for i in range(12):
+        # 2..: modern prefix starts at index 2; boundary can sit inside it.
+        for i in range(count):
             events.append(_modern("heartbeat", "op-%d" % i))
-        rows = [_row("heartbeat", "op-%d" % i) for i in range(12)] if with_rows else []
+        rows = [_row("heartbeat", "op-%d" % i) for i in range(count)] if with_rows else []
         events.append({"event": "session", "task_id": OTHER, "epoch": 1})
         self.fixture(events, rows, boundary)
 
@@ -103,11 +102,120 @@ class MixedBoundaryTests(_Shape):
         self._mixed(4, with_rows=False)
         self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
 
-    def test_mixed_zone_is_bounded_by_the_anchored_slack(self):
-        self._mixed(2 + _MIGRATION_MIXED_SLACK + 1)
-        self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
-        self._mixed(2 + _MIGRATION_MIXED_SLACK)
+    def test_mixed_zone_has_no_magic_slack_limit(self):
+        # R29-FIX (M2): 9 (and far more) fully-proven mixed rows are readable.
+        self._mixed(2 + 9)
         self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
+        self.assertTrue(self.ledger.decision_snapshot().source_proven)
+        self._mixed(2 + 40, count=45)
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
+        self.assertTrue(self.ledger.decision_snapshot().source_proven)
+
+    def test_ninth_mixed_line_without_receipt_is_still_unknown(self):
+        self._mixed(2 + 9, with_rows=False)
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
+        self.assertFalse(self.ledger.decision_snapshot().source_proven)
+
+    def test_mixed_zone_no_id_source_envelope_requires_legacy_receipt(self):
+        # Repro from review Major 2: modern op-0, no-op_id final_unproven
+        # envelope with actor/detail, modern op-1, boundary=2.
+        for kind, extra in (
+            ("final_unproven", {"final": "/repo/a.md", "sha256": None}),
+            ("accepted_version", {"final": "/repo/a.md", "rel": "a.md",
+                                  "kind": "file", "exists": True, "sha256": "a" * 64}),
+        ):
+            with self.subTest(kind=kind):
+                events = [
+                    _modern("note", "op-0"),
+                    _event(kind, actor="foreman", detail={"legacy": True}, **extra),
+                    _modern(kind, "op-1", **extra),
+                ]
+                modern_rows = []
+                for e in events:
+                    if "op_id" not in e:
+                        continue
+                    r = _row(e["event"], e["op_id"],
+                             commit_id=e.get("commit_id"))
+                    if e["event"] == "accepted_version":
+                        r["source_digest"] = Ledger._source_digest(e)
+                    modern_rows.append(r)
+                self.fixture(events, modern_rows, 2)
+                self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
+                view = self.ledger.decision_snapshot()
+                self.assertFalse(view.source_proven)
+                self.assertNotIn(1, view._proven)
+                self.assertFalse(view.terminal_is_proven(TASK, kind))
+
+                # Supply a matching legacy receipt (no op_id) for the envelope:
+                # now the envelope is proven by its own receipt, not the marker.
+                legacy_row = _row(kind, None, commit_id=events[1].get("commit_id"))
+                if kind == "accepted_version":
+                    legacy_row["source_digest"] = Ledger._source_digest(events[1])
+                self.fixture(events, [*modern_rows, legacy_row], 2)
+                self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
+                view = self.ledger.decision_snapshot()
+                self.assertIn(1, view._proven)
+                self.assertTrue(view.source_proven)
+
+                # _index_proofs itself (called with non-empty rows and OK state
+                # but WITHOUT the legacy receipt row) must also refuse to
+                # blanket-prove the no-ID source envelope.
+                view.receipt_state = ReceiptState.OK
+                view._index_proofs([Ledger._migration_marker(2, 0), *modern_rows])
+                self.assertNotIn(1, view._proven)
+                self.assertFalse(view.source_proven)
+                self.assertIn((TASK, kind), view._unverified)
+
+    def test_mixed_zone_session_observation_exempt_and_envelope_untrusted(self):
+        events = [
+            _modern("note", "op-0"),
+            {"event": "session", "task_id": TASK, "epoch": 1},  # pure observation
+            {"event": "session", "task_id": OTHER, "epoch": 1,
+             "actor": "foreman", "detail": {"note": "envelope"}},  # session envelope
+            _modern("note", "op-1"),
+        ]
+        modern_rows = [_row("note", "op-0"), _row("note", "op-1")]
+        self.fixture(events, modern_rows, 4)
+        # Session observation is skipped, session envelope lacks its legacy
+        # receipt -> not proven by marker, table fails closed.
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
+        view = self.ledger.decision_snapshot()
+        self.assertFalse(view.source_proven)
+        self.assertNotIn(2, view._proven)
+
+        legacy_env = _row("session", None, task_id=OTHER, attempt_id=None, epoch=1)
+        self.fixture(events, [*modern_rows, legacy_env], 4)
+        view = self.ledger.decision_snapshot()
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
+        self.assertIn(1, view._proven)
+        self.assertIn(2, view._proven)  # proven by its own matched legacy receipt
+        self.assertTrue(view.source_proven)
+
+        # Post-boundary session envelope (boundary=2, first_modern=0): not
+        # annotation, stays unverified, and is not source proof.
+        self.fixture(events, modern_rows, 2)
+        view = self.ledger.decision_snapshot()
+        self.assertIn((OTHER, "session"), view._unverified)
+        self.assertNotIn(2, view._proven)
+        self.assertTrue(view.source_proven)
+
+    def test_pre_modern_legacy_envelopes_remain_covered_by_marker(self):
+        # Pure legacy prefix before first_modern keeps marker migration even
+        # when actor/detail envelopes lack op_id and legacy rows.
+        events = [
+            {"event": "done", "task_id": OTHER, "epoch": 1,
+             "actor": "foreman", "detail": {"epoch": 1}, "verdict": "pass"},
+            _modern("note", "op-0"),
+            {"event": "note", "task_id": TASK, "epoch": 1,
+             "actor": "foreman", "detail": {"in": "mixed"}},  # mixed-zone envelope
+        ]
+        self.fixture(events, [_row("note", "op-0")], 3)
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.UNKNOWN)
+        self.assertFalse(self.ledger.decision_snapshot().source_proven)
+        # Same prefix without the unproven mixed-zone envelope is OK.
+        self.fixture(events[:2], [_row("note", "op-0")], 2)
+        self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
+        self.assertTrue(self.ledger.decision_snapshot().source_proven)
 
     def test_legacy_prefix_and_post_boundary_annotations(self):
         events = [
@@ -176,10 +284,11 @@ class LegacyReceiptTests(_Shape):
 
 
 class RetryAncestryTests(_Shape):
-    def test_valid_receipt_bounds_the_historical_ancestry_list(self):
+    def test_valid_receipt_has_no_fixed_ancestry_length_cap(self):
         base = _row("heartbeat", "op-0")
-        self.assertTrue(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x"] * _MAX_RETRY_OF_OP_IDS)))
-        self.assertFalse(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x"] * (_MAX_RETRY_OF_OP_IDS + 1))))
+        self.assertTrue(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x"] * 1024)))
+        self.assertTrue(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x"] * 1025)))
+        self.assertTrue(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x"] * 4096)))
         self.assertFalse(Ledger._valid_receipt(dict(base, retry_of_op_ids=["x", 7])))
         self.assertFalse(Ledger._valid_receipt(dict(base, retry_of_op_ids="x")))
 
@@ -193,21 +302,105 @@ class RetryAncestryTests(_Shape):
         self.assertIs(Ledger._compact_receipt(plain), plain)
 
     def test_historical_table_is_accepted_read_only_and_compacted_on_next_write(self):
-        events = [
-            _modern("done", "op-0", verdict="pass", acceptance_ok=True),
-            {"event": "session", "task_id": OTHER, "epoch": 1},
-        ]
-        rows = [_row("done", "op-0", retry_of_op_ids=["ancestor-%d" % i for i in range(64)])]
-        self.fixture(events, rows, 0)
+        # Build a real 65-row predecessor chain so the 64 listed ancestors of
+        # the head row are genuinely reconstructible from replaces_op_id.
+        self._chain_fixture(65)
         self.assertEqual(self.ledger.receipt_state(), ReceiptState.OK)
         self.assertTrue(any(r.get("retry_of_op_ids") for r in self.ledger._read_receipts()))
         before = self.ledger._receipt_path().read_bytes()
-        Ledger(self.path).append("note", OTHER, text="unrelated")
+        Ledger(self.path).append("note", TASK, attempt_id=TASK + "-a01",
+                                 epoch=1, text="unrelated")
         rows = Ledger(self.path)._read_receipts()
         self.assertFalse(any(r.get("retry_of_op_ids") for r in rows))
         self.assertNotEqual(self.ledger._receipt_path().read_bytes(), before)
         self.assertEqual(Ledger(self.path).receipt_state(), ReceiptState.OK)
         self.assertTrue(Ledger(self.path).decision_snapshot().source_proven)
+
+    def _chain_fixture(self, depth):
+        """Build a historical R25-style table of ``depth`` linked note ops.
+
+        Each row carries both the direct links and the redundant
+        ``retry_of_op_ids`` ancestor array (length up to depth - 1).
+        """
+        events = []
+        rows = []
+        for i in range(depth):
+            op_id = "op-%d" % i
+            events.append(_modern("note", op_id, seq=i))
+            row = _row("note", op_id)
+            if i > 0:
+                row["replaces_op_id"] = "op-%d" % (i - 1)
+            if i + 1 < depth:
+                row["superseded_by_op_id"] = "op-%d" % (i + 1)
+            row["retry_of_op_ids"] = ["op-%d" % j for j in range(i - 1, -1, -1)]
+            rows.append(row)
+        self.fixture(events, rows, 0)
+        return events, rows
+
+    def test_1025_level_history_read_retry_compact_and_cross_instance(self):
+        depth = 1026  # top row has 1025 ancestors (> the retired 1024 cap)
+        self._chain_fixture(depth)
+        ledger_a = Ledger(self.path)
+        self.assertEqual(ledger_a.receipt_state(), ReceiptState.OK)
+        snap_a = ledger_a.decision_snapshot()
+        self.assertTrue(snap_a.source_proven)
+        self.assertFalse(snap_a.has_unproven_operation(TASK))
+        self.assertIn(depth - 1, snap_a._proven)
+        self.assertNotIn(0, snap_a._proven)
+
+        # Cross-instance read-only agreement before compaction.
+        snap_b = Ledger(self.path).decision_snapshot()
+        self.assertEqual(snap_b._proven, snap_a._proven)
+        self.assertEqual(snap_b.source_proven, snap_a.source_proven)
+
+        # A real retry/append triggers chain-verified compaction and links a
+        # fresh direct predecessor without copying retry_of_op_ids.
+        ledger_a.append("note", TASK, attempt_id=TASK + "-a01", epoch=1, text="after-1025")
+        stored = ledger_a._read_receipts()
+        self.assertFalse(any("retry_of_op_ids" in r for r in stored))
+        by_id = {r["op_id"]: r for r in stored if r.get("op_id")}
+        last_event = Ledger(self.path).events(strict=True)[-1]
+        last_op = last_event["op_id"]
+        # Walk the entire post-compaction chain from the newest operation.
+        chain = []
+        cur = by_id[last_op]
+        while cur.get("replaces_op_id"):
+            pred = cur["replaces_op_id"]
+            self.assertEqual(by_id[pred]["superseded_by_op_id"], cur["op_id"])
+            chain.append(pred)
+            cur = by_id[pred]
+        self.assertEqual(len(chain), depth)  # all 1026 predecessors recoverable
+
+        for cls_ledger in (Ledger(self.path), Ledger(self.path)):
+            self.assertEqual(cls_ledger.receipt_state(), ReceiptState.OK)
+            view = cls_ledger.decision_snapshot()
+            self.assertTrue(view.source_proven)
+            self.assertFalse(view.has_unproven_operation(TASK))
+            self.assertTrue(view.write_is_proven(
+                TASK, "note", last_event.get("attempt_id"),
+                last_event.get("epoch"), last_event.get("commit_id"),
+                op_id=last_op,
+            ))
+            self.assertEqual(len(chain), depth)
+
+    def test_compaction_keeps_ancestry_when_chain_cannot_reconstruct_it(self):
+        events, rows = self._chain_fixture(8)
+        # Row 3 claims an ancestor "ghost-op" that is not in its link chain.
+        rows[3]["retry_of_op_ids"] = list(rows[3]["retry_of_op_ids"]) + ["ghost-op"]
+        # Corrupt a mid-chain back-link on row 5 so its chain is broken too.
+        rows[4]["superseded_by_op_id"] = "op-99"
+        self.fixture(events, rows, 0)
+        ledger = Ledger(self.path)
+        self.assertEqual(ledger.receipt_state(), ReceiptState.OK)
+        ledger.append("note", TASK, text="trigger")
+        stored = ledger._read_receipts()
+        by_id = {r["op_id"]: r for r in stored if r.get("op_id")}
+        # Unverifiable rows retain retry_of_op_ids (audit never silently lost).
+        self.assertIn("retry_of_op_ids", by_id["op-3"])
+        self.assertIn("ghost-op", by_id["op-3"]["retry_of_op_ids"])
+        # Verifiable rows (incl. long lists on clean chains) are compacted.
+        self.assertNotIn("retry_of_op_ids", by_id["op-1"])
+        self.assertEqual(ledger.receipt_state(), ReceiptState.OK)
 
     def test_pre_anchor_session_line_does_not_invent_a_boundary(self):
         events = [

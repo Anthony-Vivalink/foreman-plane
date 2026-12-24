@@ -420,13 +420,10 @@ _ANNOTATION_EVENTS = frozenset({"session"})
 # receipt for that key. A later persisted mark of the same key can attest
 # the older one; a manifest item (accepted_version) needs its exact digest.
 _MARK_EVENTS = frozenset({"final_unproven", "final_proven"})
-# r25's marker counted no-op_id events, r26's froze the first op_id index;
-# interleaved annotation lines can put the anchored marker a few lines into
-# the modern prefix. Keep that mixed zone explicitly bounded.
-_MIGRATION_MIXED_SLACK = 8
-# r25/r26-era tables carry ``retry_of_op_ids`` ancestry lists. Accept the
-# historical shape but never allow an unbounded list into a proof table.
-_MAX_RETRY_OF_OP_IDS = 1024
+# R29-FIX: the migration boundary is checked per event against receipts and
+# event types, never against a hard-coded slack count.  Historical
+# ``retry_of_op_ids`` lists are validated by element type only (their length
+# is never a receipt-validity or whole-table readability condition).
 
 
 class _Fold(dict[str, dict]):
@@ -518,7 +515,6 @@ class Ledger:
                               "replaces_op_id", "superseded_reason"))
             and ("retry_of_op_ids" not in row or (
                 isinstance(row["retry_of_op_ids"], list)
-                and len(row["retry_of_op_ids"]) <= _MAX_RETRY_OF_OP_IDS
                 and all(isinstance(v, str) for v in row["retry_of_op_ids"])
             ))
         )
@@ -578,6 +574,41 @@ class Ledger:
         # by convention; a count of no-id events is NOT proof of an envelope.
         return "op_id" in event or ("actor" in event and "detail" in event)
 
+    @staticmethod
+    def _first_modern_index(events: list[dict]) -> int:
+        return next((i for i, e in enumerate(events) if "op_id" in e), len(events))
+
+    def _legacy_receipt_index(self, rows: list[dict]) -> dict:
+        return {
+            self._receipt_key(r)[1:]: r
+            for r in rows
+            if "op_id" not in r and r.get("event") != ReceiptState.MIGRATION_EVENT
+        }
+
+    def _mixed_zone_receipt(
+        self, event: dict, by_id: dict, legacy: dict,
+    ) -> tuple[str, dict | None]:
+        """Per-event rule for one mixed-zone line (R29-FIX M2).
+
+        Returns ``(status, row)``:
+        ``exempt`` -- pure annotation or bare non-envelope line, no receipt needed;
+        ``ok`` -- the required modern (by op_id) or legacy (by six-field key)
+        receipt exists and its ``_receipt_key`` matches the event exactly;
+        ``unproven`` -- a required receipt is missing or mismatched.
+        """
+        key = self._receipt_key(event)
+        if "op_id" in event:
+            row = by_id.get(event["op_id"])
+        elif self._is_annotation(event):
+            return "exempt", None
+        elif self._needs_receipt(event):
+            row = legacy.get(key[1:])
+        else:
+            return "exempt", None
+        if not row or self._receipt_key(row) != key:
+            return "unproven", None
+        return "ok", row
+
     def _resolve_receipts(
         self, events: list[dict], rows: list[dict], state: str,
     ) -> tuple[list[dict], str]:
@@ -595,22 +626,20 @@ class Ledger:
             if not (0 <= boundary <= len(events)
                     and 0 <= marker.get("pre_anchor_event_count", 0) <= len(events)):
                 return [], ReceiptState.UNKNOWN
-            # R27-FIX (pitfall 1): the anchored boundary may sit a few lines
-            # inside the modern prefix when the first op_id events coexist
-            # with count-based legacy markers. Only a short mixed zone is
-            # tolerated, and every modern line in it must still have its own
-            # anchored receipt -- the marker never proves an op_id line.
-            first_modern = next(
-                (i for i, e in enumerate(events) if "op_id" in e), len(events)
-            )
-            if boundary > first_modern + _MIGRATION_MIXED_SLACK:
-                return [], ReceiptState.UNKNOWN
+            # R29-FIX (M2): the anchored boundary may sit inside the modern
+            # prefix.  Validate the whole mixed zone [first_modern, boundary)
+            # per event -- no fixed slack limit, and no marker blanket proof
+            # for no-op_id envelopes that carry actor/detail:
+            #   * every op_id line needs its exact modern receipt;
+            #   * pure session observations are exempt;
+            #   * every other _needs_receipt envelope without op_id needs its
+            #     matching legacy receipt.
+            first_modern = self._first_modern_index(events)
             by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
-            for event in events[first_modern:min(boundary, first_modern + _MIGRATION_MIXED_SLACK)]:
-                if "op_id" not in event:
-                    continue
-                row = by_id.get(event["op_id"])
-                if not row or self._receipt_key(row) != self._receipt_key(event):
+            legacy = self._legacy_receipt_index(rows)
+            for event in events[first_modern:boundary]:
+                status, _matched = self._mixed_zone_receipt(event, by_id, legacy)
+                if status == "unproven":
                     return [], ReceiptState.UNKNOWN
             return rows, state
         if state == ReceiptState.ABSENT:
@@ -740,15 +769,57 @@ class Ledger:
 
     @staticmethod
     def _compact_receipt(row: dict) -> dict:
-        """R27-FIX (pitfall 4): retire r25's unbounded ``retry_of_op_ids``.
-
-        Ancestry is already recoverable from the one-predecessor chain
-        ``replaces_op_id`` / ``superseded_by_op_id``; a fresh write must not
-        keep copying the whole history of a repeated key into the table.
-        """
+        """Drop ``retry_of_op_ids`` (only call once chain integrity is verified)."""
         if "retry_of_op_ids" not in row:
             return row
         return {k: v for k, v in row.items() if k != "retry_of_op_ids"}
+
+    @staticmethod
+    def _chain_ancestors(row: dict, by_id: dict) -> set[str] | None:
+        """Reconstruct ``row``'s ancestor set from ``replaces_op_id`` links.
+
+        Every step must have a matching ``superseded_by_op_id`` back-link and
+        must not revisit a node.  Returns ``None`` if the chain is broken.
+        """
+        start = row.get("op_id")
+        seen = {start} if start else set()
+        ancestors: set[str] = set()
+        cur = row
+        while cur.get("replaces_op_id"):
+            pred_id = cur["replaces_op_id"]
+            pred = by_id.get(pred_id)
+            if pred is None or pred_id in seen:
+                return None
+            if pred.get("superseded_by_op_id") != cur.get("op_id"):
+                return None
+            ancestors.add(pred_id)
+            seen.add(pred_id)
+            cur = pred
+        return ancestors
+
+    def _compact_table(self, rows: list[dict]) -> list[dict]:
+        """Compact only ancestry that is fully reconstructible from links.
+
+        R29-FIX (M3): before deleting ``retry_of_op_ids`` from a row, verify
+        that every ancestor it lists (and every chain predecessor) is
+        recoverable by walking ``replaces_op_id`` / ``superseded_by_op_id``.
+        Rows whose chain cannot account for their listed ancestors keep the
+        field, so compaction never destroys unrecoverable audit data -- and
+        keeping a long list never makes the table unreadable.
+        """
+        by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
+        out = []
+        for row in rows:
+            if "retry_of_op_ids" not in row:
+                out.append(row)
+                continue
+            listed = row["retry_of_op_ids"]
+            reconstructed = self._chain_ancestors(row, by_id) if listed else set()
+            if reconstructed is not None and set(listed) == reconstructed:
+                out.append(self._compact_receipt(row))
+            else:
+                out.append(dict(row))
+        return out
 
     def _store_receipt(self, entry: dict) -> bool:
         """Keep one predecessor per operation, not a copy of the entire ancestry."""
@@ -776,7 +847,7 @@ class Ledger:
                 return False
             previous.update(entry)
         try:
-            self._write_receipts([self._compact_receipt(r) for r in rows])
+            self._write_receipts(self._compact_table(rows))
         except OSError:
             return False
         return True
@@ -2130,6 +2201,7 @@ class DecisionSnapshot:
         by_id = {r["op_id"]: r for r in rows if r.get("op_id")}
         row_index = {r["op_id"]: i for i, r in enumerate(rows) if r.get("op_id")}
         legacy = {self.ledger._receipt_key(r)[1:]: r for r in rows if "op_id" not in r}
+        first_modern = self.ledger._first_modern_index(self.events)
         events_by_id = {}
         for i, event in enumerate(self.events):
             if "op_id" in event:
@@ -2179,21 +2251,32 @@ class DecisionSnapshot:
             pre_anchor_envelope = (
                 index < pre_anchor and self.ledger._needs_receipt(event)
             )
-            if index < self.migration_boundary and not op_id and not pre_anchor_envelope:
-                # R27-FIX (pitfall 2): the anchored marker proves the legacy
-                # prefix, including actor/detail envelopes that also lack
-                # op_id. The pre-anchor prefix is different: R22/R23 kept one
-                # legacy receipt per six-field key, so those envelopes must
-                # still be matched to their own persisted row.
-                proven.add(index)
-                continue
             if self.ledger._is_annotation(event):
-                # R27-FIX (pitfall 3): session observations are appended
-                # outside the write-intent protocol even after the boundary.
-                # They are not operations and cannot stand in for a receipt.
+                # Pure session observations are not write operations.
                 proven.add(index)
                 continue
-            if op_id:
+            if (index < self.migration_boundary and index < first_modern
+                    and not op_id and not pre_anchor_envelope):
+                # Pre-modern legacy prefix: covered by the anchored marker
+                # (R22-era actor/detail envelopes precede receipts by design).
+                proven.add(index)
+                continue
+            mixed_row = None
+            if index < self.migration_boundary and not op_id and not pre_anchor_envelope:
+                # R29-FIX (M2): in the mixed zone [first_modern, boundary) the
+                # marker never blanket-proves an envelope. Every _needs_receipt
+                # no-ID line must match its own legacy receipt row; only pure
+                # annotations and bare lines are exempt.
+                status, mixed_row = self.ledger._mixed_zone_receipt(event, by_id, legacy)
+                if status == "exempt":
+                    proven.add(index)
+                    continue
+                if status != "ok":
+                    unverified(task, kind, current)
+                    continue
+            if mixed_row is not None:
+                row = mixed_row
+            elif op_id:
                 row = by_id.get(op_id)
             elif pre_anchor_envelope:
                 row = legacy.get(key[1:])

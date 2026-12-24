@@ -2268,18 +2268,16 @@ class Dispatcher:
             direct_candidates = self._direct_final_candidates(
                 card, write_set, isolation, isolation_snapshot, execution_window
             )
-            # R28-FIX — embedded Python bodies keep the r25 strict witness;
-            # subprocess CLI bodies have no receipt emitter, so an evidenced
-            # four-factor basis is admitted with an explicit audit label.
-            # classify_changes revalidates every factor under the task lock
-            # before it signs ``authorized_direct_write``.
+            # R29-FIX (M1) — only writer-receipt-proven direct writes are
+            # candidates.  CLI bodies without receipts stay unattributed (or
+            # use stage / write_direct_bytes); no four-factor fallback.
             direct_candidates = {
                 final: dict(
                     basis,
                     attribution_basis=isolation.attribution_basis_for(final, basis),
                 )
                 for final, basis in direct_candidates.items()
-                if isolation.witnessed_basis(final, basis)
+                if isolation.author_proven(final, basis)
             }
             acc_literal = parse_acceptance_path(card.acceptance)
             acc_final = os.path.normpath(str(acc_literal)) if acc_literal else None
@@ -3594,22 +3592,6 @@ class Dispatcher:
                             basis, acceptance_sha256=acceptance.sha256,
                             acceptance_ok=True,
                         )
-                    elif (
-                        basis.get("attribution_basis") == "cli_body_no_receipt_channel"
-                        and basis.get("staged") == str(acceptance.path)
-                        and basis.get("staged_bytes_match") is True
-                        and acceptance.sha256 == basis.get("live_sha256")
-                    ):
-                        # R28-FIX — the acceptance was verified against the
-                        # thin-shell staged copy, and those exact bytes are
-                        # live on the declared final (stage == live).  A
-                        # green acceptance plus the byte identity is the
-                        # positive evidence that replaces the missing CLI
-                        # writer receipt; no receipt is ever forged.
-                        direct_writes[final] = dict(
-                            basis, acceptance_sha256=acceptance.sha256,
-                            acceptance_ok=True,
-                        )
             classification = isolation.classify_changes(
                 changes,
                 window=execution_window,
@@ -4237,6 +4219,7 @@ class Dispatcher:
             # commit_id（见下面 ``_close_accepted_version``）。
             version = self._manifest_version(manifest)
             fields["published_version"] = version
+            fields["attribution"] = dict(version.get("attribution", {}))
             observed = self._observe_targets(write_set, manifest)
             drift = set(isolation.direct_mismatches(direct_manifest))
             drift.update(k for k, v in direct_manifest.items()
@@ -4298,12 +4281,37 @@ class Dispatcher:
             # isolation as a published version.
             if authorised_direct:
                 fields["direct_write_authorizations"] = authorised_direct
+                bases = sorted({
+                    str(item["evidence"].get("attribution_basis") or "unproven")
+                    for item in authorised_direct
+                })
+                per_target = {
+                    str(item["final"]): dict(
+                        item["evidence"].get("direct_write_basis", {}).get("attribution")
+                        or {
+                            "attribution_basis": item["evidence"].get("attribution_basis"),
+                            "bytes_adopted": True,
+                            "author_proven": bool(item["evidence"].get("writer_verified")),
+                            "writer_verified": bool(item["evidence"].get("writer_verified")),
+                            "compensatable": bool(item["evidence"].get("writer_verified")),
+                        }
+                    )
+                    for item in authorised_direct
+                }
+                fields["direct_write_attribution"] = per_target
                 self.ledger.append(
                     "direct_write_authorized", card.task_id,
                     reason="authorized_final_written_in_window",
                     attempt_id=attempt_id, epoch=epoch, targets=list(grants),
                     evidence=authorised_direct, actor=actor,
-                    notes=["writer receipts, accepted digest and per-item grants verified"],
+                    attribution_basis=(bases[0] if len(bases) == 1 else "mixed"),
+                    attribution_bases=bases,
+                    attribution=per_target,
+                    notes=[
+                        "attribution basis per target: "
+                        + ", ".join(f"{k}={v['attribution_basis']}" for k, v in sorted(per_target.items()))
+                        + "; accepted digest and per-item grants verified"
+                    ],
                 )
             commit_id = self._commit_id(card.task_id, attempt_id, epoch, version)
             fields["commit_id"] = commit_id
@@ -4516,6 +4524,8 @@ class Dispatcher:
                 }
             if "direct_stats" in entry:
                 version.setdefault("direct_stats", {})[final] = entry["direct_stats"]
+            if "attribution" in entry:
+                version.setdefault("attribution", {})[final] = entry["attribution"]
         if any("closure" in entry for entry in manifest.values()):
             # Includes exclusions, original verdict digest, observed identity
             # and the intersection of seed marks with the actual write set.
@@ -4566,6 +4576,7 @@ class Dispatcher:
                 "epoch": epoch,
                 "commit_id": commit_id,
                 "version": version,
+                "attribution": dict(version.get("attribution", {})),
             }
             data = json.dumps(
                 payload, ensure_ascii=False, sort_keys=True
@@ -5171,7 +5182,6 @@ class Dispatcher:
             return {}
         candidates: dict[str, dict] = {}
         start, end = float(window[0]) - tolerance_s, float(window[1]) + tolerance_s
-        cli_no_receipts = isolation._cli_body_no_receipt_channel()
         for target in write_set.targets:
             if not target.declared:
                 continue
@@ -5263,22 +5273,16 @@ class Dispatcher:
                 continue
             if entry.get("exists") and entry.get("sha256") == digest:
                 continue  # no difference — not a direct write of this attempt
+            # Stage byte equality is recorded for diagnostics only; author
+            # proof is decided exclusively by writer receipts downstream.
             staged_bytes_match = None
-            if staged.exists():
-                # R28-FIX — a CLI body with no receipt channel writes the
-                # thin-shell stage mirror *and* the declared final.  Only
-                # equal bytes are positive evidence of authorship; a
-                # different staged copy is an external/unattributed change.
-                if not cli_no_receipts or not staged.is_file():
-                    continue
+            if staged.exists() and staged.is_file():
                 try:
                     staged_bytes_match = (
                         hashlib.sha256(staged.read_bytes()).hexdigest() == digest
                     )
                 except OSError:
-                    continue
-                if not staged_bytes_match:
-                    continue
+                    staged_bytes_match = None
             candidates[target.final] = dict(
                 basis,
                 target_kind="file",
