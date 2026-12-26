@@ -5,7 +5,7 @@ R3-FIX · P0-2 (2026-12-20)
 
 The problem
 -----------
-``/root/foreman-tasks/idmap.json`` is the single source of truth for the
+``<HOME>/foreman-tasks/idmap.json`` is the single source of truth for the
 task numbers of the takeover layer.  Two defects made it unreliable:
 
 * **The reserved numbers were not exclusive.**  ``kbscan`` owns the slot

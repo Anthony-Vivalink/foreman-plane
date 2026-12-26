@@ -142,7 +142,7 @@ class GuardTests(unittest.TestCase):
     def test_two_instances_cannot_write_the_same_resource(self) -> None:
         first = ResourceGuard(self.settings)
         second = ResourceGuard(self.settings)
-        resource = "/root/foreman-tasks/home/artifacts/report.md"
+        resource = str(self.tmp / "artifacts" / "report.md")
         first.acquire(resource)
         try:
             with self.assertRaises(GuardError) as caught:
@@ -153,7 +153,7 @@ class GuardTests(unittest.TestCase):
 
     def test_the_lock_is_released_again(self) -> None:
         guard = ResourceGuard(self.settings)
-        resource = "/root/foreman-tasks/home/artifacts/report.md"
+        resource = str(self.tmp / "artifacts" / "report.md")
         guard.acquire(resource)
         guard.release()
         other = ResourceGuard(self.settings)

@@ -58,7 +58,9 @@ from foreman_plane.runner import (  # noqa: E402
     RunResult,
 )
 
-WRAPPER = Path("/root/foreman-tasks/agents/run_cli_agent.sh")
+WRAPPER = Path(
+    os.environ.get("FOREMAN_TASKS_ROOT") or (Path.home() / "foreman-tasks")
+) / "agents" / "run_cli_agent.sh"
 
 TASK = "T-20261220-917"
 LEGACY_CARD = f"【id】{TASK}\n请实现并产出报告。\n"

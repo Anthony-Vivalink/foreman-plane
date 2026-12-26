@@ -3,7 +3,7 @@
 The problem
 -----------
 A dispatch executes a wrapper that lives on a **shared, mutable** path
-(``/root/foreman-tasks/agents/run_cli_agent.sh``).  ``bash`` reads a
+(``<HOME>/foreman-tasks/agents/run_cli_agent.sh``).  ``bash`` reads a
 script file *incrementally*, so a task that rewrites the wrapper while
 another task is still executing it makes the running task read the first
 half of the old file and the second half of the new one — a syntax error
@@ -111,8 +111,8 @@ def _looks_like_script(path: Path) -> bool:
 def script_tokens(command_template: str) -> list[str]:
     """Absolute script paths of a command template.
 
-    ``"/bin/bash /root/foreman-tasks/agents/run_cli_agent.sh dsh {task}"``
-    yields ``['/root/foreman-tasks/agents/run_cli_agent.sh']`` — the
+    ``"/bin/bash <HOME>/foreman-tasks/agents/run_cli_agent.sh dsh {task}"``
+    yields ``['<HOME>/foreman-tasks/agents/run_cli_agent.sh']`` — the
     interpreter ``/bin/bash`` is a binary and therefore not a script.
     """
     try:

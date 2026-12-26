@@ -120,15 +120,15 @@ class GuardSettings:
         The two blocks are optional::
 
             "exec_release": {
-              "root": "/root/foreman-tasks/releases",
-              "sources": {"wrapper": "/root/foreman-tasks/agents/run_cli_agent.sh"},
-              "package": "/root/foreman-tasks/venv/.../foreman_plane",
+              "root": "<HOME>/foreman-tasks/releases",
+              "sources": {"wrapper": "<HOME>/foreman-tasks/agents/run_cli_agent.sh"},
+              "package": "<HOME>/foreman-tasks/venv/.../foreman_plane",
               "rewrite_paths": true
             },
             "task_ids": {
-              "idmap": "/root/foreman-tasks/idmap.json",
-              "validated": "/root/foreman-tasks/idmap.validated.json",
-              "final_dir": "/root/foreman-tasks/home/final_numbers"
+              "idmap": "<HOME>/foreman-tasks/idmap.json",
+              "validated": "<HOME>/foreman-tasks/idmap.validated.json",
+              "final_dir": "<HOME>/foreman-tasks/home/final_numbers"
             }
 
         Args:

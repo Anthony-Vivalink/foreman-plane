@@ -1,7 +1,7 @@
 """Executor snapshot isolation — R2-FIX · P0-2.
 
 The incident this covers: on 2026-12-20 19:00 the task T-917 rewrote
-``/root/foreman-tasks/agents/run_cli_agent.sh`` while T-916 was still
+``<HOME>/foreman-tasks/agents/run_cli_agent.sh`` while T-916 was still
 executing it.  ``bash`` reads a script incrementally, so T-916 read half
 of the old file and half of the new one and died with a syntax error
 (line 879).  Both tasks failed.

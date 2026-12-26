@@ -42,7 +42,9 @@ from foreman_plane.ledger import (  # noqa: E402
 )
 from foreman_plane.runner import Dispatcher, Runner  # noqa: E402
 
-REAL_HOME = Path("/root/foreman-tasks/home")
+REAL_HOME = Path(
+    os.environ.get("FOREMAN_HOME") or (Path.home() / "foreman-tasks" / "home")
+)
 REAL_LEDGER = REAL_HOME / "ledger.jsonl"
 REAL_RECEIPTS = REAL_HOME / "ledger.jsonl.receipts.json"
 REAL_ANCHOR = REAL_HOME / "ledger.jsonl.receipts.json.synced"

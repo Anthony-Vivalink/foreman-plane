@@ -4,9 +4,9 @@
 Two phases:
 
 **A — production, read-only.**  Snapshot the *live* wrapper
-``/root/foreman-tasks/agents/run_cli_agent.sh`` into a temporary
+``<HOME>/foreman-tasks/agents/run_cli_agent.sh`` into a temporary
 directory, compare the fingerprints and let ``bash -n`` judge both
-copies.  Nothing under ``/root/foreman-tasks`` is written.
+copies.  Nothing under ``<HOME>/foreman-tasks`` is written.
 
 **B — the incident, in a sandbox.**  Copy the live wrapper to a
 temporary "live" file, take the snapshot, then rewrite the temporary
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -34,7 +35,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from foreman_plane.exec_snapshot import snapshot_executor  # noqa: E402
 
-LIVE_WRAPPER = "/root/foreman-tasks/agents/run_cli_agent.sh"
+TASKS_ROOT = Path(os.environ.get("FOREMAN_TASKS_ROOT") or (Path.home() / "foreman-tasks"))
+LIVE_WRAPPER = str(TASKS_ROOT / "agents" / "run_cli_agent.sh")
 
 #: The shape T-917 left behind: the file was rewritten while T-916 was
 #: reading it, so bash saw the old head and the new tail.

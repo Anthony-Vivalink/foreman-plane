@@ -17,7 +17,7 @@ them fails.
 
 Usage::
 
-    python3 scripts/rehearse_task_ids.py [--idmap /root/foreman-tasks/idmap.json]
+    python3 scripts/rehearse_task_ids.py [--idmap <HOME>/foreman-tasks/idmap.json]
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -41,7 +42,9 @@ from foreman_plane.taskid_registry import (  # noqa: E402
     load_registry,
 )
 
-DEFAULT_IDMAP = Path("/root/foreman-tasks/idmap.json")
+DEFAULT_IDMAP = Path(
+    os.environ.get("FOREMAN_TASKS_ROOT") or (Path.home() / "foreman-tasks")
+) / "idmap.json"
 FALLBACK_IDMAP = {
     "tasks": {
         "selfcheck": {"seq": 92, "schedule": "40 7 * * *", "agent": "selfcheck", "slot": False},

@@ -54,7 +54,9 @@ from foreman_plane.release_pin import (  # noqa: E402
     verify_release,
 )
 
-PRODUCTION_HOME = Path("/root/foreman-tasks/home")
+PRODUCTION_HOME = Path(
+    os.environ.get("FOREMAN_HOME") or (Path.home() / "foreman-tasks" / "home")
+)
 
 
 def _production_sources() -> tuple[list, ReleaseSource | None, list, list[str]]:
@@ -161,14 +163,14 @@ def scenario_bad_idmap(workdir: Path) -> dict:
     """A broken idmap is refused instead of being used as an empty table."""
 
     idmap = workdir / "idmap.json"
-    base = json.loads(Path("/root/foreman-tasks/idmap.json").read_text(encoding="utf-8"))
+    base = json.loads((PRODUCTION_HOME.parent / "idmap.json").read_text(encoding="utf-8"))
     # 1) an owner is dropped
     dropped = json.loads(json.dumps(base))
     dropped["tasks"] = {
         name: spec for name, spec in dropped["tasks"].items() if name != "kbscan"
     }
     idmap.write_text(json.dumps(dropped), encoding="utf-8")
-    validated_path = Path("/root/foreman-tasks/home/task_ids/idmap.validated.json")
+    validated_path = PRODUCTION_HOME / "task_ids" / "idmap.validated.json"
     validated = json.loads(validated_path.read_text(encoding="utf-8"))
     # the validated copy wraps the idmap ({schema, sha256, idmap})
     baseline = validated.get("idmap") if isinstance(validated.get("idmap"), dict) else validated
