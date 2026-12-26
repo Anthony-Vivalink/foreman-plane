@@ -71,6 +71,7 @@ __all__ = [
     "staged_path_for",
     "write_direct_bytes",
     "write_direct_tree",
+    "WRITER_RECEIPT_CHANNEL_MAX_BYTES",
 ]
 
 
@@ -98,6 +99,10 @@ REJECT_DIRNAME = "rejected"
 
 #: Sub directory that freezes the accepted bytes before the commit lock.
 FROZEN_DIRNAME = "frozen"
+
+#: Maximum total bytes of one writer-receipt channel before ``capture_writes``
+#: marks it ``oversized`` and fails closed.
+WRITER_RECEIPT_CHANNEL_MAX_BYTES = 4 * 1024 * 1024
 
 #: A path token of the write set — the same character class the card
 #: contract uses for its paths, with a longer bound (a real path is
@@ -625,8 +630,8 @@ class Isolation:
             with tempfile.TemporaryFile() as channel:
                 yield channel.fileno()
                 channel.seek(0)
-                raw = channel.read(4 * 1024 * 1024 + 1)
-                if len(raw) > 4 * 1024 * 1024:
+                raw = channel.read(WRITER_RECEIPT_CHANNEL_MAX_BYTES + 1)
+                if len(raw) > WRITER_RECEIPT_CHANNEL_MAX_BYTES:
                     self._receipt_channel_state = "oversized"
                     self._body_writes = {}
                     return

@@ -422,8 +422,13 @@ _ANNOTATION_EVENTS = frozenset({"session"})
 _MARK_EVENTS = frozenset({"final_unproven", "final_proven"})
 # R29-FIX: the migration boundary is checked per event against receipts and
 # event types, never against a hard-coded slack count.  Historical
-# ``retry_of_op_ids`` lists are validated by element type only (their length
-# is never a receipt-validity or whole-table readability condition).
+# ``retry_of_op_ids`` lists are validated by element type only in
+# ``_valid_receipt`` (their length never changes receipt-format validity).
+# R32-FIX: a separate *resource* ceiling bounds how many ancestor ids one row
+# may carry before the table is refused as UNKNOWN (fail-closed) with an
+# explicit ``ledger_resource_limit`` diagnostic on the Ledger.
+RETRY_OF_OP_IDS_RESOURCE_LIMIT = 10**6
+LEDGER_RESOURCE_LIMIT_ERROR_CODE = "ledger_resource_limit"
 
 
 class _Fold(dict[str, dict]):
@@ -438,9 +443,17 @@ class _Fold(dict[str, dict]):
 class Ledger:
     """Append-only JSONL ledger."""
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        retry_of_op_ids_limit: int = RETRY_OF_OP_IDS_RESOURCE_LIMIT,
+    ) -> None:
         self.path = Path(path)
         self.last_write_outcome: str = WriteOutcome.NOT_WRITTEN
+        self.retry_of_op_ids_limit: int = int(retry_of_op_ids_limit)
+        self.resource_error_code: str | None = None
+        self.resource_error_reason: str | None = None
         self._op_seq = 0
 
     # ------------------------------------------------------------------
@@ -529,6 +542,8 @@ class Ledger:
 
     def _load_receipts(self) -> tuple[list[dict], str]:
         """Decode storage only. Never infer a legacy ledger from a bad anchor."""
+        self.resource_error_code = None
+        self.resource_error_reason = None
         try:
             try:
                 self._sync_fence_path().stat()
@@ -549,7 +564,29 @@ class Ledger:
             rows = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError, RecursionError):
             return [], ReceiptState.UNKNOWN
-        if not isinstance(rows, list) or not rows or not all(
+        if not isinstance(rows, list) or not rows:
+            return [], ReceiptState.UNKNOWN
+        # R32-FIX: resource ceiling on ``retry_of_op_ids``.  Keep
+        # ``_valid_receipt`` format-only (R29's no-length-cap rule), but refuse
+        # absurdly large ancestor arrays before walking them, return UNKNOWN
+        # (never a new ReceiptState that runner admission would not reject),
+        # and expose the diagnostic reason on this Ledger.
+        limit = self.retry_of_op_ids_limit
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                break
+            retry_ids = row.get("retry_of_op_ids")
+            if isinstance(retry_ids, list) and len(retry_ids) > limit:
+                self.resource_error_code = LEDGER_RESOURCE_LIMIT_ERROR_CODE
+                self.resource_error_reason = (
+                    "retry_of_op_ids resource limit exceeded: "
+                    f"length={len(retry_ids)} > limit={limit} "
+                    f"at receipt index {index} (op_id={row.get('op_id')!r}, "
+                    f"event={row.get('event')!r}); receipt_state stays UNKNOWN "
+                    "and admission stays fail-closed"
+                )
+                return [], ReceiptState.UNKNOWN
+        if not all(
             isinstance(r, dict) and self._valid_receipt(r) for r in rows
         ):
             return [], ReceiptState.UNKNOWN
@@ -680,7 +717,12 @@ class Ledger:
         return self._load_receipts()[0]
 
     def receipt_state(self, events: list[dict] | None = None) -> str:
-        """Use the same stable view as proof queries, not a detached event list."""
+        """Use the same stable view as proof queries, not a detached event list.
+
+        R32-FIX: on ``retry_of_op_ids`` resource overflow this still returns
+        ``UNKNOWN``; inspect ``resource_error_code`` / ``resource_error_reason``
+        for the cause.
+        """
         try:
             return self.read_view(strict=True)[2]
         except (LedgerUnreadable, OSError, ValueError, TypeError, AttributeError):
@@ -2102,6 +2144,8 @@ class DecisionSnapshot:
     def __init__(self, ledger: "Ledger") -> None:
         self.ledger = ledger
         self.unreadable: BaseException | None = None
+        self.resource_error_code: str | None = None
+        self.resource_error_reason: str | None = None
         try:
             for _ in range(5):
                 events, rows, loaded, version = ledger.read_view(strict=True)
@@ -2117,6 +2161,8 @@ class DecisionSnapshot:
             self.events, self.version = events, version
             self._states, self._graph = states, graph
             self.receipt_state = loaded
+            self.resource_error_code = ledger.resource_error_code
+            self.resource_error_reason = ledger.resource_error_reason
             self._index_proofs(rows)
         except Exception as exc:  # malformed or unreadable evidence cannot grant authority
             self.unreadable = exc

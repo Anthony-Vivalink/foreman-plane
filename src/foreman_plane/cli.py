@@ -17,6 +17,7 @@ from typing import Any
 
 from .acceptance import verify
 from .isolation import (
+    WRITER_RECEIPT_CHANNEL_MAX_BYTES,
     is_managed_rel,
     staged_path_for,
     write_direct_bytes,
@@ -42,6 +43,10 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_BLOCKED = 2
 EXIT_ACCEPTANCE = 3
+
+#: R32-FIX (review R31 §7 item 4): pre-write receipt budget for ``write tree``.
+#: Each per-file JSON receipt line (path + sha256 + 5-field stat) is ~250B.
+WRITE_TREE_RECEIPT_EST_BYTES_PER_FILE = 250
 
 _JSON_FLAG = argparse.SUPPRESS
 
@@ -283,7 +288,11 @@ def _cmd_write(args: argparse.Namespace) -> int:
             if not src_root.is_dir():
                 raise OSError(f"source directory not found: {src_root}")
             dst_root = Path(os.path.abspath(args.dst_dir))
-            files: dict[str, bytes] = {}
+            # R32-FIX: two-phase pre-scan — collect paths first (no file bytes
+            # read into memory yet) and estimate receipt channel bytes before
+            # writing anything, so oversized trees fail before any file lands
+            # or any receipt reaches the channel.
+            entries: list[tuple[str, Path]] = []
             for root, dirs, names in os.walk(src_root):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("__pycache__"))
                 for name in sorted(names):
@@ -291,7 +300,20 @@ def _cmd_write(args: argparse.Namespace) -> int:
                     rel = full.relative_to(src_root).as_posix()
                     if not is_managed_rel(rel) or full.is_symlink() or not full.is_file():
                         continue
-                    files[rel] = full.read_bytes()
+                    entries.append((rel, full))
+            est_receipt_bytes = len(entries) * WRITE_TREE_RECEIPT_EST_BYTES_PER_FILE
+            if est_receipt_bytes > WRITER_RECEIPT_CHANNEL_MAX_BYTES:
+                raise OSError(
+                    "oversized: write tree pre-scan estimated receipt channel "
+                    f"bytes ~{est_receipt_bytes} ({len(entries)} managed files x "
+                    f"~{WRITE_TREE_RECEIPT_EST_BYTES_PER_FILE}B) exceed "
+                    f"{WRITER_RECEIPT_CHANNEL_MAX_BYTES}B limit; destination "
+                    "left untouched — split into smaller batches or use "
+                    "foreman-plane stage-path (Path B) instead of write tree"
+                )
+            files: dict[str, bytes] = {
+                rel: full.read_bytes() for rel, full in entries
+            }
             write_direct_tree(str(dst_root), files)
             payload = {
                 "mode": "tree", "path": str(dst_root), "files": len(files),

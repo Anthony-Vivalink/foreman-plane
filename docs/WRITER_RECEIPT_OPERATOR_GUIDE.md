@@ -1,5 +1,10 @@
-# Operator 迁移指南：Writer Receipt、`foreman-plane write` 与 stage 兜底（R30-FIX / R31-FIX 增补）
+# Operator 迁移指南：Writer Receipt、`foreman-plane write` 与 stage 兜底（R30-FIX / R31-FIX / R32-FIX 增补）
 
+> R32-FIX 增补摘要：修正 `__pycache__` 口径（`__pycache__` 属非受管文件，`is_managed_rel` 已排除，
+> 同步后存在属正常现状，不影响清单、publish 与归属，不再声称「同步后不存在」）；`write tree`
+> 新增写前收据预算预扫描（超预算在动目标前直接报 `oversized`）；`retry_of_op_ids` 落地资源级
+> 上限（默认 `10**6`，超限 `receipt_state()` 仍返回 `UNKNOWN` 并暴露 `Ledger.resource_error_code`）。
+>
 > R31-FIX 增补摘要：`codebuddy` 执行体的 Bash 工具 shell 里 `FOREMAN_WRITE_RECEIPT_FD=3`
 > 环境变量在、但 fd 3 被 codebuddy 起子 shell 时关闭（丢在 codebuddy CLI 内部，wrapper 改不了）。
 > 这类执行体请**默认走 §7 路径 B（`foreman-plane stage-path`）**，不要退回裸 `cp` 直写 final。
@@ -118,8 +123,15 @@ foreman-plane write tree /path/to/repo/src/foreman_plane /abs/path/to/venv/forem
 - **只新增/覆盖，不删除目标目录里已有的文件**。这正好匹配 plane 对
   `dir_written` 的安全规则：一个目录要被收据证明为 `authorized_direct_write`，
   其所有**发生变化的受管文件**都必须有收据，且受管文件删除数 `removed` 必须为空。
-- 清理字节码缓存 `__pycache__` 不影响受管清单（`__pycache__` 不在受管范围），
-  如需清缓存可在写完后单独 `rm -rf <dst>/__pycache__`。
+- `__pycache__` 属非受管文件（`is_managed_rel` 已排除），不影响受管清单、发布校验与归属。
+  **同步后目标目录里仍存在 `__pycache__` 是正常现状**（如生产 venv 包目录长期存在顶层
+  `__pycache__/`），不要求也不承诺「同步后 `__pycache__` 不存在」；如需减少陈旧 `.pyc`
+  干扰排障，可在写完后单独 `rm -rf <dst>/__pycache__`（可选清理，非门禁条件）。
+- `write tree` 预扫描与 4 MiB 收据预算（R32-FIX 起）：CLI 先只扫描受管相对路径（不把文件
+  字节一次性读入内存），按 `预估收据字节 ≈ 文件数 × 250B` 与 4 MiB 通道上限比较；预估超限
+  时在读取文件内容、创建/改写目标目录、写收据 fd **之前**直接以退出码 1 报错：
+  `write_direct_failed: oversized: write tree pre-scan ... destination left untouched ...`。
+  看到该报错请分批调用 `write tree`，或改走 §7 路径 B（stage）整树交付。
 
 ### 4.3 Python 内调用
 
@@ -307,10 +319,14 @@ mkdir -p "$(dirname "$DST_REPORT")"
 # 生成报告到 "$DST_REPORT"
 
 # 目录（例：同步 17 个包文件到 stage 的 venv 目录，绝不碰真实 venv）
+# 注意：若该目录未 seed（untrusted），不能只拷顶层 *.py！必须先从开局快照/现物
+# 拷入完整目录树（保留 _r26_backup/ 等其余受管文件与目录结构），再覆盖 17 个 .py。
 DST_VENV=$(foreman-plane stage-path "$FINAL_VENV")
 mkdir -p "$DST_VENV"
+cp -a <本单 _control/snapshot 中对应的 venv 已验证目录>/. "$DST_VENV"/
 cp <已测试仓库>/src/foreman_plane/*.py "$DST_VENV"/
-rm -rf "$DST_VENV/__pycache__"
+# __pycache__ 非受管，可留可删；清理与否都不影响 publish 清单与归属：
+# rm -rf "$DST_VENV/__pycache__"
 ```
 
 ### 7.4 目录目标处于 `untrusted`（前单 `unattributed_change`）时的 stage 发布规则
@@ -321,6 +337,7 @@ rm -rf "$DST_VENV/__pycache__"
    - **受管文件集合必须完整**：发布后 plane 校验 `现物受管文件集合 == stage 受管文件集合`（一个不多、一个不少）。由于 stage 发布只写文件、不删除现物多余受管文件，往 stage 放目录树时**必须包含该 final 现物（或 `_control/snapshot` 里已验证副本）的全部受管文件**（只排除 `__pycache__`、`*.pyc`、`*.pyo`、名字含 `.bak-` 的文件），不能偷懒只放改过的几个文件，否则现物多余文件会导致集合不等。
    - **权限位与缓存**：plane 的 `publish` 用临时文件替换写入（默认 umask 0644），**不会保留可执行位**，也不发布 `__pycache__`。因此 pytest、`git commit` 等需要在 stage 仓库副本里先做完再交给 plane；含 `.git` 的仓库目录在 commit 时建议加 `-c gc.auto=0` 防止自动打包清理松散对象造成 `.git` 受管文件集合变动。
 3. 绝对不要为了「帮 plane 省一步」去直写真实 final（那只会再次制造新的 `unattributed_change` 未证明标记并再次拒单）。
+4. 回归锁定（R32-FIX `tests/test_r32_stage_and_resource_limits.py`）：已用「untrusted 目录 + 真实 `.git` 松散对象 + 数百受管文件 + 大文件」跑通 `stage-path`（无收据 fd 孙进程）→ 自产完整树（含 `git -c gc.auto=0` 提交）→ publish 全链路；并用「stage 缺现物受管文件 + publish 只增写不删」与 `_validate_published_manifest` 直接单测锁定「集合不等必拒，绝不静默少发布」。
 
 ---
 
@@ -329,7 +346,8 @@ rm -rf "$DST_VENV/__pycache__"
 1. **`write_direct_tree` 不删多余文件与 `removed` 非空不可证**（R30 已述，R31 未改代码）：
    - `write_direct_tree` 只新增/覆盖受管文件，不删除目标目录多余文件。若执行体改用其他方式删除了受管文件，`dir_written` 的 `removed` 非空，plane 对目录的 `author_proven` 判据要求 `removed` 为空，因此**含删除的目录直写无法靠 writer receipt 证明**，会落 `unattributed`。
    - 解决方式：涉及删除/重命名受管文件的目录交付**走路径 B（stage）**——在 stage 树里删好后整树提交给 plane，由 plane 的 stage 发布机制处理；不要在 final 上先删文件再指望收据证明。
-2. **R29 复评 §7.4（`retry_of_op_ids` 资源级上限与独立错误码）仍未做代码改动（可选项）**：
-   - 目前 `ReceiptState` 取值与 `runner.py`（约 `:5657`）及 `ledger.py` 多处对 `ReceiptState.UNKNOWN` 的 fail-closed 拒单判断紧耦合。若单纯新增一个独立 `ReceiptState` 枚举值而不改 `runner` 准入判断，超限收据表会**绕过 UNKNOWN 拒单**（fail-open 风险）。
-   - 推荐未来落地方式（保持拒单行为不变）：超阈值（如 `10**6`）时 `receipt_state()` 仍返回 `ReceiptState.UNKNOWN` 以维持全链路 fail-closed，另外在 `Ledger` 上暴露独立诊断字段（如 `resource_error_code = "ledger_resource_limit"`）供状态页与排障展示；落地时必须配套「超限仍拒单」的端到端测试。
+2. **`retry_of_op_ids` 资源级上限与独立错误码（R32-FIX 已落地）**：
+   - 常量集中在 `ledger.py`：`RETRY_OF_OP_IDS_RESOURCE_LIMIT = 10**6`、`LEDGER_RESOURCE_LIMIT_ERROR_CODE = "ledger_resource_limit"`；可在构造时配置：`Ledger(path, retry_of_op_ids_limit=...)`（`_valid_receipt` 仍只做元素类型校验，保留 R29「格式不设固定长度上限」语义）。
+   - 任一收据行的 `retry_of_op_ids` 长度 **严格大于** 上限时，`_load_receipts` 在逐项扫描前拒绝并返回 `([], ReceiptState.UNKNOWN)`：`receipt_state()` 仍为 `UNKNOWN`、`DecisionSnapshot.source_proven` 为 `False`、runner 租约/提交准入仍按 `UNKNOWN` 判 `unknown_state` 拒单、写前意图 `_store_receipt` 同样拒绝写入（全链路 fail-closed，未新增任何绕过 `UNKNOWN` 判据的枚举值）。
+   - 诊断字段：`Ledger.resource_error_code == "ledger_resource_limit"`，`Ledger.resource_error_reason` 记录实际长度、上限、行下标与 `op_id`（`DecisionSnapshot` 同步镜像这两个只读字段）；表恢复正常后下次读取自动清回 `None`。超限拒单与未超限正常路径测试见 `tests/test_r32_stage_and_resource_limits.py`。
 3. **`foreman-plane stage-path` 的信任边界**：它与路径 B 本身一样是治理层协作协议的一部分，只负责算准隔离区路径、避免手写 `_stage` 路径出错，不会替代 plane 在 commit 阶段的验收、窗口检查与清单核验。
