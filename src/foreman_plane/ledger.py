@@ -97,6 +97,7 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from json.scanner import py_make_scanner
 
 # R22-FIX: 写入收据是独立于账本 append 的持久域，使用导入时捕获的原始 fsync，
 # 这样账本 append 的 fsync 故障注入（测试 patch 本模块 os.fsync）不会被收据
@@ -1107,6 +1108,18 @@ class Ledger:
             for sep in cls._ALT_SEPARATORS:
                 if sep in text:
                     return "ambiguous", None
+            # CPython 3.12's C scanner can report deep unclosed arrays as a
+            # plain JSONDecodeError instead of RecursionError.  Confirm pure
+            # syntax failures with the Python scanner so nesting overflow
+            # remains "overlimit" (never count '[' outside the parser).
+            decoder = json.JSONDecoder()
+            decoder.scan_once = py_make_scanner(decoder)
+            try:
+                decoder.decode(text)
+            except RecursionError:
+                return "overlimit", None
+            except ValueError:
+                pass
             return "syntax", None
         return ("complete", obj) if isinstance(obj, dict) else ("bad", None)
 
