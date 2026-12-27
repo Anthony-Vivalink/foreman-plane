@@ -486,7 +486,16 @@ class UntrustedStagePublishAndManifestTests(unittest.TestCase):
         (self.source / "keep.py").write_bytes(b"KEEP_ORIGINAL\n")
         self._run_git(self.source, "add", "keep.py")
         self._run_git(self.source, "commit", "-qm", "add-keep")
-        shutil.copytree(self.source, ref_repo, dirs_exist_ok=True)
+        def _writable_copy(src: str, dst: str) -> str:
+            # Loose git objects in ref_repo are 0444; make an existing copy
+            # owner-writable before copy2 overwrites it (non-root runners).
+            if os.path.exists(dst):
+                os.chmod(dst, 0o600)
+            return shutil.copy2(src, dst)
+
+        shutil.copytree(
+            self.source, ref_repo, dirs_exist_ok=True, copy_function=_writable_copy
+        )
         self._make_source_untrusted()
         self.assertEqual((self.source / "keep.py").read_bytes(), b"STOLEN_UNPROVEN\n")
 

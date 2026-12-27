@@ -265,7 +265,46 @@ class EpochCommitTests(LeaseEpochTestCase):
 # ----------------------------------------------------------------------
 class ReplayScenarioTests(LeaseEpochTestCase):
     def test_two_staggered_instances_do_not_take_the_number(self) -> None:
-        dispatcher = self.dispatcher()
+        # Use a file-gated worker and a longer lease instead of a fixed
+        # sleep(0.5) race against a 4 s lease: on a loaded CI runner a short
+        # stall must neither expire the first lease nor let its worker exit
+        # before the second (competing) dispatch has arrived.
+        started = self.home / "gate_started"
+        release = self.home / "gate_release"
+        gate_agent = self.home / "gate_agent.py"
+        gate_agent.write_text(
+            "import os, pathlib, time\n"
+            f"started = pathlib.Path({str(started)!r})\n"
+            f"release = pathlib.Path({str(release)!r})\n"
+            "started.touch()\n"
+            "deadline = time.monotonic() + 30.0\n"
+            "while not release.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "directory = pathlib.Path(os.environ.get('FOREMAN_ATTEMPT_DIR') or '.')\n"
+            "directory.mkdir(parents=True, exist_ok=True)\n"
+            "(directory / 'out.md').write_text('done by attempt\\n')\n",
+            encoding="utf-8",
+        )
+        (self.home / "agents.json").write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "slow": {
+                            "command": f'"{sys.executable}" "{gate_agent}" {{task}} {{attempt_dir}}'
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        config = load_config(
+            {
+                "FOREMAN_HOME": str(self.home),
+                "FOREMAN_LEASE": "30",
+                "FOREMAN_HEARTBEAT_S": "0.5",
+            }
+        )
+        dispatcher = Dispatcher(config)
         outcome: dict = {}
 
         def run() -> None:
@@ -275,10 +314,16 @@ class ReplayScenarioTests(LeaseEpochTestCase):
 
         thread = threading.Thread(target=run)
         thread.start()
-        time.sleep(0.5)
-        # the second instance arrives while the first one still holds the lease
-        second = dispatcher.dispatch(self.card(), agent="slow", workdir=str(self.home))
-        thread.join(30)
+        try:
+            deadline = time.monotonic() + 15.0
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "first worker did not start in time")
+            # the second instance arrives while the first one still holds the lease
+            second = dispatcher.dispatch(self.card(), agent="slow", workdir=str(self.home))
+        finally:
+            release.touch()
+            thread.join(30)
         first = outcome["first"]
         self.assertTrue(first["ok"], first)
         self.assertFalse(second["ok"])

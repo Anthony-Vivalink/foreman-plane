@@ -629,7 +629,16 @@ def quarantine_release(
             destination = quarantine / (
                 f"{release_id}-{time.strftime('%Y%m%d-%H%M%S')}"
             )
-        os.rename(target, destination)
+        # Renaming a directory updates its ``..`` entry: non-root callers
+        # need write permission on the 0555 release directory itself.
+        dir_mode = target.stat().st_mode & 0o777
+        os.chmod(target, dir_mode | 0o200)
+        try:
+            os.rename(target, destination)
+        except OSError:
+            os.chmod(target, dir_mode)
+            raise
+        os.chmod(destination, dir_mode)
     except OSError as exc:
         report["reason"] = f"move_failed:{exc}"
         return report
@@ -758,7 +767,9 @@ def _build_once(
             target_file.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(live, target_file)
             mode = RELEASE_EXEC_MODE if source.executable else RELEASE_FILE_MODE
-            os.chmod(target_file, mode)
+            # Keep the staged copy owner-writable until after the path
+            # rewrite below; non-root builders cannot rewrite a 0444 copy.
+            os.chmod(target_file, mode | 0o200)
             digest = sha256_file(target_file)
             if digest != entry_digests[relpath]:
                 # The live file changed while it was copied — refuse to
@@ -814,6 +825,10 @@ def _build_once(
                 published = staging / entry.relpath
                 entry.sha256 = sha256_file(published)
                 entry.size = published.stat().st_size
+
+        # Restore the read-only release modes after every possible rewrite.
+        for entry in entries:
+            os.chmod(staging / entry.relpath, entry.mode)
 
         package_info: dict[str, Any] = {}
         if package is not None:
