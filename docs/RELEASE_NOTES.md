@@ -1,3 +1,45 @@
+## foreman-plane v0.4.1 — CI and Compatibility Fixes
+
+This patch release rolls out the CI fixes that landed after v0.4.0 so
+that the release workflow runs cleanly on the tagged commit. It changes
+no public contracts and introduces no breaking behaviour over v0.4.0.
+
+### What changed since v0.4.0
+
+- **Non-root release pin and quarantine** (`release_pin.py`): staged
+  release copies were set to read-only (`0444`) before their embedded
+  paths were rewritten, which raised `PermissionError` for non-root
+  builders. Copies now keep owner write permission until path rewriting
+  and digest verification finish, and the read-only release modes are
+  restored afterwards. Quarantine likewise grants temporary owner write
+  permission on the `0555` release directory so its parent entry can be
+  updated on rename, restoring the original mode afterwards.
+- **Untrusted stage end-to-end regression test**: overwriting existing
+  `0444` loose git objects in the reference repository failed for
+  non-root users. The test copy helper now makes an existing destination
+  file owner-writable before overwriting it.
+- **Full git history in CI**: `actions/checkout@v4` in both `ci.yml` and
+  `release.yml` now uses `fetch-depth: 0`, because a shallow clone lacks
+  historical blobs and causes `git cat-file` checks to fail.
+- **Lease timing flake reduced**: the two-staggered-instances replay test
+  no longer races a fixed short sleep against a 4-second lease on loaded
+  runners. It now uses a file-gated worker with a 30-second lease and
+  explicit start/release gates; no assertions were removed and no tests
+  were skipped.
+- **Python 3.12 deep-JSON classification**: on Python 3.12 the C JSON
+  scanner can report deeply nested unclosed arrays as a plain
+  `JSONDecodeError` rather than `RecursionError`, which classified them
+  as `syntax`. `Ledger._classify_text` now re-checks pure syntax failures
+  with the Python scanner so nesting overflow is classified as
+  `overlimit` again. The handling remains fail-closed.
+
+### Compatibility
+
+- No breaking changes relative to v0.4.0; the ledger record format, task
+  card markers, MCP tool names and `FOREMAN_HOME` layout are unchanged.
+- The test suite remains green: 787 tests passed and 68 subtests passed,
+  and CI runs on Python 3.10, 3.11 and 3.12.
+
 ## foreman-plane v0.4.0 — Provenance & Proven Writes
 
 Provenance and proven writes. **The contracts did not move** — the ledger
