@@ -1,3 +1,215 @@
+## foreman-plane v0.4.0 — Provenance & Proven Writes
+
+Provenance and proven writes. **The contracts did not move** — the ledger
+record format (an append-only JSONL log whose readers ignore event kinds
+they do not know), the task card markers, the MCP tool names, the
+`FOREMAN_HOME` layout and the four acceptance criterion keys are the same
+as in v0.3.0. What is added on the wire is additive: optional event
+fields, optional configuration and new ledger event kinds. One behaviour
+tightened on purpose: a bare `cp` into a declared final path is no longer
+adopted.
+
+### What changed since v0.3.0
+
+**A writer receipt is the hard gate for direct writes**
+
+Before, an execution body with declared high-risk scope and writable
+paths could have bytes written straight into a declared final file or
+directory adopted by falling back on the four-piece circumstantial
+evidence (window, declared paths, matching digests, permissions), even
+when the write left no writer receipt.
+
+Now there is no non-receipt fallback. A direct write is classified as
+`authorized_direct_write` with `attribution_basis="writer_receipt"` only
+when the declared scope and writable paths are present, the live bytes or
+directory changes match what was witnessed in the execution window, and
+an emitter holding the invocation's private receipt channel
+(`FOREMAN_WRITE_RECEIPT_FD`) wrote a writer receipt for them. Plain `cp`,
+`shutil.copy` or `Path.write_bytes()` into a declared final path land in
+`unattributed` and block the whole batch (`unattributed_change` in
+`conflicts`, acceptance forced not ok, no satisfied `done` for
+dependents). There is deliberately no card field such as
+`receipt_required=false` that can switch this gate off: any exemption
+reopens the window in which an outside process can write a final and be
+mistaken for the execution body. Direct adoption, closure and
+compensation are bound to witnessed per-file versions rather than to a
+directory's current state.
+
+**Migration decisions have no magic numbers**
+
+The receipt-table migration check no longer uses hard-coded allowances
+(the old mixed-zone slack of 8 lines and the retry-ancestor cap of 1024
+entries are gone). The mixed legacy/modern zone between the first
+`op_id`-carrying event and the migration boundary is judged **per event,
+by receipts and event type**:
+
+- a line with an `op_id` needs its exact modern receipt;
+- pure `session` observation lines are annotations and need none;
+- any other envelope that needs a receipt and predates `op_id` needs a
+  matching legacy receipt keyed on its six-field identity — the
+  migration marker no longer blanket-proves envelopes that merely carry
+  `actor` and `detail` without an `op_id`.
+
+Receipt-table compaction is now chain-aware too. Before compacting a
+row's `retry_of_op_ids`, compaction reconstructs its ancestor set by
+walking `replaces_op_id` links, and keeps the list whenever the chain
+cannot account for every listed ancestor — compaction never discards
+unrecoverable audit data. Historical `retry_of_op_ids` lists are checked
+by element type in format validation, not by a fixed length cap.
+
+**Audit semantics are three separate capabilities, bound into the commit**
+
+Attribution records now state three capabilities separately instead of
+letting "accepted" stand for all of them:
+
+- `author_proven` — a writer receipt proves who wrote the bytes (with
+  `writer_verified` as its legacy mirror);
+- `bytes_adopted` — the commit actually adopted those bytes;
+- `compensatable` — the adoption can be rolled back safely, true only
+  when the bytes were adopted and authorship is proven.
+
+The attribution record carries `attribution_basis` alongside them, and
+matching stage digests are recorded only as the diagnostic basis
+`stage_digest_diagnostic`, never as proven authorship. These per-target
+attributions are written into the commit fields
+(`direct_write_authorizations`, `direct_write_attribution`) and into the
+`direct_write_authorized` ledger event, so audit readers can tell *whose
+bytes these are proven to be* apart from *what the commit kept*.
+
+**New CLI: `foreman-plane write file|tree` and `foreman-plane stage-path`**
+
+Two new subcommands cover the two ways an execution body can deliver
+bytes legitimately without leaving `unattributed` writes behind:
+
+- `foreman-plane write file SRC DST` (or `write file - DST` to read
+  stdin) and `foreman-plane write tree SRC_DIR DST_DIR` copy or sync with
+  an emitter built in: they write the bytes and emit the matching writer
+  receipt, and with `--json` print a machine-readable summary. They do
+  not initialise `Dispatcher` and never touch the `FOREMAN_HOME` ledger.
+  Python callers can use `write_direct_bytes` and `write_direct_tree`
+  from `foreman_plane.isolation` instead. `write tree` copies only
+  managed regular files (skipping `__pycache__`, `.pyc`/`.pyo` and
+  `.bak-` backups), and **only adds or overwrites — it never deletes**
+  destination files, because a directory write with removed managed
+  files cannot be proven by writer receipts. Deliveries that delete or
+  rename managed files should go through stage.
+- `foreman-plane stage-path <final>` resolves the attempt-isolated stage
+  path for a final target using the exact function the plane itself
+  uses (`--json` returns `final`, `staged` and `attempt_dir`;
+  `--mkdir-parents` creates the staged parent directory;
+  `--attempt-dir` overrides `FOREMAN_ATTEMPT_DIR`). It needs no receipt
+  fd, does not read the ledger and never writes to the final path.
+
+  Why this exists: some agent harnesses spawn tool shells with only the
+  three standard descriptors (0, 1, 2) mapped. The environment variable
+  `FOREMAN_WRITE_RECEIPT_FD` survives into such a tool shell, but the
+  descriptor itself is closed (`os.fstat` fails with `Bad file
+  descriptor`). There, the emitter cannot run and bare `cp` to final
+  would be refused — so the default delivery path is **stage**: write to
+  the path printed by `foreman-plane stage-path` and let the plane verify
+  and atomically publish it on commit. No writer receipt is required for
+  stage-published files. A read-only probe,
+  `scripts/check_receipt_fd_chain.py`, reports which ancestor process
+  closes the descriptor, and `docs/WRITER_RECEIPT_OPERATOR_GUIDE.md`
+  documents the three delivery paths and their boundaries.
+
+**End-to-end stage regression for an untrusted repository tree**
+
+A directory final that previously saw an `unattributed` change is marked
+`untrusted` and is intentionally not pre-seeded into stage. A new
+end-to-end regression covers publishing such an untrusted large
+repository directory from stage — a real `.git` with loose objects,
+hundreds of managed files and a large file — using `stage-path` from a
+grandchild process that has no receipt fd, committing inside the staged
+repository and publishing the complete tree. It also locks in the rule
+that the managed file set in the destination after publish must equal the
+staged managed file set: because stage publish adds and overwrites
+without deleting, omitting managed files from stage never passes
+silently.
+
+**Resource ceiling on `retry_of_op_ids` (fail-closed)**
+
+Removing the format length cap on `retry_of_op_ids` left room for an
+absurdly large ancestor array to exhaust resources during validation.
+A separate *resource* ceiling now bounds that array at **10^6** entries
+per receipt row by default (`RETRY_OF_OP_IDS_RESOURCE_LIMIT`,
+configurable with `Ledger(path, retry_of_op_ids_limit=...)`), while
+receipt *format* validation remains element-type-only.
+
+The ceiling keeps the fail-closed semantics of `UNKNOWN` end to end: a
+row over the limit is refused before ancestor walking and `receipt_state()`
+still returns `UNKNOWN` — no new receipt-state enum was introduced that
+admission code could forget to reject. `DecisionSnapshot.source_proven`
+stays false, lease and commit admission refuse on `UNKNOWN`, and storing
+a pre-write intent receipt is refused too. For operators, the diagnosis
+is exposed separately on `Ledger.resource_error_code` (the stable code
+`ledger_resource_limit`) and `Ledger.resource_error_reason` (length,
+limit, row index and `op_id`), mirrored on `DecisionSnapshot`, and
+cleared automatically on the next healthy read.
+
+**`write tree` pre-scans the 4 MiB receipt budget**
+
+Writer receipts share a 4 MiB channel budget per invocation. `write tree`
+now pre-scans managed relative paths *before* reading file contents,
+creating or modifying anything in the destination, or writing to the
+receipt channel. It estimates receipt size at roughly 250 bytes per
+managed file and compares that with 4 MiB; if the estimate exceeds the
+budget, it exits 1 with `write_direct_failed: oversized` and the
+destination is left completely untouched. Callers can split into batches
+or deliver the tree through stage instead.
+
+**`__pycache__` wording corrected in the operator guide**
+
+`__pycache__` is unmanaged (`is_managed_rel` excludes it, `write tree`
+skips it and publish never ships it). The guide previously implied a
+synced destination would not contain `__pycache__`; in practice an
+existing destination such as a package directory may already hold one.
+`__pycache__` remaining after a sync is normal and affects neither the
+managed manifest, publish verification nor attribution. Removing stale
+`.pyc` files is an optional troubleshooting step, never a gate.
+
+**Tests**
+
+The suite grew from **144 tests** in v0.3.0 to **787 tests** (with
+**68 subtests** passing under pytest): `python -m unittest discover -s tests`
+runs 787 tests with `OK`, and pytest reports `787 passed, 68 subtests
+passed`. Runtime dependencies are still zero — standard library only,
+Python ≥ 3.10.
+
+### Unchanged on purpose
+
+- **MCP tool names stay `foreman_dispatch`, `foreman_status` and
+  `foreman_cancel`.** Everything new is a CLI subcommand, a library
+  helper, a ledger field or a ledger event; the MCP surface did not grow.
+- **Task card markers are unchanged.** No new card marker is required,
+  and `receipt_required` is *not* a card field — writing it has no effect.
+- **`FOREMAN_HOME` and its ledger record layout are unchanged.** New
+  ledger event kinds (such as `direct_write_authorized`, `fail_alert` and
+  the accepted-version provenance kinds) and new optional record-only
+  fields on `dispatch`/`done` are additive; readers that skip unknown
+  event kinds and optional fields keep working. Grey-gate switches
+  (`PERMISSION_GATE_ENFORCED`, `CONCURRENCY_GATE_ENFORCED`,
+  `FAIL_ALERT_ENFORCED`, `MODEL_EVIDENCE_ENFORCED`) all default to
+  `False`, so permission, concurrency and model-evidence checks only
+  record extra fields until explicitly enabled.
+- **`pyproject.toml` and package layout are unchanged in shape.** The
+  console scripts remain `foreman-plane` and `gongtou`, and the package
+  remains `foreman_plane`, now at version `0.4.0`.
+- **Retry is still off by default**, and `$HOME/.foreman` is still the
+  default `FOREMAN_HOME` when the variable is unset.
+
+### Install
+
+```bash
+pip install -U foreman-plane
+```
+
+### Assets
+
+Assets below are the wheel and the sdist. The wheel installs the
+`foreman-plane` and `gongtou` commands and the `foreman_plane` package;
+the sdist also ships the docs and examples.
+
 ## foreman-plane v0.3.0 — Failure & Recovery
 
 Failure & recovery. **The contracts did not move** — the ledger record
